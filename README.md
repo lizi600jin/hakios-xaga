@@ -17,7 +17,7 @@
 
 > 实验性的 bring-up 工作，不能日用。触控、电源键、显示已可用：**144 Hz 面板跑到 126 fps**，双缓冲零撕裂，彩色壁纸正常渲染。无线侧已经走到「CONN 电源域上电 + D-die POS Part 3 全部通过 + A-die **MT6637E2** 芯片 ID 读到 `0x66378a01`」，卡在固件还没载入——详见 [WIRELESS.md](docs/WIRELESS.md)。USB、音频还在修，重启后不保存任何设置。
 >
-> GPU 的 kernel 侧已经推进到「CSF 固件装好、页表建好、MCU 收到启动请求」这一步，卡在 MCU 一个指令都不执行——细节见 [Mali-G610：CSF 固件与 MCU](#mali-g610csf-固件与-mcu)。最近一轮推翻了一个用了十几轮的归因（那一位不是 bus error，是命令完成回执），并补上了厂商九步里唯一漏掉的 `MFG_I2M_PROTECTOR`。
+> GPU 侧已经走通整条链路：CSF 固件（M1）→ AS1 页表（M2c）→ 六核 shader core 上电（Task 2）→ panthor UAPI（M3）→ Mesa panfrost 画出三角形（M4a）→ 零拷贝稳态 5.77 ms / 173 fps（M4b）→ backboardd 上 GPU（M5）→ PosterBoard 壁纸进程 → 144 Hz 面板跑到 126 fps。细节见 [Mali-G610：CSF 固件与 MCU](#mali-g610csf-固件与-mcu) 与 [docs/headset-wip/raw/gpu-m2c-992](docs/headset-wip/raw/gpu-m2c-992/README.md)。
 
 **只想装上试试**：到 [Releases](../../releases) 下 `hakios-xaga-boot_a.img`，按 [INSTALL.md](INSTALL.md) 五步走。自己编译往下看。
 
@@ -49,7 +49,7 @@
 | 触控（Novatek NT36672E） | ✅ | 单点/多点、长按、点击图标都对得上，落点误差 < 100 px；芯片看门狗复位后能自动重载固件（`nvt_wdt_fw_recovery`，实测 4/4 成功，每次约 3.3 秒） |
 | 按键（keypad + MT6363） | 🟡 | 电源键可用；音量上/下**内核与 HID 都通了**，卡在音频子系统没有输出路由 |
 | USB（MTU3） | 🚧 | 控制器配置已与 Android 工作态逐位对齐，PHY 侧 D+ 仍不上拉 |
-| GPU（Mali-G610） | 🟡 | 上电、时钟、识别、固件装载、AS0 页表、I2M 保护器全部在真机跑通；CSF MCU 仍未开始执行（`JOB_INT_STATUS` bit31 不升） |
+| GPU（Mali-G610） | ✅ | 全链路跑通：CSF 固件 M1 → AS1 页表 M2c（`boot-991`）→ 六核 shader core M3（`boot-994`，`boot-993` 那次卡在 UAPI 匹配 bug，panthor_test 10/10）→ Mesa panfrost 画出三角形 M4a（`boot-995`）→ 零拷贝 **5.77 ms / 173 fps** M4b（`boot-996`）→ backboardd 上 GPU M5（`boot-997`）；细节见 [WIRELESS.md](docs/WIRELESS.md) 之外的 GPU 里程碑文档 |
 | 显示 / 刷新率 | ✅ | **126 fps**（面板 144 Hz 的 88%），滑动中位 110 fps，双缓冲零撕裂；详见 [DISPLAY.md](docs/DISPLAY.md) |
 | 壁纸（WallpaperKit） | ✅ | `7400`（WWDC 2022）彩色渲染；`display-scale=3` + 清 `MobileGestalt` 缓存后恢复 |
 | 无线（CONNSYS / MT6637） | 🟡 | CONN 电源域上电（`PWR_CON=0xc000000d`）、D-die POS Part 3 五步全过、PMIC 双芯确认（MT6363+MT6368）、A-die **MT6637E2** ID `0x66378a01` 读到；**固件还没载入**，所以 iOS 里开关仍不可点——详见 [WIRELESS.md](docs/WIRELESS.md) |
@@ -553,6 +553,11 @@ mt6895-keys: pmic bit 1 down (register 1c)      ← 电源
 
 ### GPU：M7 收到了启动请求，但一个指令都没执行
 
+> **这一段是历史记录**（2026-11 中旬）。当时的结论「一个指令都没执行」后来被推翻了：
+> MCU 确实在跑，只是宿主的判据选错了。今天的状态是 M1 走通（固件写了 `version word
+> 0x1010000`、全局接口 ping 应答 `req 0x10e ack 0x10e`），并且已经继续推进到
+> M2c → M4b → M5。保留这一段是因为排查过程本身有价值。
+
 上电、时钟、识别都通了：
 
 ```
@@ -587,7 +592,7 @@ mali: MCU status 1 (enabled and running), job irq 0
 mali: version word 0xff5aa5f0 (untouched, so no instruction ran)
 ```
 
-**核一个指令都没执行。** 而且：
+**（当时的结论）核一个指令都没执行。** 后来发现判据有误——见本章开头的历史标注；今天的日志里 `version word` 是 `0x1010000`（固件写的，不是哨兵 `0xff5aa5f0`），`MCU is up` 与全局接口 ping 也都应答了。**当时**的观察是：
 
 - `AS_FAULTSTATUS`/`AS_FAULTADDRESS` 恒 0 ⇒ 不是取指 fault
 - `JOB_INT_STATUS` 的 `GLOBAL_IF(bit31)` 从未升起
