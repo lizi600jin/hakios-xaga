@@ -58,8 +58,10 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define KP_STATE_REGS   5
 #define KP_LINES        (KP_STATE_REGS * 16)    /* 80 bits, of which the tree declares 72 */
 
-#define KP_ENABLE       0x20            /* bit 0 starts the block */
-#define KP_DEBOUNCE     0x18            /* bits 13:0, in the unit the tree asks for */
+#define KP_STA          0x00            /* status (read-only) */
+#define KP_DEBOUNCE     0x18            /* bits 13:0, in 1/32 ms ticks (xaga DT: 1024 = 0x400) */
+#define KP_SEL          0x20            /* bit 0 = double/extend-key mode (0 = single-key on xaga) */
+#define KP_EN           0x24            /* bit 0 = 1 enables keypad scanning */
 
 /* Line numbers, from cust/xaga.dtsi's hw-init-map and hw-pwrkey/hw-rstkey. */
 #define LINE_VOLUMEDOWN 0
@@ -160,19 +162,25 @@ static bool pmif_ready;
 static inline uint16_t
 rd16(uint32_t at)
 {
-	return *(volatile uint16_t *)(kpd + at);
+	uint16_t v = *(volatile uint16_t *)(kpd + at);
+	__asm__ volatile("dmb oshld" ::: "memory");
+	return v;
 }
 
 static inline void
 wr16(uint32_t at, uint16_t value)
 {
+	__asm__ volatile("dmb oshst" ::: "memory");
 	*(volatile uint16_t *)(kpd + at) = value;
+	__asm__ volatile("dsb osh" ::: "memory");
 }
 
 static inline uint32_t
 rd32(uint32_t at)
 {
-	return *(volatile uint32_t *)(kpd + at);
+	uint32_t v = *(volatile uint32_t *)(kpd + at);
+	__asm__ volatile("dmb oshld" ::: "memory");
+	return v;
 }
 
 /*
@@ -294,7 +302,7 @@ read_state(uint16_t *into)
  * and washes out the ones that were only momentarily undriven; a release reads back all ones
  * and survives the same treatment.
  */
-#define KEY_SAMPLES 8
+#define KEY_SAMPLES 2
 
 static void
 read_settled(uint16_t *into)
@@ -347,6 +355,7 @@ keys_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint32_t poll_ms = 20;
 
+	printf("mt6895-keys: thread entered\n");
 	PE_parse_boot_argn("key_poll_ms", &poll_ms, sizeof(poll_ms));
 	PE_parse_boot_argn("keylog", &keylog_level, sizeof(keylog_level));
 	PE_parse_boot_argn("key_scan", &scan_page, sizeof(scan_page));
@@ -420,41 +429,52 @@ keys_thread(__unused void *parameter, __unused wait_result_t result)
 	hakios_mt6895_headset_init();
 
 	/*
-	 * The block is not in Android's iomem map (only 1c00f000, the dvfsrc, is), which on this SoC is
-	 * what a block whose clock or power domain is off looks like. Reading one that is off is not an
-	 * error return here: with no exception handling in this kernel it is a bus abort that takes the
-	 * whole machine down. So read the state once, and treat a register block that answers with all
-	 * ones or all zeros as absent rather than looping on it.
+	 * Probe keypad liveness via control registers (KP_SEL / KP_EN / KP_DEBOUNCE), NOT via
+	 * KP_MEM1..5 == 0xffff: every bit of KP_MEM1..5 is active-low, so all 0xffff is the normal
+	 * idle state when no button is held at boot.
+	 *
+	 * On xaga (mediatek,use-extend-type = 0 in DTBO), KP_SEL (0x20) bit 0 MUST stay 0 (single-key
+	 * mode; setting bit 0 switches the scanner into double-key/extended matrix mode and breaks
+	 * single-key KPCOL0/KPROW0 scanning). Enabling the scanner is KP_EN (0x24) = 1.
 	 */
-	/*
-	 * The keypad cannot be the end of the story any more. It answers with all ones here, which
-	 * used to make this function return -- and that return would now take the PMIC's keys with
-	 * it, since they are read through the arbiter and have nothing to do with this block. So the
-	 * block decides only whether the keypad half of the poll runs.
-	 */
-	read_state(state);
-	have_keypad = !((state[0] & state[1] & state[2] & state[3] & state[4]) == 0xffffu ||
-	    (state[0] | state[1] | state[2] | state[3] | state[4]) == 0u);
-	if (!have_keypad) {
-		printf("mt6895-keys: the keypad at %#x reads %04x %04x %04x %04x %04x, which is not a"
-		    " block that is running; only the PMIC's keys will be watched\n",
-		    (unsigned)KPD_PHYS, state[0], state[1], state[2], state[3], state[4]);
+	if (kpd == 0) {
+		have_keypad = false;
+		printf("mt6895-keys: cannot map keypad at %#x; only the PMIC's keys will be watched\n",
+		    (unsigned)KPD_PHYS);
 	} else {
-		/*
-		 * Start the block, in the order kpd_pdrv_probe uses: enable first, then the debounce
-		 * period. The period the phone asks for is 1024, which is what bits 13:0 hold.
-		 */
-		wr16(KP_ENABLE, (uint16_t)(rd16(KP_ENABLE) | 0x1u));
-		wr16(KP_DEBOUNCE, (uint16_t)1024u);
+		uint16_t sel_before = rd16(KP_SEL);
+		uint16_t en_before = rd16(KP_EN);
+		uint16_t deb_before = rd16(KP_DEBOUNCE);
 
-		read_state(state);
-		printf("mt6895-keys: the keypad reads %04x %04x %04x %04x %04x every %u ms; "
-		    "line %u is volume down\n", state[0], state[1], state[2], state[3], state[4],
-		    poll_ms, LINE_VOLUMEDOWN);
+		have_keypad = !((sel_before == 0xffffu && en_before == 0xffffu && deb_before == 0xffffu) ||
+		    (sel_before == 0u && en_before == 0u && deb_before == 0u));
+		if (!have_keypad) {
+			read_state(state);
+			printf("mt6895-keys: keypad at %#x dead (sel=%04x en=%04x deb=%04x mem=%04x %04x); "
+			    "only the PMIC's keys will be watched\n",
+			    (unsigned)KPD_PHYS, sel_before, en_before, deb_before, state[0], state[1]);
+		} else {
+			uint16_t sel_after = sel_before;
+
+			/* Keep LK's row/col enable mask, ensure bit 0 (double-key mode) is clear. */
+			if (sel_before & 0x1u) {
+				sel_after = (uint16_t)(sel_before & ~0x1u);
+				wr16(KP_SEL, sel_after);
+			}
+			wr16(KP_DEBOUNCE, (uint16_t)1024u);
+			wr16(KP_EN, (uint16_t)0x1u);
+			delay(5000);
+
+			read_settled(state);
+			printf("mt6895-keys: keypad sel=%04x->%04x en=%04x->%04x deb=%04x; "
+			    "reads %04x %04x %04x %04x %04x every %u ms (line %u = vol-down)\n",
+			    sel_before, rd16(KP_SEL), en_before, rd16(KP_EN), rd16(KP_DEBOUNCE),
+			    state[0], state[1], state[2], state[3], state[4], poll_ms, LINE_VOLUMEDOWN);
+		}
 	}
 	printf("mt6895-keys: polling every %u ms; PMIC bit %u is power, bit %u volume up\n",
 	    poll_ms, MT6363_POWER_BIT, MT6363_HOME_BIT);
-	if (keylog_level >= 1) {
+	if (keylog_level >= 1 && kpd != 0) {
 		dump();
 	}
 
@@ -462,7 +482,9 @@ keys_thread(__unused void *parameter, __unused wait_result_t result)
 		uint16_t now[KP_STATE_REGS];
 		bool sent = false;
 
-		read_settled(now);
+		if (have_keypad) {
+			read_settled(now);
+		}
 		{
 			uint8_t keys_state = 0;
 			bool have_pmic = pmic_read(MT6363_KEYS_STATE, &keys_state);
@@ -534,7 +556,7 @@ keys_thread(__unused void *parameter, __unused wait_result_t result)
 		 * Any line that moved but is not one of ours: print it once, so that a mapping that is
 		 * wrong is visible rather than silent. This is what turns one press into a correction.
 		 */
-		if (keylog_level != 0 && !sent) {
+		if (have_keypad && keylog_level != 0 && !sent) {
 			for (unsigned r = 0; r < KP_STATE_REGS; r++) {
 				uint16_t moved = (uint16_t)(now[r] ^ state[r]);
 
@@ -550,8 +572,10 @@ keys_thread(__unused void *parameter, __unused wait_result_t result)
 				}
 			}
 		}
-		for (unsigned r = 0; r < KP_STATE_REGS; r++) {
-			state[r] = now[r];
+		if (have_keypad) {
+			for (unsigned r = 0; r < KP_STATE_REGS; r++) {
+				state[r] = now[r];
+			}
 		}
 		/*
 		 * Once a minute, not once a second: the log the loader carries back is four megabytes

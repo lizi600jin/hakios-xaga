@@ -3,9 +3,219 @@
 这份文档记录 xaga 音频链路的当前状态和三条未完的工作。数字和路径来自真机日志与
 镜像实查，推断的地方写明是推断。
 
-**结论先说：三条链路卡在同一个地方——`/System/Library/Audio/Plug-Ins/HAL` 这个
-挂载点没能被 `init.c` 的 bind 覆盖，所以 `mediaserverd` 一个音频插件都加载不了。
-这不是驱动的问题，是镜像构建的问题。修这一处，双扬和蓝牙 A2DP 会同时前进。**
+## 零、现在到哪一步了
+
+**蓝牙 A2DP 已经出声，音量条可以滑动，音量加与音量减都能调音量。**
+
+```
+boot-1067  蓝牙耳机（OPPO Enco Free4）放音乐有声音，SBC 编码
+           音量条显示蓝牙样式，可拖动
+           mediaserverd 的 CPU 从 4.35 s 涨到 19.30 s —— 一直在编码
+boot-1069  音量减修好（之前只有音量加能用）
+           长按音量减 + 电源能唤出关机菜单
+           短按音量加 + 电源能截屏
+```
+
+两条链路各自卡在一处，都不是驱动写错：
+
+| 链路 | 卡点 | 状态 |
+|---|---|---|
+| **蓝牙 A2DP** | `init.c` 的 HAL bind 只在 `flash_root_mode` 分支执行 | ✅ boot-1067 修好 |
+| **音量减** | `KP_ENABLE` 写成了 `KP_SEL`（`0x20` vs `0x24`） | ✅ boot-1069 修好 |
+| **双扬声器** | TFA9874 驱动没写，ADSP 固件缺失 | ❌ 还在原地 |
+
+§一 到 §十 保留完整的排查记录与实测数据。其中 §二「为什么 bind 失败」的判断
+（`bindfs` 覆盖不了真目录）**已被推翻**，真正原因是 `flash_root()` 从未执行，
+见下面 §零之一。保留原文是为了说明当时怎么走到的。
+
+---
+
+## 零之一、蓝牙 A2DP 是怎么通的
+
+### 症状
+
+耳机连上、能配对，但放音乐没有声音，音量条也拖不动。
+
+### 我最初的判断（错了一半）
+
+`/System/Library/Audio/Plug-Ins/HAL` 里只有一个悬空链接
+`RedwoodAudio.driver -> /redwood/lib/RedwoodAudio.driver`（目标不存在），
+而 `userland/build.sh` 明明会生成 `HakiosAudio.driver` 和
+`BTAudioHALPlugin.driver` 两个正确的链接。
+
+我以为是 `bindfs` 覆盖不了真目录 —— **这个判断是错的**。`bindfs` 允许 PID 1
+挂载到真目录。
+
+### 真正的原因
+
+`init.c` 里那段 bind 写在 `flash_root()` 内部，而 **xaga 启动不带 `root_apfs=`
+参数，`flash_root()` 从来没有执行过**。`LaunchDaemons` 之所以是对的，纯粹因为
+`system.apfs` 里它本身就是 `symlink -> /redwood/LaunchDaemons`；而
+`Audio/Plug-Ins/HAL` 是真目录，没有任何东西去覆盖它。
+
+### 修法
+
+在 `init.c` 的 `!flash_root_mode` 分支补一条，只在目标确实是真目录时 bind：
+
+```c
+if (!flash_root_mode) {
+    struct stat hal_st;
+
+    check(synthetic_dir("/System/Library/Caches=/System/Cryptexes/OS/System/Library/Caches"),
+          "the dyld shared cache reachable as /System/Library/Caches");
+    if (base[0] != '\0' && stat(in_image("/hal"), &hal_st) == 0 &&
+        lstat("/System/Library/Audio/Plug-Ins/HAL", &hal_st) == 0 &&
+        (hal_st.st_mode & S_IFMT) == S_IFDIR) {
+        check(bind_dir(in_image("/hal"), "/System/Library/Audio/Plug-Ins/HAL"),
+              "our audio HAL plug-ins on /System/Library/Audio/Plug-Ins/HAL");
+    }
+}
+```
+
+将来重建 `system.apfs` 把 HAL 做成符号链接时，`lstat` 不是 `S_IFDIR` 会自动跳过，
+两种形态都兼容。
+
+### 验证
+
+```
+LS /System/Library/Audio/Plug-Ins/HAL
+  dir 2 .                              ← inode 2 = 挂载点，bind 确实生效
+  dir 2 ..
+  dir 470 HakiosAudio.driver           ← inode 470 = /redwood/hal 里的那个
+  dir 465 BTAudioHALPlugin.driver
+```
+
+`RedwoodAudio.driver` 彻底消失。
+
+### 为什么 A2DP 需要那个插件
+
+`BTAudioHALPlugin` 通过 `com.apple.BTAudioHALPlugin.xpc` 与 `bluetoothd` 对接，
+`bluetoothd` 在它连上之后才注册 AVDTP endpoint。插件不存在 → 没人连 XPC →
+没有 endpoint → 耳机发来的 `PSM 0x0019` L2CAP 连接请求石沉大海。
+
+它同时负责接 AVRCP 送来的音量，这也是音量条之前拖不动的原因：
+
+```
+"A2DP : Volume received from bluetoothd: volume %f Device %{public}@"
+```
+
+---
+
+## 零之二、音量减：两个 bug
+
+### 症状
+
+音量加能调，音量减完全没反应。`keylog=1` 下按音量减，日志一条都不出。
+
+### 实测数据（在原厂 Android 上抓的对照）
+
+```
+$ getevent -lt /dev/input/event1          # event1 = mtk-kpd
+[233.509904] EV_KEY  KEY_VOLUMEDOWN  DOWN
+[235.405897] EV_KEY  KEY_VOLUMEDOWN  UP
+[238.533638] EV_KEY  KEY_VOLUMEDOWN  DOWN
+[240.424566] EV_KEY  KEY_VOLUMEDOWN  UP
+```
+
+音量减确实走 `mtk-kpd`（keypad `0x1c00e000`），报的是 `KEY_VOLUMEDOWN`（114）。
+KEY bitmap 精确解码也印证：
+
+```
+mtk-pmic-keys:  bit 115(KEY_VOLUMEUP) + 116(KEY_POWER)
+mtk-kpd:        bit 114(KEY_VOLUMEDOWN) 仅此一个
+```
+
+### Bug 1：`0x20` 是 `KP_SEL`，不是 `KP_EN`
+
+```c
+/* 旧（错） */
+#define KP_ENABLE  0x20
+wr16(KP_ENABLE, rd16(KP_ENABLE) | 0x1);
+```
+
+`0x20` 的 bit 0 是 **double/extend-key 模式**，而 xaga 的 DTBO 写的是
+`mediatek,use-extend-type = <0x00>`（单键模式）。这一行把 LK 配好的 `0x1c70`
+改成了 `0x1c71`，直接破坏单键扫描，还扫出 `7fd7 affd` 这种假位。
+
+真正的使能寄存器是 `0x24`（`KP_EN`）——`mtk-kpd.ko` 在 suspend/resume 里写
+`strh #1, [base+0x24]`，UEFI 的 `KeypadDeviceLib.c` 也是写 `0x24 = 1`。
+
+```c
+/* 新（对） */
+#define KP_SEL  0x20    /* bit 0 = double/extend-key mode，xaga 是 0 */
+#define KP_EN   0x24    /* bit 0 = 1 才真正使能扫描 */
+```
+
+### Bug 2：把正常空闲态误判成「keypad 没运行」
+
+```c
+/* 旧（错） */
+have_keypad = !(state 全 0xffff || state 全 0);
+```
+
+`KP_MEM1..5` 是**低有效**，没按键时正常就是 `ffff ffff ffff ffff ffff`。
+一开机只要干净空闲，`have_keypad` 立刻变 false，音量减的上报循环整段被跳过。
+
+```c
+/* 新（对）：改查控制寄存器 */
+have_keypad = !((sel == 0xffff && en == 0xffff && deb == 0xffff) ||
+                (sel == 0 && en == 0 && deb == 0));
+```
+
+第二个 bug 尤其隐蔽：**`ffff` 是正常值，不是坏值。**
+
+### 顺带补的内存屏障
+
+`rd16`/`wr16`/`rd32` 加了 `dmb oshld` / `dmb oshst` / `dsb osh`。MMIO 读写没有屏障时，
+编译器或 CPU 可能重排，读到上一次的旧值。
+
+### 验证
+
+修复后正常空闲态是 `ffff ffff ffff ffff 00ff`（不再是 `7fd7 affd`），按音量减：
+
+```
+[ 79.390685] mt6895-keys: line 0 up
+[ 94.693446] mt6895-keys: line 0 down        ← 音量减按下
+[ 94.736081] mt6895-keys: pmic bit 1 down (register 1c)   ← 同时按了电源
+[ 96.518814] mt6895-keys: line 0 up
+[103.031875] mt6895-keys: 20 changes so far
+```
+
+`changes` 正常递增，长按音量减 + 电源能唤出关机菜单。
+
+---
+
+## 零之三、编解码器：现在是 SBC
+
+`bluetoothd` 支持三种（`strings` 实查）：
+
+```
+AVDTP_CODEC_SBC
+AVDTP_CODEC_MPEG_AAC
+AVDTP_CODEC_APPLE_AACELD
+```
+
+`BTAudioHALPlugin` 里两种编码器都在：
+
+```
+10SBCEncoder
+#-10AACEncoder      ← C++ 修饰符号，AAC 编码器确实在里面
+10AACDecoder
+15A2DPAudioDevice
+```
+
+**当前实际用的是 SBC。** 这与 Android 侧一致——xaga 的 A2DP offload 本来就是关的
+（`ro.bluetooth.a2dp_offload.supported=false`），所以软件 SBC 编码不是降级。
+
+**AAC 能不能开起来还没试。** 障碍是 `system.apfs` 里 `AudioToolbox` 只见资源文件
+（`*.loctable` / `nib`），主二进制不在；而 AAC 编码走 `AudioConverter`。
+但 `BTAudioHALPlugin` 自带 `AACEncoder`，所以也可能不需要 `AudioToolbox`——
+要等实测。AAC 音质优于 SBC，值得后续单独排一次。
+
+---
+
+**结论：蓝牙 A2DP 已出声；双扬声器还卡在驱动与 ADSP 固件。下面 §一 起是完整的
+排查记录与实测数据。**
 
 ---
 
