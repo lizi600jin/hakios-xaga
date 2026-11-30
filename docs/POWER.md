@@ -297,6 +297,29 @@ sysctl kern.hakios.power.voltage_uv kern.hakios.power.current_ua
 
 ---
 
+## 十之一、快充：实测与差距
+
+**这一节是 2026-11-30 之后补的。电池采样与 IOKit 发布已经完整，但充电控制
+只做到了「读」——`chg_ctrl=0` 是只读，写路径还在设计。**
+
+**详见单独的 [CHARGE.md](CHARGE.md)：**
+
+```
+现在的极限：5 V / 500 mA ≈ 2.5 W（AICR 停在出厂默认 0x12）
+安卓同条件：9.18 V × 1.75 A → 电荷泵 2:1 → 4.43 V / 6.2 A = 27.5 W
+目标：      MIPPS 满血 67 W
+```
+
+**已经打通的：**
+- **VBUS 读到了（`vbus_mon=1` 清 POWER_CTRL bit6，`0x70` 从 0 变成 5125 mV）**
+- **AICR / ICHG 的寄存器编码全部核对（`0x34:0x22` 与 `0x34:0x26`）**
+- **CC 与 BC1.2 的状态解码（`0x1c` = Rp 3A，`0x0d` = SDP，两者矛盾待解）**
+- **安卓侧 7 个 PDO、PD 协商状态、MIPPS 验签结果全部抓齐**
+
+**还缺三层驱动：TCPC 的 PD 状态机、SC8561 电荷泵、MIPPS 验签。**
+
+---
+
 ## 十一、已知未完成
 
 | 项 | 状态 |

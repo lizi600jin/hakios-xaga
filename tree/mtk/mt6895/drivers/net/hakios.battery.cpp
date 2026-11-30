@@ -34,6 +34,7 @@ private:
 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
 	void stopPolling();
 	void refresh();
+	void publishDiagnostics(const struct hakios_power_sample &sample);
 	void number(const char *key, int value);
 	void flag(const char *key, bool value);
 };
@@ -80,18 +81,61 @@ enum {
 };
 
 void
+AppleSmartBattery::publishDiagnostics(const struct hakios_power_sample &sample)
+{
+	flag("HakiosChargerDataValid", sample.charger_error == 0);
+	number("HakiosChargerErrno", sample.charger_error);
+	if (sample.charger_error == 0) {
+		number("HakiosChgTop1", sample.chg_top1);
+		number("HakiosChgTop2", sample.chg_top2);
+		number("HakiosChgStat", sample.chg_stat);
+		number("HakiosChgStat0", sample.chg_stat0);
+		number("HakiosChgEoc", sample.chg_eoc);
+	}
+	number("HakiosBuckConfigErrno", sample.buck_config_error);
+	if (sample.buck_config_error == 0) {
+		number("HakiosChgAicr", sample.chg_aicr);
+		number("HakiosChgIchg", sample.chg_ichg);
+		number("HakiosChgBc12Stat", sample.chg_bc12_stat);
+	}
+	number("HakiosTcpcErrno", sample.tcpc_error);
+	if (sample.tcpc_error == 0) {
+		number("HakiosTcpcRoleCtrl", sample.tcpc_role_ctrl);
+		number("HakiosTcpcCcStatus", sample.tcpc_cc_status);
+		number("HakiosTcpcPowerStatus", sample.tcpc_power_status);
+		number("HakiosTcpcPowerCtrl", sample.tcpc_power_ctrl);
+	}
+	number("HakiosTcpcVbusErrno", sample.tcpc_vbus_error);
+	if (sample.tcpc_vbus_error == 0) {
+		number("HakiosTcpcVbusRaw", sample.tcpc_vbus_raw);
+	}
+	flag("HakiosChgVbusValid", sample.tcpc_error == 0 && sample.chg_vbus_mv >= 0);
+	if (sample.tcpc_error == 0 && sample.chg_vbus_mv >= 0) {
+		number("HakiosChgVbusMv", sample.chg_vbus_mv);
+	}
+	flag("HakiosArbDataValid", sample.arb_valid);
+	if (sample.arb_valid) {
+		number("HakiosArbTargetMa", static_cast<int>(sample.arb_target_ma));
+		number("HakiosArbEnvelopeMa", static_cast<int>(sample.arb_envelope_ma));
+		number("HakiosArbReasons", static_cast<int>(sample.arb_reasons));
+	}
+}
+
+void
 AppleSmartBattery::refresh()
 {
 	struct hakios_power_sample sample {};
 	int error = hakios_power_read_sample(&sample);
 
+	if (error == 0 || published) {
+		publishDiagnostics(sample);
+	}
 	if (error != 0) {
 		if (errors++ < 4) {
 			IOLog("hakios-battery: NFG1000B sample failed, errno=%d\n", error);
 		}
 		if (published) {
 			flag("HakiosDataValid", false);
-			flag("HakiosChargerDataValid", false);
 			setIsCharging(false);
 			setExternalChargeCapable(false);
 			setTimeRemaining(-1);
@@ -133,11 +177,9 @@ AppleSmartBattery::refresh()
 	flag("AppleRawExternalConnected", external);
 	flag("FullyCharged", full);
 	flag("HakiosDataValid", true);
-	flag("HakiosChargerDataValid", chargerValid);
 	flag("HakiosChargeEnabled", enabled);
 	number("HakiosChargerState", state);
 	number("HakiosChargeBlock", static_cast<int>(block));
-	number("HakiosChargerErrno", sample.charger_error);
 
 	setCurrentCapacity(sample.soc);
 	setMaxCapacity(100);
