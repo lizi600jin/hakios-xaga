@@ -18,10 +18,20 @@
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
+#include <machine/machine_routines.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
 
 #include "MiniIOSurface.h"
+
+/*
+ * Mapping a physical range, for the kHakiosMmio selector: the display engine's
+ * registers live in blocks this driver does not otherwise touch (LARB, MMSYS,
+ * OVL0/1, DSI0), and reading one of them is how the scanout layout gets worked
+ * out without a kernel build per register.
+ */
+extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern "C" void ml_io_unmap(vm_offset_t address, vm_size_t size);
 
 extern "C" {
 struct mali610_gpu_info {
@@ -146,6 +156,28 @@ enum {
 
 	kHakiosSurface                  = 0x7e,
 	kHakiosShow                     = 0x7f,
+	/*
+	 * Read or write one 32-bit register of a mapped block.
+	 *
+	 * Working out where the display engine reads its picture from means reading
+	 * registers in blocks the driver does not otherwise touch: LARB's port 9
+	 * NONSEC_CON (whether this path goes through the display IOMMU), MMSYS_OVL_CON
+	 * (whether OVL0/1 feed 4/6 through the cascade), OVL0/1's own l1 address, and
+	 * DSI0's frame timing. Each of those is one 32-bit read at an absolute
+	 * physical address, and the alternative was a new kernel build for every one.
+	 *
+	 * The block is ml_io_map()ed, read (or written), and unmapped again, so this
+	 * does not keep a mapping alive and cannot be handed a different address
+	 * between the read and the write.
+	 *
+	 *   in:  addr (uint64), value (uint32), write (uint32)
+	 *   out: value (uint32), read back after a write
+	 *
+	 * Only blocks that are already powered are meant to be probed: reading a
+	 * register of a block whose clock is off is not a diagnostic, whatever it
+	 * returns.
+	 */
+	kHakiosMmio                    = 0x80,
 
 	kDrmSyncobjCreate               = 0xbf,
 	kDrmSyncobjDestroy              = 0xc0,
@@ -442,6 +474,12 @@ struct hakios_show {
 	uint32_t height;
 	uint32_t rowBytes;
 	uint32_t pad;
+};
+
+struct hakios_mmio {
+	uint64_t addr;          /* absolute physical address, 4-byte aligned */
+	uint32_t value;         /* the value read, or the value written */
+	uint32_t write;         /* 0: read; 1: write, and read back */
 };
 
 static_assert(sizeof(struct mali610_gpu_info) == 112, "drm_panthor_gpu_info size");
@@ -2669,6 +2707,7 @@ HakiosMali610UserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		struct drm_syncobj_timeline_array sync_tarr;
 		struct hakios_surface surface;
 		struct hakios_show show;
+		struct hakios_mmio mmio;
 		uint8_t raw[256];
 	} r;
 	size_t size = args->structureInputSize;
@@ -2741,6 +2780,71 @@ HakiosMali610UserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		}
 		ret = waitSyncTargetsUnlocked(handles, points, r.sync_twait.count_handles,
 		    r.sync_twait.flags, r.sync_twait.timeout_nsec, &r.sync_twait.first_signaled);
+		goto out;
+	}
+	case kHakiosMmio: {
+		/*
+		 * One 32-bit access to an absolute physical address, for reading the
+		 * display engine's own registers while working out where it scans from.
+		 *
+		 * Only blocks this driver can prove are powered are reachable. Reading a
+		 * register in a block whose clock is off does not return an error on this
+		 * SoC: the bus never answers, the read never retires, and the calling
+		 * thread waits there for good. LARB (0x14020000) did exactly that on the
+		 * first attempt -- 0x140213a4, the port 9 NONSEC_CON that would have said
+		 * whether the display path goes through an IOMMU. Until something can
+		 * show that block is up, it is not on this list.
+		 *
+		 * MMSYS, OVL4/6 and DSI0 are: the panel is scanning out of them right
+		 * now, and dispDump() reads OVL4/6 on every fb_disp line.
+		 */
+		static const struct {
+			uint64_t lo, hi;
+			const char *name;
+		} kPowered[] = {
+			{ 0x14000000ull, 0x14001000ull, "mmsys" },
+			{ 0x14004000ull, 0x14005000ull, "ovl4" },
+			{ 0x14017000ull, 0x14018000ull, "dsi0" },
+			{ 0x14404000ull, 0x14405000ull, "ovl6" },
+		};
+		bool powered = false;
+
+		if (r.mmio.addr == 0ull || (r.mmio.addr & 3ull) != 0ull ||
+		    r.mmio.addr > 0xffffffffull || r.mmio.write > 1u) {
+			return kIOReturnBadArgument;
+		}
+		for (size_t i = 0; i < sizeof(kPowered) / sizeof(kPowered[0]); i++) {
+			if (r.mmio.addr >= kPowered[i].lo && r.mmio.addr < kPowered[i].hi) {
+				powered = true;
+				break;
+			}
+		}
+		if (!powered) {
+			return kIOReturnUnsupported;
+		}
+		/*
+		 * ml_io_map takes a page-aligned physical address and maps one page, and
+		 * the caller reaches into it with the offset inside that page. Passing a
+		 * register address straight in -- 0x14004f40 for OVL4's layer zero --
+		 * maps from 0x14004000 but then adds 0xf40 to a window that already
+		 * starts there, so the read lands at 0x14005e80, past the mapping. That
+		 * faulted, which is why the first attempt read nothing and stopped.
+		 */
+		const uint64_t page = r.mmio.addr & ~(uint64_t)(PAGE_SIZE - 1);
+		const uint64_t within = r.mmio.addr - page;
+		vm_offset_t window = ml_io_map((vm_offset_t)page, PAGE_SIZE);
+
+		if (window == 0) {
+			return kIOReturnNoMemory;
+		}
+		volatile uint32_t *reg = (volatile uint32_t *)(window + within);
+
+		if (r.mmio.write != 0u) {
+			*reg = r.mmio.value;
+			__builtin_arm_dsb(0xf);
+		}
+		r.mmio.value = *reg;
+		ml_io_unmap(window, PAGE_SIZE);
 		goto out;
 	}
 	case kHakiosShow: {
