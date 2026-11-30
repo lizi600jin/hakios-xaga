@@ -1,0 +1,18 @@
+diff --git a/userland/src/init.c b/userland/src/init.c
+--- a/userland/src/init.c
++++ b/userland/src/init.c
+@@ -1642,10 +1642,13 @@ main(int argc, char **argv, char **envp)
+ 		    "/System/Library/Frameworks/FileProvider.framework/PlugIns/"
+ 		    "LocalStorageFileProvider.appex";
+ 		const char *from = "/private/var/hakios/LocalStorageFileProvider.appex";
++		const char *localstorage_bindfs = boot_arg("localstorage_bindfs");
+ 		struct stat st;
+ 		const char *why = NULL;
+ 
+-		if (stat(from, &st) != 0) {
++		if (localstorage_bindfs != NULL && strcmp(localstorage_bindfs, "0") == 0) {
++			why = "localstorage_bindfs=0 (using the system APFS bundle)";
++		} else if (stat(from, &st) != 0) {
+ 			why = "no bundle on the data volume";
+ 		} else if ((st.st_mode & S_IFMT) != S_IFDIR) {
+ 			why = "the data volume's copy is not a directory";
