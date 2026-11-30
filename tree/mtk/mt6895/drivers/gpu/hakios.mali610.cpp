@@ -1964,9 +1964,17 @@ HakiosMali610UserClient::groupSubmit(struct drm_panthor_group_submit *req)
 	if (req->queue_submits.count == 0u) {
 		return kIOReturnSuccess;
 	}
+	/*
+	 * The count is a sanity bound, not a hardware limit. Linux's panthor walks the array
+	 * with drm_array_iterator and never caps it; Mesa's panvk packs one entry per queue per
+	 * job, so a busy frame with three queues and several jobs each reaches the high teens.
+	 * 16 was too tight and rejected those with EINVAL, which PanVK reports as DeviceLost --
+	 * a misleading error for what is really "the driver's array bound was smaller than the
+	 * caller's batch". 64 leaves room for the same pattern at higher queue counts.
+	 */
 	if (req->queue_submits.array == 0ull ||
 	    req->queue_submits.stride < sizeof(struct drm_panthor_queue_submit) ||
-	    req->queue_submits.count > 16u) {
+	    req->queue_submits.count > 64u) {
 		return kIOReturnBadArgument;
 	}
 
