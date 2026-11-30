@@ -27,3 +27,7 @@ tools/runner-watchdog.sh
 tools/bridge-ntfy.sh
 *.ko
 *.fdt
+
+# 从真机 /vendor/firmware 提取、用脚本转成 C 头的厂商固件。
+# 体积大（nvt 847 KB、bt 双固件 2.45 MB），每次都能从原机重新生成，不入库。
+hakios.*_fw.h
