@@ -1445,10 +1445,14 @@ hakios_mt6895_i2c_peek_c6(void)
 	lck_mtx_unlock(&i2c6_lock);
 
 	if (i2c_bl_ready) {
-		extern void HakiosBacklightSyncInitial(uint32_t raw11, uint32_t min_raw, uint32_t max_raw);
+		/*
+		 * There used to be a call here to HakiosBacklightSyncInitial, declared extern. Nothing
+		 * in this tree ever defined it, so the reference was only ever satisfied by a stale
+		 * object file; rebuilding this file turned it into an undefined symbol. Whoever rings
+		 * the backlight server should bring the definition with them.
+		 */
 		int bl_raw_arg = 0;
 
-		HakiosBacklightSyncInitial((uint32_t)i2c_bl_cur_raw, KTZ8863A_RAW_MIN, KTZ8863A_RAW_MAX);
 		ktz8863a_register_dev();
 
 		/* Optional one-shot boot-arg bl_raw=<200..1967> for headless testing; 0/absent = read-only boot. */

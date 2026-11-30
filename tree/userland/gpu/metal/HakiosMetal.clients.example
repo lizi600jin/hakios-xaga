@@ -1,0 +1,5 @@
+# <Extensions>/HakiosMetal.bundle/HakiosMetal.clients
+# 每行一个进程名；"*" 放行所有。与 boot-arg metal=N 叠加：
+#   metal=1 只放 metal_test / metal_smoke；2 除 backboardd 外都放；3 全放。
+# Phase 1 只允许 smoke 程序；在像素比对通过前，绝不要写 backboardd / SpringBoard / WindowServer。
+metal_smoke
