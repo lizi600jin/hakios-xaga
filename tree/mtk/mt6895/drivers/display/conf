@@ -1,0 +1,15 @@
+# mtk/mt6895/drivers/display/conf: the panel's backlight.
+#
+# The screen is lit by the loader and nothing in this kernel has ever changed the brightness.
+# sysfs on the Android side calls it lcd-backlight, its compatible is "mediatek,disp-leds", and
+# the device tree points the display at disp_pwm0@1100e000 -- a one-page MMIO window, not an
+# I2C register and not the general-purpose PWM block at 0x11008000.
+#
+# This driver reads that page and, once a dump has named the duty-cycle word, writes it.
+
+driver BACKLIGHT
+	file    bsd/dev/hakios.mt6895_backlight.c
+	default n
+	help    the panel's brightness through disp_pwm0 at 0x1100e000 (bl=1): a dump of the page
+	help    first, then /dev/hakios-backlight takes dump / raw / set <off> <val> / level <0..4095>;
+	help    blamevel=<byte offset> names the duty word once a dump has found it

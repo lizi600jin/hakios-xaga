@@ -1,0 +1,95 @@
+--- a/mtk/mt6895/drivers/gpu/hakios.mali610.cpp
++++ b/mtk/mt6895/drivers/gpu/hakios.mali610.cpp
+@@ -919,7 +919,7 @@
+ 	uint64_t                        fUserMmioOffset;
+ 
+ 	struct panthor_bo *bo(uint32_t handle);
+-	void freeBoLocked(struct panthor_bo *b);
++	void detachBoLocked(struct panthor_bo *b, struct panthor_bo *retired);
+ 	void flushImportedSurfacesPreSubmitLocked(void);
+ 	void tagImportedSurfacesPostSubmitLocked(uint32_t hw_group, uint32_t queue_idx,
+ 	    uint64_t gpu_seq);
+@@ -1033,7 +1033,7 @@
+ }
+ 
+ void
+-HakiosMali610UserClient::freeBoLocked(struct panthor_bo *b)
++HakiosMali610UserClient::detachBoLocked(struct panthor_bo *b, struct panthor_bo *retired)
+ {
+ 	if (b->imported && fBos != NULL) {
+ 		uint32_t handle = (uint32_t)(b - fBos) + 1u;
+@@ -1044,6 +1044,17 @@
+ 			}
+ 		}
+ 	}
++	/* Transfer ownership before making the handle reusable. Never release through
++	 * b after unlocking: another thread can already have filled that slot. */
++	*retired = *b;
++	memset(b, 0, sizeof(*b));
++}
++
++/* No gPanthorLock: complete() may fault, acquire VM locks and unwind a UPL;
++ * descriptor/surface destruction can enter IOKit and IOSurface locks as well. */
++static void
++releaseRetiredBo(struct panthor_bo *b)
++{
+ 	if (b->memory != NULL) {
+ 		if (b->prepared) {
+ 			(void)b->memory->complete(kIODirectionInOut);
+@@ -2712,7 +2723,11 @@
+ 		}
+ 		for (uint32_t i = 0; fBos != NULL && i < PANTHOR_MAX_BOS; i++) {
+ 			if (fBos[i].memory != NULL) {
+-				freeBoLocked(&fBos[i]);
++				struct panthor_bo retired = {};
++				detachBoLocked(&fBos[i], &retired);
++				IOLockUnlock(gPanthorLock);
++				releaseRetiredBo(&retired);
++				IOLockLock(gPanthorLock);
+ 			}
+ 		}
+ 		if (fSyncobjs != NULL) {
+@@ -2817,6 +2832,23 @@
+ 
+ 	/* Dispatch sleeping/copyin operations without holding gPanthorLock across waits. */
+ 	switch (selector) {
++	case kDrmGemClose: {
++		if (r.gem_close.pad != 0u) {
++			ret = kIOReturnBadArgument;
++			goto out;
++		}
++		struct panthor_bo retired = {};
++		IOLockLock(gPanthorLock);
++		struct panthor_bo *b = bo(r.gem_close.handle);
++		if (b == NULL) {
++			ret = kIOReturnNotFound;
++		} else {
++			detachBoLocked(b, &retired);
++		}
++		IOLockUnlock(gPanthorLock);
++		releaseRetiredBo(&retired);
++		goto out;
++	}
+ 	case kHakiosBoCreateHost:
+ 		if (size < sizeof(struct hakios_bo_create_host)) {
+ 			ret = kIOReturnBadArgument;
+@@ -2970,19 +3002,6 @@
+ 
+ 	IOLockLock(gPanthorLock);
+ 	switch (selector) {
+-	case kDrmGemClose: {
+-		if (r.gem_close.pad != 0u) {
+-			ret = kIOReturnBadArgument;
+-			break;
+-		}
+-		struct panthor_bo *b = bo(r.gem_close.handle);
+-		if (b == NULL) {
+-			ret = kIOReturnNotFound;
+-		} else {
+-			freeBoLocked(b);
+-		}
+-		break;
+-	}
+ 	case kPanthorVmCreate:
+ 		ret = vmCreate(&r.vm_create);
+ 		break;

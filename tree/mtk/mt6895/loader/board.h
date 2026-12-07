@@ -23,6 +23,9 @@
 #ifndef BOARD_TITLE
 #define BOARD_TITLE             "XAGA (MT6895)"
 #endif
+/* Display byte order, matching the factory address programmed by the BTIF driver. */
+#define BOARD_BT_LOCAL_ADDRESS  { 0xbc, 0x61, 0x93, 0xb5, 0x10, 0x93 }
+#define BOARD_BT_COMPATIBLE     "mediatek,mt6637-bluetooth"
 /*
  * platform-name, chip-id, board-id and the model numbers are NOT set here: the kernel and the
  * user space in this tree are built for one platform (t8015 / 0x8015 / board-id 6, "redwood"), and
@@ -127,8 +130,15 @@
 #ifndef XNU_PHYS_BASE
 #define XNU_PHYS_BASE           0x100000000ULL
 #endif
+/*
+ * Round 11 / A1: the iomem walk says the next block can run to 0x21bb77fff before the first
+ * thing in the way. Take 0x11b000000 bytes, ending at 0x21b000000 with 11.47 MiB to spare:
+ * +432 MiB of headroom for Metal, the compressor and the daemons a Flutter application brings.
+ * Not 0x11bb80000 -- that ends 32 KiB past 0x21bb78000 and faults the box.
+ * BOARD_BT_LOCAL_ADDRESS / BOARD_BT_COMPATIBLE above are untouched.
+ */
 #ifndef XNU_MEM_SIZE
-#define XNU_MEM_SIZE            0x100000000ULL
+#define XNU_MEM_SIZE            0x11b000000ULL
 #endif
 
 /*

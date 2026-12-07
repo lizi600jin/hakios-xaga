@@ -32,6 +32,12 @@
 #define PMIF_VLDCLR_ACK          1u
 #define PMIF_SID_MT6363          4u
 #define PMIF_SID_MT6368          5u
+/*
+ * MT6685 companion on this board's SPMI SID9. Reads are admitted; writes are
+ * restricted to AUDCLK 0x079e. Consumers must preserve every other field when
+ * changing bit2 (mt6685_set_dcxo); the transport does not provide an atomic RMW.
+ */
+#define PMIF_SID_MT6685          9u
 
 /* Vendor cadence; one budget shared by every phase and recovery. */
 #define PMIF_POLL_INTERVAL_US    10u
@@ -63,7 +69,8 @@ pmif_pmic_reg_writable(uint32_t addr)
 static inline pmif_status_t
 pmif_hdr_admit(uint32_t sid, uint32_t addr, bool write)
 {
-	if (sid != PMIF_SID_MT6363 && sid != PMIF_SID_MT6368) {
+	if (sid != PMIF_SID_MT6363 && sid != PMIF_SID_MT6368 &&
+	    (sid != PMIF_SID_MT6685 || (write && addr != 0x079eu))) {
 		return PMIF_E_SID;
 	}
 	if (addr > 0xffffu) {

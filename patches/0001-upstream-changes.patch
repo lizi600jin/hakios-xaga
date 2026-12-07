@@ -6934,7 +6934,7 @@ index a3be697..1aa64a1 100755
 +# where the rootfs is, only on the plists being in it, so the jobs are copied from whichever tree has
 +# them. JROOT overrides; the sysimage copy wins when it exists.
 +JROOT=${JROOT:-$DARWIN/rootfs}
-+[ -d $JROOT/usr/lib ] || JROOT=${IOS_ROOTFS:-/home/lizi/IOS/hackios/ios165/rootfs}
++[ -d "$JROOT/usr/lib" ] || JROOT=${IOS_ROOTFS:-$DARWIN/ios165/rootfs}
 +if [ ! -d $DARWIN/rootfs/usr/lib ] && [ -d $JROOT/usr/lib ] && [ -n "$DARWIN_JOBS" ]; then
 +	VOLUME=""
 +	[ -f $JROOT.slt ] && VOLUME="--root-volume $JROOT.slt"

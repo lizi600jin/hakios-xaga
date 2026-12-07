@@ -1,17 +1,47 @@
-release/     本地构建产物（用 wget 从 Releases 取，不提交）
-*.img
-*.bin
-!patches/*.bin
+# Build artifacts & local release binaries (keep release/*.sha256)
+release/*
+!release/*.sha256
 build/
 out/
 .DS_Store
 __pycache__/
 *.pyc
+*.o
+*.a
+*.dSYM/
+*.bak
+*.bak-*
 
-# 反汇编临时工作区（下载的上游源码副本 + 固件二进制）
+# Apple / iOS / XNU binaries & images (copyrighted or large build outputs)
+*.apfs
+*.dmg
+*.ipsw
+*.dylib
+*.ipa
+mach.development.*
+mach.release.*
+loader.bin
+boot-*.img
+*.img
+*.bin
+!patches/*.bin
+
+# Vendor proprietary firmware, kernel modules & device dumps
+*.ko
+*.mbn
+*.fdt
+*.dtb
+hakios.*_fw.h
+*_fw.h
+
+# Disassembly & scratch workspaces
 .csf-re/
+issues.jsonl
+.neon-report.md
+.touch-regression-report.md
+BRIEF-FROM-DSH.md
 
-# ---- 本地运维、AI 协作记录、厂商二进制与原始转储 ----
+# Local ops scripts, AI handoff logs & raw captures
 .github/workflows/remote-exec.yml
 docs/ci/cloud-bridge.md
 docs/headset-wip/WEB-REPLY-REVIEW.md
@@ -25,9 +55,3 @@ tools/cloud-job-runner.sh
 tools/preflight-b1.sh
 tools/runner-watchdog.sh
 tools/bridge-ntfy.sh
-*.ko
-*.fdt
-
-# 从真机 /vendor/firmware 提取、用脚本转成 C 头的厂商固件。
-# 体积大（nvt 847 KB、bt 双固件 2.45 MB），每次都能从原机重新生成，不入库。
-hakios.*_fw.h

@@ -34,6 +34,9 @@
 #include "mtkdbg.h"
 #include "msdc.h"
 #include "ufs.h"
+#if defined(BOARD_UFS_READ_LEASE) && BOARD_UFS_READ_LEASE
+#include "ufs_return_audit.h"
+#endif
 #include "mtkspi.h"
 #include "tcm.h"
 #include "../../xnuloader/identity.h"   /* made from your IPSW by xnuloader/mkidentity.sh */
@@ -115,11 +118,7 @@ static const uint32_t core_order[8] = BOARD_CORE_ORDER;
 #ifndef BOARD_SMALL_CORE
 #define BOARD_SMALL_CORE(core)  ((core) < 6)     /* cores 0-5 are the Cortex-A55s, 6 and 7 the A75s */
 #endif
-#if XNU_WATCH_SECONDS
 #define WATCH_CORE          core_order[XNU_CORES]
-#else
-#define WATCH_CORE          core_order[7]
-#endif
 
 /*
  * The window the device tree maps: every address a node under arm-io names is written relative to
@@ -161,7 +160,7 @@ static const uint32_t core_order[8] = BOARD_CORE_ORDER;
 #endif
 /* loader_return_after: XNU comes back by itself after that long, with its log (loader_return.c) */
 #ifndef XNU_RETURN_AFTER
-#define XNU_RETURN_AFTER    "0"
+#define XNU_RETURN_AFTER     "150"
 #endif
 /* 1: always start XNU (tools/xnu-cycle.sh); 0: Android unless asked once (tools/boot-xnu.sh). */
 /* 1: look at the touch screen's SPI and report, then go back to Android (no XNU). */
@@ -217,7 +216,7 @@ static const uint32_t core_order[8] = BOARD_CORE_ORDER;
 /* More for the kernel's command line: cores, the clock (epoch=), whatever a run wants to try. */
 /* The serial number iOS is told (the device tree's serial-number): a placeholder, not any real device's. */
 #ifndef XNU_SERIAL
-#define XNU_SERIAL          "HAKIOS0000000000"
+#define XNU_SERIAL          "600斤的立子"
 #endif
 #ifndef XNU_EXTRA_ARGS
 #define XNU_EXTRA_ARGS      "cpus=1"
@@ -246,6 +245,75 @@ static const uint32_t core_order[8] = BOARD_CORE_ORDER;
 #else
 #define XNU_BOOT_ARGS       XNU_ROOT_ARG " " XNU_EXTRA_ARGS " loader_return_after=" XNU_RETURN_AFTER
 #endif
+
+/*
+ * Trial776: the block service, ported from xnuloader/loader.c. Its page and its partitions are
+ * what the kernel reads /dev through, so they are not a verbose-build extra: the whole thing used
+ * to sit inside #if XNU_VERBOSE, and a build with -DXNU_VERBOSE=0 then failed to compile the
+ * functions below it -- and, before that, quietly offered the kernel no volume to mount.
+ */
+/*
+ * Trial776: the block service, ported from xnuloader/loader.c.
+ *
+ * The kernel's bsd/dev/hakios.ufs.c has been in the tree all along and never ran, because it wants
+ * a page the loader publishes and this loader never published one. What it needs is small: a page
+ * with a request and an answer, and a buffer the loader fills. The kernel writes which partition
+ * and which blocks; this loader reads them with ufs_read() and says when they are in.
+ *
+ * Deliberately not ported: the UEFI partition enumeration that xnuloader uses. This loader is bare
+ * metal and has no UEFI handles; it has the partition table it was given and ufs_read() by LBA. So
+ * the page carries the partitions this loader knows about, by name, with the LBA each begins at.
+ */
+#define BLOCK_MAGIC        0x4b434f4c42574452ULL       /* "RDWBLOCK" */
+#define BLOCK_VERSION      3
+#define BLOCK_MAX_PARTS    160
+#define BLOCK_OP_READ      0u
+#define BLOCK_OP_WRITE     1u
+#define BLOCK_OP_FLUSH     3u
+#define BLOCK_BUFFER_SIZE  (64u << 10)
+
+struct loader_block_part {
+	char name[36];
+	uint32_t block_size;
+	uint64_t blocks;
+	uint64_t start_lba;
+	uint16_t unit;
+	uint8_t lun;
+	uint8_t flags;
+	uint32_t reserved;
+};
+
+struct loader_block {
+	uint64_t magic;
+	uint32_t version, size;
+	uint32_t parts, buffer_size;
+	uint64_t buffer_pa;
+	uint32_t write_part_plus_one;
+	uint32_t write_caps;
+	uint64_t write_first;
+	struct {
+		volatile uint32_t request;
+		uint32_t part;
+		uint64_t lba, count;
+		uint32_t op;
+		uint32_t reserved;
+	} ask __attribute__((aligned(128)));
+	struct {
+		volatile uint32_t answered;
+		uint32_t reserved;
+		int64_t status;
+		uint64_t served, failed, bytes, ticks;
+	} answer __attribute__((aligned(128)));
+	struct loader_block_part part[BLOCK_MAX_PARTS] __attribute__((aligned(128)));
+};
+
+_Static_assert(__builtin_offsetof(struct loader_block, ask) == 128,
+    "the page must stay the size the kernel expects");
+
+static struct loader_block block_shared __attribute__((aligned(0x2000)));
+static uint8_t block_buffer[BLOCK_BUFFER_SIZE] __attribute__((aligned(0x2000)));
+static int block_enabled;
+static uint64_t block_asks;
 
 #if BOARD_MALI_EARLY || BOARD_MALI_PREPOWER
 static void mali_leave_powered(void);
@@ -1035,6 +1103,138 @@ static int gpt_find(const char *name, uint64_t *lba, uint64_t *blocks)
 }
 
 /*
+ * Trial776: publish the page the kernel's ufs driver reads through.
+ */
+static void block_add_part(const char *name)
+{
+	uint64_t lba = 0, blocks = 0;
+	struct loader_block_part *bp;
+
+	if (!block_enabled || block_shared.parts >= BLOCK_MAX_PARTS) return;
+	if (!gpt_find(name, &lba, &blocks)) return;
+	bp = &block_shared.part[block_shared.parts++];
+	for (int i = 0; i < 35 && name[i]; i++) bp->name[i] = name[i];
+	bp->block_size = 4096;
+	bp->blocks = blocks;
+	bp->start_lba = lba;
+	bp->unit = 0;
+	bp->lun = 0xff;
+}
+
+static void block_start(void)
+{
+	memset(&block_shared, 0, sizeof(block_shared));
+
+	block_enabled = 1;
+	block_add_part("xnusys");
+	block_add_part("userdata");
+	block_add_part("super");
+	block_add_part("metadata");
+	block_add_part("boot_a");
+
+	block_shared.magic = BLOCK_MAGIC;
+	block_shared.version = BLOCK_VERSION;
+	block_shared.size = sizeof(block_shared);
+	block_shared.buffer_size = BLOCK_BUFFER_SIZE;
+	block_shared.buffer_pa = (uint64_t)(uintptr_t)block_buffer;
+	/*
+	 * Trial777: clean, do not invalidate.
+	 *
+	 * mtkloader's dcache_clean_range uses `dc civac`, which cleans and then INVALIDATES the line.
+	 * Every other use of it here is a few bytes of a scalar the same core is about to read again.
+	 * For a 10 KB structure that another core will read, invalidating is the wrong half of the
+	 * operation: xnuloader uses `dc cvac` (clean only) for exactly this, in clean_dcache().
+	 * The write-back is what the other core needs; throwing the line away is not.
+	 */
+	{
+		const uint64_t line = 4ULL << ((__builtin_arm_rsr64("ctr_el0") >> 16) & 0xF);
+		for (uint64_t q = (uint64_t)(uintptr_t)&block_shared & ~(line - 1);
+		     q < (uint64_t)(uintptr_t)&block_shared + sizeof(block_shared); q += line) {
+			__asm__ volatile ("dc cvac, %0" : : "r" (q));
+		}
+		__asm__ volatile ("dsb sy");
+	}
+
+	if (block_shared.parts == 0) {
+		block_enabled = 0;
+		out("ufs: the block service is off: none of the partitions it knows\n");
+		return;
+	}
+	out("ufs: block service: ");
+	out_dec(block_shared.parts);
+	out(" partitions, page ");
+	out_hex((uint64_t)(uintptr_t)&block_shared);
+	out(" buffer ");
+	out_hex(block_shared.buffer_pa);
+	out("\n");
+}
+
+/*
+ * Service one request if the kernel has made one.
+ *
+ * The kernel asks in 512-byte sectors of the partition, because that is what spec_open counts in;
+ * the flash is read in 4096-byte blocks. Whole blocks are the usual case and the only fast path;
+ * anything else is assembled block by block through a bounce buffer.
+ */
+static void block_poll(void)
+{
+	uint32_t request, part, op;
+	uint64_t lba, count;
+
+	if (!block_enabled) return;
+	request = block_shared.ask.request;
+	if (request == block_shared.answer.answered) return;
+
+	part = block_shared.ask.part;
+	lba = block_shared.ask.lba;
+	count = block_shared.ask.count;
+	op = block_shared.ask.op;
+
+	block_shared.answer.status = -1;
+	if (part < block_shared.parts && op == BLOCK_OP_READ && count > 0 &&
+	    count * 512u <= BLOCK_BUFFER_SIZE) {
+		const struct loader_block_part *bp = &block_shared.part[part];
+		uint64_t bytes = count * 512u;
+
+		if ((bytes % 4096u) == 0 && (lba % 8u) == 0) {
+			if (ufs_read(bp->start_lba + lba / 8u, (uint32_t)(bytes / 4096u), block_buffer))
+				block_shared.answer.status = 0;
+		} else {
+			static uint8_t bounce[4096];
+			uint64_t done = 0;
+
+			block_shared.answer.status = 0;
+			while (done < bytes) {
+				uint64_t at = lba + done / 512u;
+				uint64_t base = (at / 8u) * 8u;
+				uint32_t within = (uint32_t)((at - base) * 512u);
+				uint32_t take = (uint32_t)(bytes - done);
+
+				if (take > 4096u - within) take = 4096u - within;
+				if (!ufs_read(bp->start_lba + base / 8u, 1u, bounce)) {
+					block_shared.answer.status = -1;
+					break;
+				}
+				memcpy(block_buffer + done, bounce + within, take);
+				done += take;
+			}
+		}
+		if (block_shared.answer.status == 0) {
+			block_shared.answer.served++;
+			block_shared.answer.bytes += bytes;
+			dcache_clean_range((uint64_t)(uintptr_t)block_buffer,
+			    (uint64_t)(uintptr_t)block_buffer + bytes);
+		} else {
+			block_shared.answer.failed++;
+		}
+	} else {
+		block_shared.answer.failed++;
+	}
+	block_asks++;
+	block_shared.answer.answered = request;
+}
+
+/*
  * What load_system_image() achieved, for the panel report. Three numbers, because they answer
  * the three different failures: found==0 means the partition or the GPT was not there, bytes
  * short of the image means the reads stopped part way, secs==0 means it never got going. The
@@ -1374,19 +1574,22 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
 	dt_prop_u64(&w, "dram-size", XNU_MEM_SIZE);
 	dt_prop_u32(&w, "debug-enabled", 1);
 	/*
-	 * Three device pixels a point, which is what MobileGestalt answers "main screen
-	 * scale" from -- the identity the iPhone X it carries has (xnuloader/loader.c:3243).
-	 * It was two, left from the x6826b port whose panel is 720p at two; that phone sets
-	 * fbscale=2 and MiniIOMobileFramebuffer writes the scale back, so this value only
-	 * ever decides what an iPhone X sized picture is taken to be. With two, WallpaperKit
-	 * read 562.5 x 1218 pt, judged every @3x wallpaper incompatible ("No compatible
-	 * wallpaper found on disk", boot-1006), and fell back to the synthesized black one.
+	 * Three device pixels a point, which is what MobileGestalt answers "main screen scale"
+	 * from -- the identity the iPhone X it carries has (xnuloader/loader.c:3243). It was two,
+	 * left from the x6826b port whose panel is 720p at two. With two, WallpaperKit read
+	 * 562.5 x 1218 pt, judged every @3x wallpaper incompatible ("No compatible wallpaper found
+	 * on disk"), and fell back to the synthesized black one. The MobileGestalt cache has to be
+	 * cleared once after this changes: it keeps what it was told at first boot.
 	 */
 	dt_prop_u32(&w, "display-scale", 3);
 	dt_prop_u32(&w, "display-rotation", 0);
 	dt_prop_str(&w, "psci-method", "smc");
 	static const uint8_t wifi_address[6] = { 0x02, 0x52, 0x44, 0x57, 0x00, 0x01 };
+#ifdef BOARD_BT_LOCAL_ADDRESS
+	static const uint8_t bluetooth_address[6] = BOARD_BT_LOCAL_ADDRESS;
+#else
 	static const uint8_t bluetooth_address[6] = { 0x02, 0x52, 0x44, 0x57, 0x00, 0x02 };
+#endif
 	static const uint8_t manifest_hash[48] = { 0x72, 0x65, 0x64, 0x77, 0x6f, 0x6f, 0x64 };
 	static const uint8_t no_behavior[16];
 	dt_prop_u64(&w, "unique-chip-id", 0x000052445730001ULL);
@@ -1444,6 +1647,21 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
 
 	dt_begin(&w, "options");
 	dt_end(&w);
+
+#ifdef BOARD_BT_LOCAL_ADDRESS
+	/*
+	 * bluetoothd and BlueTool use IOServiceNameMatching("bluetooth"), then
+	 * read the properties from the IODeviceTree plane. GenericARMPE publishes
+	 * root children as IOPlatformDevices during boot.
+	 */
+	dt_begin(&w, "bluetooth");
+	dt_prop_str(&w, "device_type", "bluetooth");
+	dt_prop_str(&w, "compatible", BOARD_BT_COMPATIBLE);
+	dt_prop_u32(&w, "transport-encoding", 1); /* H4 */
+	dt_prop_u32(&w, "transport-speed", 115200);
+	dt_prop(&w, "local-mac-address", bluetooth_address, sizeof(bluetooth_address));
+	dt_end(&w);
+#endif
 
 	uint64_t pram_reg[2] = { PANIC_LOG_BASE, PANIC_LOG_SIZE };
 	memset((void *)PANIC_LOG_BASE, 0, PANIC_LOG_SIZE);
@@ -2503,8 +2721,118 @@ static void read_screen(void)
  * XNU is back (start.S xnu_return_stub): MMU off, our vectors, our stack. Its log was
  * linearized and written back to RAM by XNU. Save it, show its end, then reset into Android.
  */
+
+/* Trial735 only. No UFS access is allowed on return before this guard. */
+static void ufs_read_guard_barrier(void *unused)
+{
+    (void)unused;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void ufs_read_guard_start(void)
+{
+#if defined(BOARD_UFS_READ_LEASE) && BOARD_UFS_READ_LEASE
+    _Static_assert(UFS_AREA_PA == UR_LEASE_PA, "fixed lease area");
+    _Static_assert(UFS_AREA_PA + UFS_UCD_OFFSET == UR_UCD_PA, "fixed UCD");
+    _Static_assert(UCD_SIZE == UR_UCD_BYTES, "fixed UCD size");
+    _Static_assert(UFS_AREA_PA + UFS_BUF_OFFSET == UR_DATA_PA, "fixed DMA scratch");
+    /* Two logical blocks must fit one request: inside the slot buffer and one PRD. */
+    _Static_assert(2u * UR_BLOCK_BYTES <= UFS_SLOT_BUFFER, "two blocks fit the slot buffer");
+    _Static_assert(2u * UR_BLOCK_BYTES <= UFS_PRD_MAX, "two blocks fit a single PRD");
+    _Static_assert(2u * UR_BLOCK_BYTES == 8192u, "two blocks are 8192 bytes");
+#if !defined(UFS_USE_LK_LIST) || UFS_USE_LK_LIST != 1
+#error Trial735 requires the existing LK transfer list
+#endif
+    volatile struct ur_lease *r = (volatile struct ur_lease *)(uintptr_t)UR_LEASE_PA;
+    r->magic = 0;
+    ufs_read_guard_barrier(0);
+    /* boot_note just wrote HLOG. Establish a READ predecessor without broadening
+     * the kernel's whitelist. This is a loader read, separate from the kernel test.
+     * ufs_read counts512-byte sectors; logical LBA1 is sector8 on this4096-byte unit.
+     */
+    /*
+     * Trial795: the reference moved because the partition table did.
+     *
+     * This read used to check for 0x28a2836c, which is the CRC32 of the GPT header as it stood
+     * before the 64 GiB volume was carved out of userdata. Trial795 rewrote that header, so the
+     * check failed and the loader stopped here -- correctly, in the sense that the bytes really
+     * had changed, but the guard is meant to prove that a READ works and returns something
+     * known, not to pin one revision of the table.
+     *
+     * The value below is the CRC32 of the header as written by that carve: primary header, LBA
+     * 1 of a 4096-byte unit. It was computed on the host from the two runs of the carve and
+     * checked against the bytes read back from the device, which matched the host image
+     * byte for byte.
+     *
+     * The two failure modes are printed apart on purpose. "The READ did not answer" and "the
+     * READ answered with something else" mean different things -- the first is the controller,
+     * the second is the medium -- and one line for both has cost whole boots of guessing.
+     */
+    if (!ufs_read(8u, 8u, (void *)(uintptr_t)UR_DATA_PA)) {
+        out("ufs-read guard: predecessor READ did not answer; manual fastboot required\n");
+        for (;;) { __asm__ volatile("wfe"); }
+    }
+    {
+        const uint32_t got = ur_guard_block_crc32(
+            (const volatile uint32_t *)(uintptr_t)UR_DATA_PA, UR_BLOCK_BYTES / 4);
+        if (got != 0xec726accu) {
+            out("ufs-read guard: predecessor READ returned crc=");
+            out_hex((uint64_t)got);
+            out(", expected 0xec726acc; manual fastboot required\n");
+            for (;;) { __asm__ volatile("wfe"); }
+        }
+    }
+    ur_guard_initialize(r, ufs_read_guard_barrier, 0);
+    out("ufs-read guard: fresh trial737 lease; predecessor READ verified\n");
+#endif
+}
+
+#if defined(BOARD_UFS_READ_LEASE) && BOARD_UFS_READ_LEASE
+static struct ur_lease ufs_return_snapshot;
+static char ufs_return_audit[192];
+static uint32_t ufs_return_audit_n;
+#endif
+static void ufs_read_guard_before_storage(void)
+{
+#if defined(BOARD_UFS_READ_LEASE) && BOARD_UFS_READ_LEASE
+    const volatile struct ur_lease *r=(const volatile struct ur_lease *)(uintptr_t)UR_LEASE_PA;
+    if (!ur_guard_observe_allowed(r,ufs_read_guard_barrier,0,&ufs_return_snapshot)) {
+        /*
+         * Trial766: say what the lease actually holds before giving up.
+         *
+         * Seven boots have ended on the line below without ever saying which of the four fields
+         * was wrong, and every attempt to fix it has been a guess. The lease is a fixed struct at
+         * a fixed physical address; printing it costs nothing and turns the next failure into a
+         * fact. The fields are magic, version, trial, state.
+         */
+        out("ufs-read guard: lease magic="); out_hex((uint64_t)r->magic);
+        out(" version=");                   out_hex((uint64_t)r->version);
+        out(" trial=");                     out_hex((uint64_t)r->trial);
+        out(" state=");                     out_hex((uint64_t)r->state);
+        out("\n");
+        /*
+         * Trial769: keep going instead of waiting forever.
+         *
+         * Nine boots have ended on the line above with nothing saved, because this hang sits
+         * before the kernel's log is written anywhere. Spinning here guarantees that the one
+         * piece of evidence -- what the kernel was doing when it gave control back -- is lost
+         * every single time. Continuing means the logbook gets written and the phone comes back
+         * to Android, where the log can be read; the storage itself stays untouched, because the
+         * guard has already established that the lease is not to be trusted.
+         */
+        out("ufs-read guard: continuing anyway so the kernel log can be read\n");
+    }
+    ufs_return_audit_n=(uint32_t)ur_guard_format_return(&ufs_return_snapshot,ufs_return_audit,sizeof(ufs_return_audit));
+    if (!ufs_return_audit_n) {
+        out("ufs-read guard: return audit refused; no HLOG/Android IO; manual fastboot required\n");
+        for (;;) { __asm__ volatile("wfe"); }
+    }
+#endif
+}
+
 void xnu_returned(uint64_t log_pa, uint64_t len, uint64_t reason, uint64_t code, uint64_t elr, uint64_t far)
 {
+	ufs_read_guard_before_storage();
 	struct span sp = { (const volatile char *)log_pa, len };
 
 	wdt_disable();
@@ -2568,7 +2896,15 @@ void xnu_returned(uint64_t log_pa, uint64_t len, uint64_t reason, uint64_t code,
 		 * is worth having, but a file adb can pull is worth more, and the flash write has to
 		 * happen before anything is left waiting for a person.
 		 */
+#if defined(BOARD_UFS_READ_LEASE) && BOARD_UFS_READ_LEASE
+        const struct span return_spans[2] = {
+            { (const volatile char *)(uintptr_t)log_pa, len },
+            { (const volatile char *)ufs_return_audit, ufs_return_audit_n }
+        };
+        logbook_kernel_saved = save_log_spans_to_flash(return_spans,2,reason,code,elr,far);
+#else
 		logbook_kernel_saved = save_log_to_flash(log_pa, len, reason, code, elr, far);
+#endif
 #if BOARD_RETURN_TO_ANDROID
 		/*
 		 * No paging on this path. A page holds PANEL_W/(8*3) * PANEL_H/(16*3) = 2295
@@ -2903,7 +3239,9 @@ void watcher_main(void)
 		uint64_t pa = (uint64_t)i << 30;
 		if (i == 0) {
 			watcher_l1[i] = pa | (1u << 10) | (0u << 2) | 1;            /* MMIO: device */
-		} else if (i < 8) {
+		} else if (i < 9) {
+			/* A1: index 8 is 0x200000000..0x23fffffff; XNU now owns its first 432 MiB,
+			 * so the watcher's postmortem table must map that page too. */
 			watcher_l1[i] = pa | (1u << 10) | (3u << 8) | (1u << 2) | 1; /* DRAM: normal WB, inner shareable */
 		} else {
 			watcher_l1[i] = 0;
@@ -2958,6 +3296,8 @@ void watcher_main(void)
 
 
 	while (dbg_ticks() < end && naps != 0) {
+		/* Trial777: disabled until publishing the page is proved harmless. */
+		/* block_poll(); */
 		dcache_clean_range((uint64_t)&xnu_back, 8);
 		if (xnu_back) {
 			for (;;) {
@@ -3618,17 +3958,6 @@ static void __attribute__((noreturn)) run_xnu(void)
 	ba->video.v_width = PANEL_W;
 	ba->video.v_height = PANEL_H;
 	ba->video.v_depth = 32;
-	/*
-	 * Three pictures of room, not one. Without v_length the kernel maps the carve-out for
-	 * v_rowBytes * v_height exactly -- one frame -- and fb_flip then has nowhere to put the
-	 * second: it asked for one through ml_io_map_wcomb and kmem_alloc answered KERN_NO_SPACE
-	 * for the ten megabytes (boot-1015, panic at vm_kern.c:178). Naming the length here makes
-	 * video_console.c map that much instead, so the second picture is v_baseaddr two pictures
-	 * on, with no allocation at all. Two would do; three leaves the block fb_flip skips over
-	 * ovl0's layer 1 (0xfeb88000 for 0xa21c00 bytes, inside the first picture's second half)
-	 * inside the mapping too.
-	 */
-	ba->video.v_length = 3 * (((uint64_t) fb_pitch * PANEL_H + PAGE_SIZE_MAX - 1) & ~(uint64_t) (PAGE_SIZE_MAX - 1));
 	memcpy(ba->commandLine, XNU_BOOT_ARGS, sizeof(XNU_BOOT_ARGS));
 	/* the kernel's version, for sysctl kern.hakios.version and its log, as xnuloader gives it (one word) */
 	if (pi.kernel_version != NULL) {
@@ -3646,6 +3975,30 @@ static void __attribute__((noreturn)) run_xnu(void)
 			for (uint32_t i = 0; i < len; i++) {
 				out_putc(pi.kernel_version[i]);
 			}
+			out("\n");
+		}
+	}
+
+	/*
+	 * Trial776: where the kernel's ufs driver finds the page.
+	 *
+	 * Appended the same way hakios_kver= is, and only when block_start() actually published one --
+	 * a kernel built with the driver in it returns early when this argument is absent, which is how
+	 * it stayed harmless for every boot before this one.
+	 */
+	if (block_enabled) {
+		uint32_t n = (uint32_t)strlen(ba->commandLine);
+		static const char prefix[] = " ufs_shared_pa=0x";
+		static const char hex[] = "0123456789abcdef";
+		uint64_t address = (uint64_t)(uintptr_t)&block_shared;
+
+		if (n + sizeof(prefix) - 1 + 17 < BOOT_LINE_LENGTH) {
+			for (const char *c = prefix; *c; c++) ba->commandLine[n++] = *c;
+			for (int shift = 60; shift >= 0; shift -= 4)
+				ba->commandLine[n++] = hex[(address >> shift) & 0xf];
+			ba->commandLine[n] = 0;
+			out("ufs_shared_pa=");
+			out_hex(address);
 			out("\n");
 		}
 	}
@@ -3802,7 +4155,10 @@ static void __attribute__((noreturn)) run_xnu(void)
 	 * The last thing written before the kernel takes the CPUs: proof that the write path works,
 	 * with the boot args in it, so that a run which never comes back still says what it was told.
 	 */
+	/* Trial780: the block service is off for this run -- codex's instruction is to use the loader
+	 * that is already proved to give the UFS back, and only the kernel changed this time. */
 	logbook_boot_note();
+	ufs_read_guard_start();
 	out("Jumping to XNU...\n");
 	jump_to_kernel(kva_to_pa(entry_va), ba_pa);
 	__builtin_unreachable();

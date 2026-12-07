@@ -49,6 +49,15 @@ driver MT6895_WIRELESS
 	help    Each of the three still answers to its own argument (wifi=2, bt=2, cell=2) and returns 0 for "not asked
 	help    for", so building this in changes nothing until one of those is passed
 
+driver MT6895_POWER
+	file    bsd/dev/hakios.power.c
+	file    bsd/dev/hakios.mt6895_chg_arbiter.c
+	file    bsd/dev/hakios.battery.cpp iokitcpp
+	requires I2C
+	default n
+	help    xaga AppleSmartBattery power source with direct NFG1000B and MT6375 I2C reads at power_probe=1,
+	help    power_probe=2 also logs every sample
+
 # NOT a driver, and deliberately not declared with a "driver" stanza above: the
 # three wireless entries are already separate drivers, each with its own boot
 # argument, and the kernel integration already calls each one's start. What is

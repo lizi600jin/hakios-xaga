@@ -1,0 +1,818 @@
+--- a/gpu-panvk/m2v/src/metal2vulkan/README.md
++++ b/gpu-panvk/m2v/src/metal2vulkan/README.md
+@@ -18,6 +18,12 @@
+ | `metal2vulkan-air` | [`crates/metal2vulkan-air`](crates/metal2vulkan-air) | The AIR front end: the metallib container, the bitcode reader, a typed IR, AIR's metadata ABI, intrinsics and canonicalization. For tools that read AIR without translating it. |
+ | `metal2vulkan-validation` | [`crates/metal2vulkan-validation`](crates/metal2vulkan-validation) | Not published. Authored cases run on Metal and on Vulkan and compared, and bounded audits over a private corpus. |
+ | `metal2vulkan-devtools` | [`crates/metal2vulkan-devtools`](crates/metal2vulkan-devtools) | Not published. The external-tool runner and fixture assemblers the tests share. |
++
++The AIR reader accepts LLVM module versions 1 and 2. Version 1 gets global and function names
++from its value symbol table, without a string table. AIR 2.0's plain-texel 2D sample signature
++and AIR 2.0–2.2's sectionless, externally initialized `undef` function constants are accepted;
++modern sampling keeps its residency result and minimum LOD clamp. Both module versions retain
++the same supported record subset; aliases remain typed unsupported module records.
+ 
+ The three published crates share one version and are released together; `metal2vulkan` pins
+ `metal2vulkan-air` exactly.
+--- a/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan/src/cache/mod.rs
++++ b/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 1699;
++pub const SEMANTICS_VERSION: u32 = 1700;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+--- a/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan/src/lower/texture/status.rs
++++ b/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan/src/lower/texture/status.rs
+@@ -1,6 +1,7 @@
+ //! The status word of a texel result.
+ //!
+-//! `read`, `sample`, and `gather` return `{T, i8}`. The status word is Metal's residency status:
++//! Current `read`, `sample`, and `gather` return `{T, i8}`; older samples return only `T`.
++//! The status word is Metal's residency status:
+ //! `sparse_read`, `sparse_sample`, and `sparse_gather` compile to the same intrinsics as `read`,
+ //! `sample`, and `gather`, and `sparse_color::resident()` is `(status & 1) == 0` (bit 0 set: the
+ //! access touched a non-resident region). No MSL function reads another bit: `metal_stdlib`'s
+@@ -167,7 +168,10 @@
+     let calls: Vec<InstId> = body
+         .insts
+         .iter()
+-        .filter(|(_, i)| texel_call(&i.kind))
++        .filter(|(_, i)| {
++            texel_call(&i.kind)
++                && matches!(cx.entry.module.types().get(i.ty), Some(Type::Struct { .. }))
++        })
+         .map(|(at, _)| at)
+         .collect();
+     let mut carries: BTreeMap<InstId, BTreeSet<InstId>> =
+--- a/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan/src/tests/engine_sampler.rs
++++ b/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan/src/tests/engine_sampler.rs
+@@ -1261,3 +1261,48 @@
+         }
+     }
+ }
++
++/// AIR 2.0 returns the texel itself and has no sparse status or minimum LOD operand.
++#[test]
++fn legacy_2d_samples_lower_without_a_residency_word() {
++    for (elem, suffix, msl) in [("float", "f32", "float"), ("half", "f16", "half")] {
++        for explicit in [false, true] {
++            let body = format!(
++                r#"
++define <4 x {elem}> @f(<4 x float> %pos, ptr addrspace(1) %t, ptr addrspace(2) %s) {{
++  %uv = shufflevector <4 x float> %pos, <4 x float> poison, <2 x i32> <i32 0, i32 1>
++  %r = call <4 x {elem}> @air.sample_texture_2d.v4{suffix}(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> %uv, i1 false, <2 x i32> zeroinitializer, i1 {explicit}, float 0.0, i32 0)
++  ret <4 x {elem}> %r
++}}
++declare <4 x {elem}> @air.sample_texture_2d.v4{suffix}(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, i32)
++!air.version = !{{!7}}
++!7 = !{{i32 2, i32 0, i32 0}}
++!air.fragment = !{{!0}}
++!0 = !{{ptr @f, !1, !3}}
++!1 = !{{!2}}
++!2 = !{{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"{msl}4"}}
++!3 = !{{!4, !5, !6}}
++!4 = !{{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}}
++!5 = !{{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<{msl}, sample>", !"air.arg_name", !"t"}}
++!6 = !{{i32 2, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}}
++"#
++            );
++            let Some(bc) = assemble("legacy-2d-sample", &body) else {
++                return;
++            };
++            let a = ok(&bc, "f", &m3());
++            let expected = if explicit {
++                OP_IMAGE_SAMPLE_EXPLICIT_LOD
++            } else {
++                OP_IMAGE_SAMPLE_IMPLICIT_LOD
++            };
++            assert!(count(&a, expected) > 0);
++            assert!(
++                opcodes(&a.module.words)
++                    .iter()
++                    .all(|op| !(305..=315).contains(op)),
++                "a non-sparse AIR call emitted a sparse access"
++            );
++        }
++    }
++}
+--- a/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan/src/tests/fast_paths.rs
++++ b/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan/src/tests/fast_paths.rs
+@@ -81,7 +81,7 @@
+         choice!(p.nan_and_min_max: NanMinMaxPolicy { Native, Exact }),
+         choice!(p.rounding_order: RoundingOrderPolicy { Native, Exact }),
+         choice!(p.half_blend: HalfBlendPolicy { Device, Exact }),
+-        choice!(p.padded_reads: PaddedReadsPolicy { Alias, Shadow }),
++        choice!(p.padded_reads: PaddedReadsPolicy { Alias, Shadow, AliasWrites }),
+     ]
+ }
+ 
+--- a/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan-air/src/abi/check.rs
++++ b/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan-air/src/abi/check.rs
+@@ -80,8 +80,13 @@
+             .init
+             .and_then(|c| m.consts().get(c))
+             .is_some_and(|c| c.value == Const::Undef);
+-        let is_initializer =
+-            g.section == Some(Section::FcInitializer) && g.externally_initialized && undef;
++        // AIR 2.0–2.2 identifies these globals through the metadata without a dedicated section.
++        // An absent or modern AIR version still requires the explicit initializer section.
++        let legacy_section =
++            g.section.is_none() && abi.air_version.is_some_and(|v| v.major == 2 && v.minor < 3);
++        let is_initializer = (g.section == Some(Section::FcInitializer) || legacy_section)
++            && g.externally_initialized
++            && undef;
+         if !is_initializer {
+             return Err(site.err(AbiError::BadValue, key));
+         }
+--- a/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan-air/src/abi/tests.rs
++++ b/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan-air/src/abi/tests.rs
+@@ -2060,6 +2060,50 @@
+             }),
+             AbiError::BadValue,
+         );
++    }
++}
++
++#[test]
++fn older_function_constant_initializers_need_no_section() {
++    for version in [Some((2, 0)), Some((2, 2)), Some((2, 3)), Some((2, 9)), None] {
++        for (externally_initialized, init) in [
++            (true, Const::Undef),
++            (false, Const::Undef),
++            (true, Const::Int(7)),
++        ] {
++            let result = module_with(|b| {
++                if let Some((major, minor)) = version {
++                    let v = node(b, &[I(major), I(minor), I(0)]);
++                    b.named_md("air.version", &[v]);
++                }
++                let ty = b.int(16);
++                let value = b.constant(ty, init.clone());
++                let name = b.sym("fc");
++                let g = b.global(Global {
++                    name,
++                    value_ty: ty,
++                    space: AddrSpace::Constant,
++                    constant: true,
++                    init: Some(value),
++                    externally_initialized,
++                    visibility: Default::default(),
++                    unnamed_addr: Default::default(),
++                    linkage: Linkage::External,
++                    align: None,
++                    section: None,
++                });
++                let n = node(b, &[G(g), S("short"), S("K"), I(0)]);
++                b.named_md("air.function_constants", &[n]);
++            });
++            let allowed = matches!(version, Some((2, 0 | 2)))
++                && externally_initialized
++                && init == Const::Undef;
++            assert_eq!(
++                result.is_ok(),
++                allowed,
++                "{version:?} {externally_initialized} {init:?}: {result:?}"
++            );
++        }
+     }
+ }
+ 
+--- a/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan-air/src/bitcode/function_tests.rs
++++ b/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan-air/src/bitcode/function_tests.rs
+@@ -29,6 +29,10 @@
+ /// `llvm.loop.mustprogress`, 1 `i32 0`, 2 `i32 7`, 3 `!{i32 0, i32 7}`, 4 `!{!0}`, 5 `distinct
+ /// !{!5, !4}`. Kinds: 0 `range`, 1 `llvm.loop`.
+ fn prefix(w: &mut Writer, k_defined: bool) {
++    prefix_version(w, k_defined, false);
++}
++
++fn prefix_version(w: &mut Writer, k_defined: bool, legacy: bool) {
+     block(
+         w,
+         codes::TYPE_BLOCK,
+@@ -42,8 +46,11 @@
+             (21, vec![0, 0, 0]),
+         ],
+     );
+-    w.unabbrev(8, &[0, 1, 4, 0, u64::from(!k_defined), 0, 0, 0, 0]);
+-    w.unabbrev(8, &[1, 5, 5, 0, 1, 0, 0, 0, 0]);
++    let first = [0, 1, 4, 0, u64::from(!k_defined), 0, 0, 0, 0];
++    let second = [1, 5, 5, 0, 1, 0, 0, 0, 0];
++    let start = if legacy { 2 } else { 0 };
++    w.unabbrev(8, &first[start..]);
++    w.unabbrev(8, &second[start..]);
+     block(
+         w,
+         codes::CONSTANTS_BLOCK,
+@@ -860,3 +867,52 @@
+         .and_then(|f| f.body.as_ref())
+         .unwrap()
+ }
++
++#[test]
++fn module_v1_names_after_the_body_classify_intrinsics_before_calls_decode() {
++    let bytes = super::tests::legacy_stream(|w| {
++        prefix_version(w, true, true);
++        function_block(w, &good_records(), good_tail);
++        block(
++            w,
++            codes::VALUE_SYMTAB_BLOCK,
++            &[
++                (1, [vec![0], chars("k")].concat()),
++                (1, [vec![1], chars("llvm.ctpop.i32")].concat()),
++            ],
++        );
++    });
++    let t = decode(&bytes).unwrap();
++    verify_module_level(&t).unwrap();
++    let InstKind::Call(call) = &body_of(&t).insts.get(InstId::new(0)).unwrap().kind else {
++        panic!()
++    };
++    assert!(matches!(call.callee, Callee::Llvm { .. }));
++    let f = t.parts.funcs.get(FuncId::new(1)).unwrap();
++    assert_eq!(t.parts.symbols.get(f.name), Some(&b"llvm.ctpop.i32"[..]));
++}
++
++#[test]
++fn module_v1_named_function_offsets_are_cross_checked() {
++    let make = |entry: u64| {
++        let at = Cell::new(0);
++        let bytes = super::tests::legacy_stream(|w| {
++            prefix_version(w, true, true);
++            at.set(w.bit() / 32);
++            function_block(w, &good_records(), good_tail);
++            block(
++                w,
++                codes::VALUE_SYMTAB_BLOCK,
++                &[
++                    (3, [vec![0, entry], chars("k")].concat()),
++                    (1, [vec![1], chars("air.x")].concat()),
++                ],
++            );
++        });
++        (bytes, at.get())
++    };
++    let (_, entry) = make(0);
++    let t = decode(&make(entry).0).unwrap();
++    assert_eq!(t.fn_entries, vec![(FuncId::new(0), entry)]);
++    assert!(decode(&make(entry + 1).0).is_err());
++}
+--- a/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan-air/src/bitcode/mod.rs
++++ b/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan-air/src/bitcode/mod.rs
+@@ -1,4 +1,4 @@
+-//! Module-version-2 bitcode records to `air::ir`.
++//! Module-version-1 and module-version-2 bitcode records to `air::ir`.
+ //!
+ //! [`decode`] turns one bitcode module (raw, or in the `0x0B17C0DE` wrapper that metallib
+ //! function entries carry) into a verified [`Decoded`] module plus its AIR metadata ABI
+--- a/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan-air/src/bitcode/module.rs
++++ b/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan-air/src/bitcode/module.rs
+@@ -3,7 +3,8 @@
+ //!
+ //! Module version 2 keeps global and function names in the `STRTAB` block after the module, so
+ //! decoding makes two passes over the top level: the first reads `IDENTIFICATION` and `STRTAB`
+-//! and skips the module by its length word, the second decodes the module. Both are linear.
++//! and skips its bodies, the second decodes the module. Version 1 instead carries names in
++//! VALUE_SYMTAB: the first pass reads them before bodies classify intrinsic declarations.
+ //!
+ //! Records that identify symbols to LLVM's own tooling rather than describe the program are
+ //! checked and dropped: `HASH`, and LLVM 23's `GUIDLIST`.
+@@ -29,7 +30,8 @@
+     GlobalId, Linkage, ModuleParts, Param, Section, SyncScope, Type, UnnamedAddr, Visibility,
+ };
+ 
+-/// The only module version accepted (relative value ids, string table).
++/// Module versions with relative value ids; version 2 adds the string table.
++const MODULE_VERSION_1: u64 = 1;
+ const MODULE_VERSION_2: u64 = 2;
+ /// `CallingConv::C` and `CallingConv::Fast`.
+ const CC_C: u64 = 0;
+@@ -39,6 +41,7 @@
+ struct TopLevel<'a> {
+     producer: Option<Vec<u8>>,
+     strtab: Option<&'a [u8]>,
++    names: Vec<(u64, Vec<u8>)>,
+ }
+ 
+ /// Decode the module-level tables of a bitcode stream (starting with `BC 0xC0DE`), keeping what
+@@ -68,6 +71,7 @@
+         enum_attrs: EnumAttrTable::default(),
+         parts: ModuleParts::default(),
+         strtab: top.strtab,
++        legacy_names: top.names,
+         version: None,
+         bc_types: None,
+         groups: Groups::default(),
+@@ -96,7 +100,7 @@
+     d.finish(m)
+ }
+ 
+-/// First pass: identification, string table, and exactly one module block.
++/// First pass: identification, string table or v1 symbol names, and exactly one module block.
+ fn top_level<'a>(stream: &'a [u8], m: &mut Meter) -> Result<TopLevel<'a>, Error> {
+     let reader = Reader::new(stream)?;
+     if reader.magic() != BITCODE_MAGIC {
+@@ -110,6 +114,7 @@
+     let mut top = TopLevel {
+         producer: None,
+         strtab: None,
++        names: Vec::new(),
+     };
+     let mut modules = 0u32;
+     loop {
+@@ -127,7 +132,7 @@
+                         block: MODULE_BLOCK,
+                     }));
+                 }
+-                s.skip_block(m)?;
++                top.names = legacy_names(&mut s, m)?;
+             }
+             Item::SubBlock(STRTAB_BLOCK) => {
+                 if top.strtab.is_some() {
+@@ -158,6 +163,53 @@
+         .into());
+     }
+     Ok(top)
++}
++
++/// Read v1 symbol names before any function body needs to classify a declaration. Other
++/// versions keep their existing string-table path and skip the rest of the module.
++fn legacy_names(s: &mut Stream<'_>, m: &mut Meter) -> Result<Vec<(u64, Vec<u8>)>, Error> {
++    match s.next(m)? {
++        Item::Record {
++            code: MODULE_VERSION,
++            ..
++        } => {}
++        _ => return Err(s.malformed(MODULE_BLOCK, MODULE_VERSION)),
++    }
++    if s.op(MODULE_BLOCK, MODULE_VERSION, 0)? != MODULE_VERSION_1 {
++        s.skip_block(m)?;
++        return Ok(Vec::new());
++    }
++    let mut names = Vec::new();
++    loop {
++        match s.next(m)? {
++            Item::SubBlock(VALUE_SYMTAB_BLOCK) => {
++                s.records(m, VALUE_SYMTAB_BLOCK, |s, code, _, m| {
++                    let start = match code {
++                        VST_ENTRY => 1,
++                        VST_FNENTRY => 2,
++                        _ => return Err(s.malformed(VALUE_SYMTAB_BLOCK, code)),
++                    };
++                    let id = s.op(VALUE_SYMTAB_BLOCK, code, 0)?;
++                    let name = s.chars(m, VALUE_SYMTAB_BLOCK, code, start)?;
++                    grow(m, &mut names)?;
++                    names.push((id, name));
++                    Ok(())
++                })?;
++            }
++            Item::SubBlock(_) => s.skip_block(m)?,
++            Item::Record { .. } => {}
++            Item::EndBlock => break,
++            Item::End => return Err(s.malformed(MODULE_BLOCK, 0)),
++        }
++    }
++    names.sort_unstable_by_key(|(id, _)| *id);
++    for pair in names.windows(2) {
++        m.tick(1)?;
++        if matches!(pair, [a, b] if a.0 == b.0) {
++            return Err(s.malformed(VALUE_SYMTAB_BLOCK, VST_ENTRY));
++        }
++    }
++    Ok(names)
+ }
+ 
+ /// `IDENTIFICATION`: the producer string and an epoch that must be 0.
+@@ -199,6 +251,7 @@
+     enum_attrs: EnumAttrTable,
+     parts: ModuleParts,
+     strtab: Option<&'a [u8]>,
++    legacy_names: Vec<(u64, Vec<u8>)>,
+     version: Option<u64>,
+     bc_types: Option<BitcodeTypes>,
+     groups: Groups,
+@@ -296,7 +349,7 @@
+                 if self.version.is_some() {
+                     return Err(s.malformed(B, code));
+                 }
+-                if v != MODULE_VERSION_2 {
++                if !matches!(v, MODULE_VERSION_1 | MODULE_VERSION_2) {
+                     return Err(s.err(BitcodeError::UnsupportedBitcodeVersion { version: v }));
+                 }
+                 self.version = Some(v);
+@@ -353,8 +406,18 @@
+             .ok_or_else(|| s.err(BitcodeError::BadType))
+     }
+ 
+-    /// The name at `(offset, size)` of the string table.
++    /// The current module value's v1 symbol name, or its v2 `(offset, size)` string-table name.
+     fn name(&mut self, s: &Stream<'_>, code: u32, m: &mut Meter) -> Result<crate::ir::Sym, Error> {
++        if self.version == Some(MODULE_VERSION_1) {
++            let id = self.values.len() as u64;
++            let bytes = self
++                .legacy_names
++                .binary_search_by_key(&id, |(id, _)| *id)
++                .ok()
++                .and_then(|i| self.legacy_names.get(i))
++                .map_or(&[][..], |(_, n)| n.as_slice());
++            return self.parts.symbols.intern(bytes, m);
++        }
+         let offset = s.op(MODULE_BLOCK, code, 0)?;
+         let size = s.op(MODULE_BLOCK, code, 1)?;
+         let bytes = self
+@@ -397,14 +460,19 @@
+         Ok(id)
+     }
+ 
+-    /// `GLOBALVAR: [strtab offset, size, type, isconst|explicit<<1|addrspace<<2, initid, linkage,
++    /// `GLOBALVAR: [v2 name offset, size,] [type, isconst|explicit<<1|addrspace<<2, initid, linkage,
+     /// alignment, section, visibility, threadlocal, unnamed_addr, externally_initialized, ...]`.
+     fn global(&mut self, s: &Stream<'_>, m: &mut Meter) -> Result<(), Error> {
+         const C: u32 = MODULE_GLOBALVAR;
+-        let op = |i| s.op(MODULE_BLOCK, C, i);
++        let first = if self.version == Some(MODULE_VERSION_2) {
++            2
++        } else {
++            0
++        };
++        let op = |i| s.op(MODULE_BLOCK, C, first + i);
+         let name = self.name(s, C, m)?;
+-        let ty_idx = op(2)?;
+-        let flags = op(3)?;
++        let ty_idx = op(0)?;
++        let flags = op(1)?;
+         let types = self.types(s)?;
+         let bad_type = || s.err(BitcodeError::BadType);
+         let (value_ty, space, bc_type, object_bc_type) = if flags & 2 != 0 {
+@@ -425,13 +493,13 @@
+                 .ok_or_else(bad_type)?;
+             (pointee, space, Some(own), object)
+         };
+-        let init = op(4)?;
+-        let linkage = linkage(op(5)?).ok_or_else(|| s.malformed(MODULE_BLOCK, C))?;
+-        let align = align(op(6)?).ok_or_else(|| s.malformed(MODULE_BLOCK, C))?;
+-        let section = self.section(s, C, op(7)?)?;
+-        let opt = |i: usize| s.ops().get(i).copied().unwrap_or(0);
++        let init = op(2)?;
++        let linkage = linkage(op(3)?).ok_or_else(|| s.malformed(MODULE_BLOCK, C))?;
++        let align = align(op(4)?).ok_or_else(|| s.malformed(MODULE_BLOCK, C))?;
++        let section = self.section(s, C, op(5)?)?;
++        let opt = |i: usize| s.ops().get(first + i).copied().unwrap_or(0);
+         // Thread-local storage and comdats are rejected at decode.
+-        if opt(9) != 0 || opt(13) != 0 {
++        if opt(7) != 0 || opt(11) != 0 {
+             return Err(s.unsupported(Feature::ModuleRecord { code: C }));
+         }
+         let global = Global {
+@@ -440,10 +508,10 @@
+             space,
+             constant: flags & 1 != 0,
+             init: None,
+-            externally_initialized: opt(11) != 0,
++            externally_initialized: opt(9) != 0,
+             linkage,
+-            visibility: visibility(linkage, opt(8)),
+-            unnamed_addr: unnamed_addr(opt(10)),
++            visibility: visibility(linkage, opt(6)),
++            unnamed_addr: unnamed_addr(opt(8)),
+             align,
+             section,
+         };
+@@ -465,17 +533,22 @@
+         Ok(())
+     }
+ 
+-    /// `FUNCTION: [strtab offset, size, type, callingconv, isproto, linkage, paramattrs,
++    /// `FUNCTION: [v2 name offset, size,] [type, callingconv, isproto, linkage, paramattrs,
+     /// alignment, section, visibility, gc, unnamed_addr, prologuedata, dllstorageclass, comdat,
+     /// prefixdata, personalityfn, preemption, addrspace, partition offset, partition size,
+     /// prefalign]`.
+     fn function(&mut self, s: &Stream<'_>, m: &mut Meter) -> Result<(), Error> {
+         const C: u32 = MODULE_FUNCTION;
+-        let op = |i| s.op(MODULE_BLOCK, C, i);
+-        let opt = |i: usize| s.ops().get(i).copied().unwrap_or(0);
++        let first = if self.version == Some(MODULE_VERSION_2) {
++            2
++        } else {
++            0
++        };
++        let op = |i| s.op(MODULE_BLOCK, C, first + i);
++        let opt = |i: usize| s.ops().get(first + i).copied().unwrap_or(0);
+         let name = self.name(s, C, m)?;
+         let types = self.types(s)?;
+-        let record_ty = op(2)?;
++        let record_ty = op(0)?;
+         let record_idx = u32::try_from(record_ty).map_err(|_| s.err(BitcodeError::BadType))?;
+         // The oldest spelling names a pointer to the function type: that pointer is the value's
+         // own type, and its pointee the function type.
+@@ -491,7 +564,7 @@
+             Some(Type::Function { params, .. }) => params.len(),
+             _ => return Err(s.err(BitcodeError::BadType)),
+         };
+-        let cconv = match op(3)? {
++        let cconv = match op(1)? {
+             CC_C => CallConv::C,
+             CC_FAST => CallConv::Fast,
+             other => {
+@@ -499,22 +572,22 @@
+                 return Err(s.unsupported(Feature::CallingConvention(cc)));
+             }
+         };
+-        let is_proto = op(4)? != 0;
+-        let linkage = linkage(op(5)?).ok_or_else(|| s.malformed(MODULE_BLOCK, C))?;
+-        let attr_list = op(6)?;
++        let is_proto = op(2)? != 0;
++        let linkage = linkage(op(3)?).ok_or_else(|| s.malformed(MODULE_BLOCK, C))?;
++        let attr_list = op(4)?;
+         // LLVM 23's preferred alignment is a code-placement hint ("treated as a hint" by LangRef),
+         // which a shader has no use for: checked like `align` and dropped.
+-        if let Some(&raw) = s.ops().get(21) {
++        if let Some(&raw) = s.ops().get(first + 19) {
+             align(raw).ok_or_else(|| s.malformed(MODULE_BLOCK, C))?;
+         }
+-        let align = align(op(7)?).ok_or_else(|| s.malformed(MODULE_BLOCK, C))?;
+-        let section = self.section(s, C, op(8)?)?;
++        let align = align(op(5)?).ok_or_else(|| s.malformed(MODULE_BLOCK, C))?;
++        let section = self.section(s, C, op(6)?)?;
+         // GC names, prologue/prefix data, comdats, and personality functions are rejected.
+-        if opt(10) != 0 || opt(12) != 0 || opt(14) != 0 || opt(15) != 0 || opt(16) != 0 {
++        if opt(8) != 0 || opt(10) != 0 || opt(12) != 0 || opt(13) != 0 || opt(14) != 0 {
+             return Err(s.unsupported(Feature::ModuleRecord { code: C }));
+         }
+         let program = self.parts.data_layout.program_space;
+-        let raw_space = match s.ops().get(18) {
++        let raw_space = match s.ops().get(first + 16) {
+             Some(&v) => u32::try_from(v).map_err(|_| s.malformed(MODULE_BLOCK, C))?,
+             None => program,
+         };
+@@ -554,8 +627,8 @@
+                 name,
+                 ty,
+                 linkage,
+-                visibility: visibility(linkage, opt(9)),
+-                unnamed_addr: unnamed_addr(opt(11)),
++                visibility: visibility(linkage, opt(7)),
++                unnamed_addr: unnamed_addr(opt(9)),
+                 cconv,
+                 attrs,
+                 ret_attrs,
+@@ -687,6 +760,11 @@
+                     Err(vst_malformed())
+                 }
+             }
++            (None, Some(_)) if self.version == Some(MODULE_VERSION_1) => {
++                if self.fn_entries.is_empty() {
++                    return Ok(());
++                }
++            }
+             (Some(words), Some(bit)) if words.checked_mul(32) == Some(bit) => {}
+             _ => return Err(vst_malformed()),
+         }
+@@ -868,6 +946,7 @@
+                 Ok(())
+             }
+             // Names come from the string table in module version 2.
++            VST_ENTRY if self.version == Some(MODULE_VERSION_1) => Ok(()),
+             VST_ENTRY | VST_BBENTRY => Err(s.malformed(B, code)),
+             VST_COMBINED_ENTRY => Err(s.unsupported(Feature::BitcodeRecord { block: B, code })),
+             _ => Err(s.err(BitcodeError::UnknownRecord { block: B, code })),
+@@ -895,6 +974,21 @@
+     }
+ 
+     fn finish(mut self, m: &mut Meter) -> Result<ModuleTables, Error> {
++        for &(v, _) in &self.legacy_names {
++            m.tick(1)?;
++            let valid = usize::try_from(v)
++                .ok()
++                .and_then(|i| self.values.get(i))
++                .and_then(|v| self.parts.consts.get(v.id?))
++                .is_some_and(|c| matches!(c.value, Const::GlobalAddr(_) | Const::FuncAddr(_)));
++            if !valid {
++                return Err(InputError::new(
++                    InputErrorKind::Bitcode(BitcodeError::BadValueRef),
++                    Location::module(),
++                )
++                .into());
++            }
++        }
+         self.check_bodies(m)?;
+         self.check_guids(m)?;
+         let bad = || -> Error {
+--- a/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan-air/src/bitcode/tests.rs
++++ b/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan-air/src/bitcode/tests.rs
+@@ -64,6 +64,63 @@
+     w.finish()
+ }
+ 
++/// A module-v1 stream without IDENTIFICATION or STRTAB (both were optional in older AIR).
++pub(super) fn legacy_stream(body: impl FnOnce(&mut Writer)) -> Vec<u8> {
++    let mut w = Writer::bitcode();
++    w.enter(u64::from(codes::MODULE_BLOCK), 3);
++    w.unabbrev(1, &[1]);
++    body(&mut w);
++    w.end();
++    w.finish()
++}
++
++#[test]
++fn module_v1_globals_and_declarations_take_names_from_the_value_symtab() {
++    let bytes = legacy_stream(|w| {
++        block(w, codes::TYPE_BLOCK, &good_types());
++        // Same payloads as v2, with no string-table name prefix.
++        w.unabbrev(7, &[5, 1 | 2 | (2 << 2), 0, 3, 3, 0, 0, 0, 2, 1]);
++        w.unabbrev(8, &[4, 0, 1, 0, 0, 0, 0]);
++        block(
++            w,
++            codes::VALUE_SYMTAB_BLOCK,
++            &[
++                (1, [vec![1], chars("f")].concat()),
++                (1, [vec![0], chars("g")].concat()),
++            ],
++        );
++    });
++    let t = decode(&bytes).unwrap();
++    let g = t.parts.globals.iter().next().unwrap().1;
++    assert_eq!(t.parts.symbols.get(g.name), Some(&b"g"[..]));
++    assert!(g.constant && g.externally_initialized);
++    assert_eq!(g.unnamed_addr, UnnamedAddr::Local);
++    let f = t.parts.funcs.iter().next().unwrap().1;
++    assert_eq!(t.parts.symbols.get(f.name), Some(&b"f"[..]));
++}
++
++#[test]
++fn module_v1_symbol_names_are_validated() {
++    for entries in [
++        vec![(1, vec![99, b'x' as u64])],
++        vec![(1, vec![0, 256])],
++        vec![(1, vec![0, 120]), (1, vec![0, 121])],
++    ] {
++        let bytes = legacy_stream(|w| {
++            block(w, codes::TYPE_BLOCK, &good_types());
++            w.unabbrev(8, &[4, 0, 1, 0, 0, 0, 0]);
++            block(w, codes::VALUE_SYMTAB_BLOCK, &entries);
++        });
++        assert!(decode(&bytes).is_err());
++    }
++    // An alias remains the same typed unsupported module record as it is in v2.
++    let e = decode(&legacy_stream(|w| w.unabbrev(14, &[0, 0, 0, 0]))).unwrap_err();
++    assert_eq!(
++        unsupported_feature(&e),
++        Some(&Feature::ModuleRecord { code: 14 })
++    );
++}
++
+ pub(super) fn block(w: &mut Writer, id: u32, records: &[(u64, Vec<u64>)]) {
+     w.enter(u64::from(id), 4);
+     for (code, ops) in records {
+@@ -329,10 +386,10 @@
+ 
+ #[test]
+ fn version_and_identification_are_checked() {
+-    let e = decode(&stream(1, 0, b"", |_| {})).unwrap_err();
++    let e = decode(&stream(3, 0, b"", |_| {})).unwrap_err();
+     assert_eq!(
+         bitcode_kind(&e),
+-        Some(&BitcodeError::UnsupportedBitcodeVersion { version: 1 })
++        Some(&BitcodeError::UnsupportedBitcodeVersion { version: 3 })
+     );
+     let e = decode(&stream(2, 1, b"", |_| {})).unwrap_err();
+     assert_eq!(bitcode_kind(&e), Some(&BitcodeError::BadIdentification));
+--- a/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan-air/src/intrinsics/families_tests.rs
++++ b/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan-air/src/intrinsics/families_tests.rs
+@@ -1206,6 +1206,33 @@
+ }
+ 
+ #[test]
++fn older_2d_samples_return_a_texel_without_a_lod_clamp() {
++    for ty in ["v4f16", "v4f32"] {
++        let name = format!("air.sample_texture_2d.{ty}");
++        let tail = "p1, p2, v2f32, i1, v2i32, i1, f32";
++        let modern = declared_air(&name, &format!("{{{ty}}} ({tail}, f32, i32)"));
++        let legacy = declared_air(&name, &format!("{ty} ({tail}, i32)"));
++        let (AirIntrinsic::Texture(current), AirIntrinsic::Texture(old)) = (modern, legacy) else {
++            panic!()
++        };
++        assert_eq!((current.form, old.form), (Form::Current, Form::Legacy));
++        assert_eq!(current.layout().positions().count(), 9);
++        assert_eq!(old.layout().positions().count(), 8);
++        assert!(!old
++            .layout()
++            .positions()
++            .any(|(r, _)| r == TexRole::MinLodClamp));
++        // Neither hybrid of the two ABIs is accepted.
++        for decl in [
++            format!("{{{ty}}} ({tail}, i32)"),
++            format!("{ty} ({tail}, f32, i32)"),
++        ] {
++            assert_eq!(declared(&name, &decl), DeclClass::Mismatch, "{decl}");
++        }
++    }
++}
++
++#[test]
+ fn texture_layouts_name_every_position() {
+     use TexRole as R;
+     let roles = |name: &str| {
+--- a/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan-air/src/intrinsics/texture.rs
++++ b/gpu-panvk/m2v/src/metal2vulkan/crates/metal2vulkan-air/src/intrinsics/texture.rs
+@@ -10,6 +10,8 @@
+ //!   i32 access)`; the **grad** form replaces the three LOD positions by `dPdx, dPdy,
+ //!   float min-lod-clamp` after the coordinate, layer, and comparison reference, before the
+ //!   offset pair (which a cube has not).
++//! - **legacy 2D sample** `T (tex, smp, coord, i1 offset?, offset, i1 level?,
++//!   float bias-or-level, i32 access)`: no residency result or minimum LOD clamp.
+ //! - **gather** `{T, i8} (tex, smp, [depth: i32], coord, [array: layer], [compare: ref],
+ //!   [not cube: i1 offset?, offset], [texture: i32 component], i32 access)`; a comparison
+ //!   gather (`gather_compare`) names its depth texel `f32` and returns four of them.
+@@ -193,12 +195,13 @@
+     pub sign: Option<Sign>,
+ }
+ 
+-/// The two operand forms of a texture read.
++/// The current and older operand forms of a texture read or sample.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+ pub enum Form {
+     /// The current form (with a sampler and, where the shape has one, an offset position).
+     Current,
+-    /// The older form without the sampler and offset positions.
++    /// A read without sampler/offset positions, or a 2D sample returning only its texel
++    /// and taking no minimum LOD clamp.
+     Legacy,
+ }
+ 
+@@ -213,7 +216,7 @@
+     pub texel: Option<Texel>,
+     /// `.i16`: 16-bit integer coordinates, offsets, layers, faces, levels, and sample indices.
+     pub coord16: bool,
+-    /// The operand form: a read's current or legacy form; `Current` for every other operation.
++    /// The operand form: a read's or 2D sample's current or legacy form.
+     pub form: Form,
+     /// The access qualifier, for operations that carry one.
+     pub access: Option<Access>,
+@@ -612,7 +615,7 @@
+ }
+ 
+ impl Texture {
+-    /// Parse the part of a name after `air.`. Returns the current-form template; a read also
++    /// Parse the part of a name after `air.`. Returns the current-form template; a read or 2D sample
+     /// has a [`Form::Legacy`] alternative ([`Texture::alternative`]).
+     pub(super) fn parse(rest: &str) -> Option<Texture> {
+         let (head, tail) = match rest.split_once('.') {
+@@ -689,13 +692,20 @@
+         (t.valid() && ulong_stem == ulong_atomic).then_some(t)
+     }
+ 
+-    /// The other operand form a declaration of the same name may have (a read's legacy form).
++    /// The older operand form a declaration of the same name may have.
+     pub(super) fn alternative(self) -> Option<Texture> {
+-        let current_read = self.op == TexOp::Read && self.form == Form::Current;
+-        current_read.then_some(Texture {
+-            form: Form::Legacy,
+-            ..self
+-        })
++        let legacy_sample = matches!(self.op, TexOp::Sample { compare: false, .. })
++            && self.image.dim == ImageDim::D2
++            && !self.image.array
++            && !self.image.depth
++            && !self.coord16
++            && self.texel.is_some_and(|t| t.ty.elem.is_float());
++        (self.form == Form::Current && (self.op == TexOp::Read || legacy_sample)).then_some(
++            Texture {
++                form: Form::Legacy,
++                ..self
++            },
++        )
+     }
+ 
+     /// Whether the texel is Metal's `ulong` (a `u` `i64`): a `ulong` atomic returns nothing.
+@@ -785,6 +795,7 @@
+                     })
+                 }))
+             }
++            TexOp::Sample { .. } if self.form == Form::Legacy => Layout::new(texel),
+             TexOp::Sample { .. } | TexOp::SampleGrad { .. } | TexOp::Gather { .. } => {
+                 Layout::new(status)
+             }
+@@ -813,7 +824,7 @@
+                 }
+                 l.push(R::LodMode, flag);
+                 l.push(R::LodValue, f32s);
+-                l.push(R::MinLodClamp, f32s);
++                l.push_if(self.form == Form::Current, R::MinLodClamp, f32s);
+                 l.push(R::Access, access);
+             }
+             TexOp::SampleGrad { compare, .. } => {
+--- a/gpu-panvk/m2v/src/metal2vulkan/docs/FAST-PATHS.md
++++ b/gpu-panvk/m2v/src/metal2vulkan/docs/FAST-PATHS.md
+@@ -39,7 +39,7 @@
+ | The `half` conversion converts the value itself (no `NoContraction` barrier), so the device's compiler may fold it into the instruction computing the value, rounding once. | `half_rounding = HalfRoundingPolicy::Native` | `half_rounding = HalfRoundingPolicy::Exact` (with the rows above) | The row above's: on NVIDIA (RTX 3090), and on lavapipe for a loaded texel (Mesa 26.0.8), the pair is dropped whether or not the barrier stands, so the barrier does not restore the rounding there. `NativeHalfConversion` (`native-half-conversion`) | At its merge: A2X 0.99-1.02 s without the barrier against 1.00-1.05 s with it; Xgc within a round's spread |
+ | A `half` texel's NaN is the rounding's own NaN, not the texel's bits (the keep's four instructions a texel are left out). | `half_rounding = HalfRoundingPolicy::Native` and `nan_and_min_max = NanMinMaxPolicy::Native` | `nan_and_min_max = NanMinMaxPolicy::Exact` (the keep under native half rounding, master ecd39568bb); `half_rounding = HalfRoundingPolicy::Exact` also keeps it, at that row's cost. The same switch also gives Metal's full rule: `0x7e00` for every NaN but a one-texel read, nearest sample or gather of a 16-bit float texture, by the slot's format class read as data, a heap handle's class index and a runtime sampler's filter. A gather with a `half` result fetches its four texels where the class is a half-float one, since NVIDIA's gather hands back every NaN as `0x7fffffff`. **Not yet exact:** a cube gather, bicubic and emulated linear, fetched or compared samples. Possible, not built: the runtime sampler's filter read as push data rather than specialized, which would spare the remake below. Measured on the RTX 5080: under the switch no `half` lane of the runtime lane's texel reads, samples and gathers differs from Metal's (1,469 differ by default). Under the switch `DeviceNanEncoding` is still announced; the consumer logs notes, so no device fact is built to drop it | NaN bits the device's (`0x7FFF` on the RTX 5080), where Metal hands back a 16-bit float texel's own bits on a read, nearest sample or gather, and `0x7e00` for a 32-bit or small float texel's NaN and a linear sample's. `NativeHalfConversion` (`native-half-conversion`); the read also records `DeviceNanEncoding` (`device-nan-encoding`) | Measured on top of the NaN switch's own row (its probe with the keep, c0a814a13, against its probe without, 3e8a01c54): A2X 341,299 → 347,519 words, 1.82-1.86 → 1.81-1.87 s, GPU 0.115-0.117 → 0.115-0.116 ms, within noise; Xgc14 and Xgc15 read no `half` texel (words unchanged). The full rule (its probe a5c642ebe against the same tip without it, 851650c81): A2X 347,519 → 372,429 words (+7.2%), creation 1.85-1.88 → 1.99-2.04 s; where a linear runtime sampler is bound at the draw the sampler word's filter is now specialized, so the first draw remakes (1.94-1.96 s) and its GPU time rises 0.115-0.117 → 0.124-0.125 ms; with a nearest sampler GPU 0.115-0.116 → 0.115-0.117 ms; Xgc14 and Xgc15 words unchanged. On the RTX 3090 the same pair: A2X creation 2.91-3.06 → 3.17-3.23 s, the first draw's remake 3.0 s and its GPU time 0.17-0.18 → 0.79-1.15 ms, with a nearest sampler 0.17-0.18 ms both |
+ | A fragment function without fast math returns a `half` color to a blended attachment: the device blends in its own arithmetic and rounds once, where Metal blends a 16-bit float attachment in `half` arithmetic (each factor, product and sum rounded to `half`). | `half_blend = HalfBlendPolicy::Device` | `half_blend = HalfBlendPolicy::Exact`: the function computes Metal's blend in the interlocked storage form, for a `half4` output into `R16Float`, `RG16Float` or `RGBA16Float` where that form is exact for the pipeline (RADV, ANV, NVIDIA, MoltenVK); elsewhere, and for lavapipe, 32-bit float, 8-bit, a module naming no math mode or a blend of the second source, the device's blend and its note stay | 2.5 `half` ulps at the largest operand on NVIDIA (the blend color and one minus it), two on RADV, ANV and lavapipe (16-bit float); two `float` ulps (32-bit float, one on NVIDIA); one or two codes (8-bit, extended range); MoltenVK stores Metal's bytes. Measured with and without the factors' magnitudes at 0bcc0163e5. `HalfOutputPrecision` (`half-output-precision`) | A probe at 924fc11603 (a `half4` over a 1920x1080 `RGBA16Float` target, One / OneMinusSourceAlpha): making 11.1 → 24.0 ms; GPU 25 → 82 us one draw, 506 → 2291 us 32 overlapping draws (the interlock orders them). RTX 3090 (the same draw at 50a065eb98): making 12.9 → 27.4 ms; GPU 45 → 115 us one draw, 648 → 3268 us 32 overlapping draws |
+-| A texture over a buffer whose rows (or an array's slices) lie with bytes between them, and which only reads (its usage, as Metal reports it, holds no `RenderTarget`, `ShaderWrite`, `ShaderAtomic` or block writes; `Unknown` holds them all), is an image over the buffer's bytes at Metal's row pitch, as one of packed rows is: the driver's own linear image, a `DRM_FORMAT_MOD_LINEAR` image at that pitch, or one over a dma-buf of the pages. Its subresources hold the bytes between its rows, which Metal never writes, and its first move reaches them. The runtime's choice: no pipeline differs. | `padded_reads = PaddedReadsPolicy::Alias` | `padded_reads = PaddedReadsPolicy::Shadow`: the runtime's shadow image of the texels, copied in from the buffer before each use (`shadowed-texture`), whose copies address the texels alone | The bytes between the rows stay the program's as far as the driver's first move of the image keeps them, unannounced, as for packed rows (the known gap below); `runtime_lane::pitched_surfaces::a_texture_that_only_reads_keeps_every_byte_of_its_pages` fails on a driver whose move changes one | Measured on ANV (Iris Xe, Mesa 26.2.4; `surface_texture_costs::read_only_padded_costs`): a frame that samples four `BGRA8Unorm` tiles over no-copy pages (1307x512 at 5248- and 5376-byte rows, 300x200 at 1216, 1913x96 at 7680) in one pass completes about 0.36 ms later as shadows (the median of 15 interleaved pairs, 0.08 to 0.60 ms), with about 56 µs more encoding and 91 µs more process CPU; a texture's making costs the same either way, about 45 µs |
++| A texture over a buffer whose rows (or an array's slices) lie with bytes between them, and which only reads (its usage, as Metal reports it, holds no `RenderTarget`, `ShaderWrite`, `ShaderAtomic` or block writes; `Unknown` holds them all), is an image over the buffer's bytes at Metal's row pitch, as one of packed rows is: the driver's own linear image, a `DRM_FORMAT_MOD_LINEAR` image at that pitch, or one over a dma-buf of the pages. Its subresources hold the bytes between its rows, which Metal never writes, and its first move reaches them. The runtime's choice: no pipeline differs. | `padded_reads = PaddedReadsPolicy::Alias`; the opt-in `padded_reads = PaddedReadsPolicy::AliasWrites` also aliases writable and render-target textures, whose row padding may then change, and avoids their shadow copies | `padded_reads = PaddedReadsPolicy::Shadow`: the runtime's shadow image of the texels, copied in from the buffer before each use (`shadowed-texture`), whose copies address the texels alone | The bytes between the rows stay the program's as far as the driver's first move of the image keeps them, unannounced, as for packed rows (the known gap below); `runtime_lane::pitched_surfaces::a_texture_that_only_reads_keeps_every_byte_of_its_pages` fails on a driver whose move changes one | Measured on ANV (Iris Xe, Mesa 26.2.4; `surface_texture_costs::read_only_padded_costs`): a frame that samples four `BGRA8Unorm` tiles over no-copy pages (1307x512 at 5248- and 5376-byte rows, 300x200 at 1216, 1913x96 at 7680) in one pass completes about 0.36 ms later as shadows (the median of 15 interleaved pairs, 0.08 to 0.60 ms), with about 56 µs more encoding and 91 µs more process CPU; a texture's making costs the same either way, about 45 µs |
+ | A computed `half` or `float` color blended into an extended-range attachment (`BGR10_XR`, `BGRA10_XR`, `RGB10A8_2P_XR10`) rounds the blend's source as a loaded one; Metal's compiler rounds it by how it computed it. Every device. | The in-shader blend's loaded rounding (no switch) | **Not built yet:** Metal's rounding per shape is probed, not modelled | One code. `ExtendedRangeBlendSource` (`extended-range-blend-source`), `ExtendedRangeFloatBlendSource` (`extended-range-float-blend-source`) | Not measured |
+ | A bicubic sample of an 8- or 16-bit normalized texture sums its taps exactly and rounds half up; Metal truncates its row terms, row sums and column terms first. Every device. | The exact sum (no switch) | **Not built yet:** Metal's datapath is pinned (17.75M lanes measured, no miss); its emitter is not written | One grid step (1/4080 at 8 bits) within about 2^-21 of a tie. `BicubicFilterArithmetic` (`bicubic-filter-arithmetic`) | Not measured (Metal's form is expected no larger) |
+ | A bicubic sample of an extended-range texture (`BGR10_XR`, `BGRA10_XR`, `RGB10A8_2P_XR10` and their sRGB twins) sums its taps' steps exactly, rounds half up and clamps into the format's decoded endpoints; within 0.014 of a grid step of a rounding tie Metal may round the other way. Every device. | The exact sum (no switch) | **None known:** no model of Metal's datapath tried fits; 3,317,760 lanes measured on the M3 Max (macOS 26.7) | One grid step (1/8160 a color lane, 1/8192 an sRGB color lane, 1/4080 alpha), 4,050 of the lanes measured, each within 0.014 of a step of a tie. `BicubicFilterArithmetic` (`bicubic-filter-arithmetic`) | No accurate form |

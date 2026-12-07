@@ -1,0 +1,45 @@
+# Round 11 / A1: XNU_MEM_SIZE 4 GiB -> 4.42 GiB (+432 MiB)
+#
+# Target tree: logs/ufs-apfs-fstree-root-736/loader-src/ (NOT the root-repo mtk/loader,
+# which carries other people's uncommitted changes and is not what boot-1132/1134 compile).
+# The loader is built with the 20-arg recipe in logs/ufs-apfs-fstree-root-736/coordinator/
+# loader-build.json; the only override for boot-1133/1134 is XNU_RETURN_AFTER (600 trial,
+# 36000 production). BOARD_BT_LOCAL_ADDRESS / BOARD_BT_COMPATIBLE stay untouched.
+#
+# Verified on device: boot-1133 (trial) and boot-1134 (prod) both answer
+#   hw.memsize = 4747952128 bytes = 4.42 GB
+# with available ~1150 MB and 600 s RETURN confirmed working.
+# Do NOT use 0x11bb80000: it ends 32 KiB past the 0x21bb78000 iomem boundary.
+#
+--- a/loader-src/mtk/mt6895/loader/board.h
++++ b/loader-src/mtk/mt6895/loader/board.h
+@@ -130,8 +130,15 @@
+ #ifndef XNU_PHYS_BASE
+ #define XNU_PHYS_BASE           0x100000000ULL
+ #endif
++/*
++ * Round 11 / A1: the iomem walk says the next block can run to 0x21bb77fff before the first
++ * thing in the way. Take 0x11b000000 bytes, ending at 0x21b000000 with 11.47 MiB to spare:
++ * +432 MiB of headroom for Metal, the compressor and the daemons a Flutter application brings.
++ * Not 0x11bb80000 -- that ends 32 KiB past 0x21bb78000 and faults the box.
++ * BOARD_BT_LOCAL_ADDRESS / BOARD_BT_COMPATIBLE above are untouched.
++ */
+ #ifndef XNU_MEM_SIZE
+-#define XNU_MEM_SIZE            0x100000000ULL
++#define XNU_MEM_SIZE            0x11b000000ULL
+ #endif
+ 
+ /*
+--- a/loader-src/mtk/loader/mtkloader.c
++++ b/loader-src/mtk/loader/mtkloader.c
+@@ -3239,7 +3239,9 @@
+ 		uint64_t pa = (uint64_t)i << 30;
+ 		if (i == 0) {
+ 			watcher_l1[i] = pa | (1u << 10) | (0u << 2) | 1;            /* MMIO: device */
+-		} else if (i < 8) {
++		} else if (i < 9) {
++			/* A1: index 8 is 0x200000000..0x23fffffff; XNU now owns its first 432 MiB,
++			 * so the watcher's postmortem table must map that page too. */
+ 			watcher_l1[i] = pa | (1u << 10) | (3u << 8) | (1u << 2) | 1; /* DRAM: normal WB, inner shareable */
+ 		} else {
+ 			watcher_l1[i] = 0;

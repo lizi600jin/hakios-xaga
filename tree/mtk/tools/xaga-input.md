@@ -194,7 +194,7 @@ usb_dp_selector.ko            DisplayPort 切换
 ## 五、构建与验证
 
 ```bash
-cd /home/lizi/IOS/hakios-mtk && source xnu-env.sh
+cd /path/to/hakios-xnu-kernel && source xnu-env.sh
 
 # 内核（必须 LC_ALL=C，否则 tools/make-kernel.sh 的失败判定被中文 locale 卡住）
 LC_ALL=C make kernel DEVICE=xaga

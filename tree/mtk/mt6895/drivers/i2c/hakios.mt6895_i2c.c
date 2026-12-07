@@ -55,6 +55,7 @@
 SYSCTL_DECL(_kern_hakios);
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 
 #define IIC_WRAP_C_BASE     0x11282000ull       /* gates i2c-5 (bit 0) and i2c-6 (bit 1)  */
 #define IIC_WRAP_S_BASE     0x11d07000ull       /* gates i2c-1..4 and i2c-7..9            */
@@ -112,6 +113,18 @@ static volatile uint32_t i2c_gpio_sample_sink;  /* prevents DCE of tight DIN edg
 static void hakios_mt6895_i2c_probe_tfa(void);
 static void hakios_mt6895_cpufreq_probe_ro(int level);
 static void hakios_mt6895_cpufreq_boost(unsigned target_mhz, uint32_t en_val, uint32_t dom_mask);
+static void hakios_mt6895_dvfsrc_setup(int mode, unsigned target_dram, unsigned target_hrt);
+static void hakios_mt6895_dvfsrc_quiesce(void);
+static void hakios_mt6895_smi_qos_setup(int mode);
+static void hakios_mt6895_smi_qos_quiesce(void);
+static void hakios_mt6895_mmsys_sodi_setup(int mode);
+static void hakios_mt6895_mmsys_sodi_quiesce(void);
+static void hakios_mt6895_larb_ostd_setup(int mode);
+static void hakios_mt6895_larb_ostd_quiesce(void);
+static void hakios_mt6895_ovl_208_setup(int mode);
+static void hakios_mt6895_ovl_208_quiesce(void);
+static void hakios_mt6895_ovl_l1_off_setup(int mode);
+static void hakios_mt6895_ovl_l1_off_quiesce(void);
 extern void hakios_mt6895_cpufreq_quiesce(void);
 static bool i2c_battery_started;
 static uint64_t i2c_battery_reads, i2c_battery_failures;
@@ -1490,6 +1503,74 @@ hakios_mt6895_i2c_peek_c6(void)
 			    (cpufreq_dom_arg > 0) ? (uint32_t)cpufreq_dom_arg : 6u);
 		}
 	}
+
+	/* Optional MT6895 DVFSRC probe (dvfsrc=1) or DRAM floor + optional HRT BW (dvfsrc=2, dvfsrc_dram=N, dvfsrc_hrt=M). */
+	{
+		int dvfsrc_arg = 0;
+		int dvfsrc_dram_arg = 6; /* default gear 6 = 5500 MHz */
+		int dvfsrc_hrt_arg = 0;  /* optional SW_HRT_BW (0x20c) in 30 MB/s units; 0 = untouched */
+
+		if (PE_parse_boot_argn("dvfsrc", &dvfsrc_arg, sizeof(dvfsrc_arg)) && dvfsrc_arg > 0) {
+			(void)PE_parse_boot_argn("dvfsrc_dram", &dvfsrc_dram_arg, sizeof(dvfsrc_dram_arg));
+			(void)PE_parse_boot_argn("dvfsrc_hrt", &dvfsrc_hrt_arg, sizeof(dvfsrc_hrt_arg));
+			if (dvfsrc_dram_arg < 0) {
+				dvfsrc_dram_arg = 0;
+			}
+			if (dvfsrc_hrt_arg < 0) {
+				dvfsrc_hrt_arg = 0;
+			}
+			hakios_mt6895_dvfsrc_setup(dvfsrc_arg, (unsigned)dvfsrc_dram_arg,
+			    (unsigned)dvfsrc_hrt_arg);
+		}
+	}
+
+	/* Optional MT6895 display SMI QoS init (opt-in smi_qos=1, default 0 = untouched). */
+	{
+		int smi_qos_arg = 0;
+
+		if (PE_parse_boot_argn("smi_qos", &smi_qos_arg, sizeof(smi_qos_arg)) && smi_qos_arg > 0) {
+			hakios_mt6895_smi_qos_setup(smi_qos_arg);
+		}
+	}
+
+	/* Optional MT6895 MMSYS0/1 stock SODI policy (opt-in mmsys_sodi=1, default 0 = untouched). */
+	{
+		int mmsys_sodi_arg = 0;
+
+		if (PE_parse_boot_argn("mmsys_sodi", &mmsys_sodi_arg, sizeof(mmsys_sodi_arg)) && mmsys_sodi_arg > 0) {
+			hakios_mt6895_mmsys_sodi_setup(mmsys_sodi_arg);
+		}
+	}
+
+	/* Optional MT6895 LARB0/20 stock OSTDL init (opt-in larb_ostd=1[p7/9] or 2[all 16], default 0 = untouched). */
+	{
+		int larb_ostd_arg = 0;
+
+		if (PE_parse_boot_argn("larb_ostd", &larb_ostd_arg, sizeof(larb_ostd_arg)) && larb_ostd_arg > 0) {
+			hakios_mt6895_larb_ostd_setup(larb_ostd_arg);
+		}
+	}
+
+	/*
+	 * Optional MT6895 display final bisect prototypes per Sol R16 Audit #6 (mutually exclusive, default 0):
+	 *   - ovl_208=1 (short-pulse verify only) / 2 (short-pulse verify then hold)
+	 *   - ovl_l1_off=1 (short-pulse verify only) / 2 (short-pulse verify then hold)
+	 */
+	{
+		int ovl_208_arg = 0;
+		int ovl_l1_arg = 0;
+
+		(void)PE_parse_boot_argn("ovl_208", &ovl_208_arg, sizeof(ovl_208_arg));
+		(void)PE_parse_boot_argn("ovl_l1_off", &ovl_l1_arg, sizeof(ovl_l1_arg));
+		if (ovl_208_arg > 0 && ovl_l1_arg > 0) {
+			printf("ovl_proto: refusing simultaneous ovl_208=%d and ovl_l1_off=%d\n",
+			    ovl_208_arg, ovl_l1_arg);
+		} else if (ovl_208_arg > 0) {
+			hakios_mt6895_ovl_208_setup(ovl_208_arg);
+		} else if (ovl_l1_arg > 0) {
+			hakios_mt6895_ovl_l1_off_setup(ovl_l1_arg);
+		}
+	}
 }
 
 #define MT6895_GPIO_PHYS        0x10005000ull
@@ -2782,11 +2863,1112 @@ hakios_mt6895_cpufreq_boost(unsigned target_mhz, uint32_t en_val, uint32_t dom_m
 	}
 }
 
+/*
+ * MT6895 DVFSRC (0x1c00f000) + TOPCKGEN display clock telemetry & single-variable DRAM floor.
+ *
+ * Verified on xaga hardware (boot-1138):
+ *   - 0x1c00f000 is bus-accessible; LK hands off BASIC_CONTROL=0x00000008 (bit0=0, disabled),
+ *     LEVEL(0x5f0)=0, SW_REQ(0x018)=0, SW_BW/PEAK/HRT=0, FORCE=0.
+ *   - TF-A 0xc2000506 returns ot=0, ft=0, vcore_uv[0..4]=575..750mV, dram_khz[0..8]=800..6400MHz.
+ *
+ * Modes (opt-in, default 0 = untouched):
+ *   dvfsrc=1: strictly read-only TF-A OPP query + TOPCKGEN snapshot (no 0x1c00f000 boot touch).
+ *   dvfsrc=2: stock MTK_SIP_DVFSRC_INIT -> RMW ONLY SW_REQ[15:12] = dvfsrc_dram (0..7, default 6
+ *             = 5500 MHz; NO manual VCORE, NO FORCE, NO BW blast) -> MTK_SIP_DVFSRC_START ->
+ *             bounded idle + actual-gear wait; quiesce RMW-restores ONLY SW_REQ[15:12].
+ */
+#define MT6895_DVFSRC_PHYS              0x1c00f000ull
+#define MT6895_DVFSRC_SIZE              0x1000u
+#define DVFSRC_REG_BASIC_CONTROL        0x000u
+#define DVFSRC_REG_SW_REQ               0x018u
+#define DVFSRC_REG_SW_HRT_BW            0x20cu
+#define DVFSRC_REG_LEVEL                0x5f0u
+
+#define MTK_SIP_VCOREFS_CONTROL         0xc2000506ull
+#define MTK_SIP_DVFSRC_INIT             0ull
+#define MTK_SIP_DVFSRC_START            1ull
+#define MTK_SIP_VCOREFS_GET_OPP_TYPE    2ull
+#define MTK_SIP_VCOREFS_GET_FW_TYPE     3ull
+#define MTK_SIP_VCOREFS_GET_VCORE_UV    4ull
+#define MTK_SIP_VCOREFS_GET_DRAM_FREQ   5ull
+
+#define MT6895_DVFSRC_NUM_OPP           27u
+#define MT6895_DVFSRC_NUM_VCORE         5u
+#define MT6895_DVFSRC_NUM_DRAM          9u
+
+static const struct {
+	uint8_t vcore_opp;
+	uint8_t dram_opp;
+} dvfsrc_opp_mt6895[MT6895_DVFSRC_NUM_OPP] = {
+	{ 0, 0 }, { 1, 0 }, { 2, 0 }, { 3, 0 }, { 4, 0 },
+	{ 0, 1 }, { 1, 1 }, { 2, 1 }, { 3, 1 }, { 4, 1 },
+	{ 1, 2 }, { 2, 2 }, { 3, 2 }, { 4, 2 },
+	{ 1, 3 }, { 2, 3 }, { 3, 3 }, { 4, 3 },
+	{ 2, 4 }, { 3, 4 }, { 4, 4 },
+	{ 3, 5 }, { 4, 5 },
+	{ 3, 6 }, { 4, 6 },
+	{ 4, 7 },
+	{ 4, 8 },
+};
+
+static vm_offset_t dvfsrc_base_va;
+static bool dvfsrc_voted;
+static bool dvfsrc_hrt_voted;
+static uint32_t dvfsrc_orig_dram_lvl;
+static uint32_t dvfsrc_orig_hrt_bw;
+static char dvfsrc_summary[512] = "disabled";
+
+SYSCTL_STRING(_kern_hakios, OID_AUTO, dvfsrc, CTLFLAG_RD | CTLFLAG_LOCKED,
+    dvfsrc_summary, sizeof(dvfsrc_summary),
+    "MT6895 DVFSRC OPP table and TOPCKGEN display clock status");
+
+static void
+dvfsrc_smc(uint64_t sub, uint64_t a2, uint64_t a3, uint64_t *r0, uint64_t *r1)
+{
+	register uint64_t x0 __asm__("x0") = MTK_SIP_VCOREFS_CONTROL;
+	register uint64_t x1 __asm__("x1") = sub;
+	register uint64_t x2 __asm__("x2") = a2;
+	register uint64_t x3 __asm__("x3") = a3;
+	register uint64_t x4 __asm__("x4") = 0;
+	register uint64_t x5 __asm__("x5") = 0;
+	register uint64_t x6 __asm__("x6") = 0;
+	register uint64_t x7 __asm__("x7") = 0;
+
+	__asm__ volatile ("smc #0"
+	    : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3),
+	      "+r" (x4), "+r" (x5), "+r" (x6), "+r" (x7)
+	    :
+	    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+	if (r0 != NULL) {
+		*r0 = x0;
+	}
+	if (r1 != NULL) {
+		*r1 = x1;
+	}
+}
+
+static int
+dvfsrc_decode_opp_checked(uint32_t lvl_reg)
+{
+	uint32_t raw = lvl_reg & 0x3fu;
+
+	if (raw >= MT6895_DVFSRC_NUM_OPP) {
+		return -1;
+	}
+	return (int)((MT6895_DVFSRC_NUM_OPP - 1u) - raw);
+}
+
+static void
+hakios_mt6895_dvfsrc_setup(int mode, unsigned target_dram, unsigned target_hrt)
+{
+	uint64_t r0 = 0, r1 = 0;
+	int64_t ot_rc = -1, ft_rc = -1;
+	uint64_t opp_type = 0, fw_type = 0;
+	uint32_t vcore_uv[MT6895_DVFSRC_NUM_VCORE] = { 0 };
+	uint32_t dram_khz[MT6895_DVFSRC_NUM_DRAM] = { 0 };
+	uint32_t clk_cfg1 = 0u, clk_cfg2 = 0u;
+	unsigned i;
+
+	dvfsrc_smc(MTK_SIP_VCOREFS_GET_OPP_TYPE, 0, 0, &r0, &r1);
+	ot_rc = (int64_t)r0;
+	if (r0 == 0) {
+		opp_type = r1;
+	}
+	dvfsrc_smc(MTK_SIP_VCOREFS_GET_FW_TYPE, 0, 0, &r0, &r1);
+	ft_rc = (int64_t)r0;
+	if (r0 == 0) {
+		fw_type = r1;
+	}
+	for (i = 0; i < MT6895_DVFSRC_NUM_VCORE; i++) {
+		dvfsrc_smc(MTK_SIP_VCOREFS_GET_VCORE_UV, i, 0, &r0, &r1);
+		if (r0 == 0 && r1 <= 0xffffffffull) {
+			vcore_uv[i] = (uint32_t)r1;
+		}
+	}
+	for (i = 0; i < MT6895_DVFSRC_NUM_DRAM; i++) {
+		dvfsrc_smc(MTK_SIP_VCOREFS_GET_DRAM_FREQ, i, 0, &r0, &r1);
+		if (r0 == 0 && r1 <= 0xffffffffull) {
+			dram_khz[i] = (uint32_t)r1;
+		}
+	}
+
+	if (i2c_topckgen_cached == 0) {
+		i2c_topckgen_cached = ml_io_map(MT6895_TOPCKGEN_PHYS, 0x1000u);
+	}
+	if (i2c_topckgen_cached != 0) {
+		clk_cfg1 = cpufreq_rd32(i2c_topckgen_cached, 0x020u);
+		clk_cfg2 = cpufreq_rd32(i2c_topckgen_cached, 0x030u);
+	}
+
+	printf("dvfsrc: [mode=%d target_dram=%u] ot=%llu(rc=%lld) ft=%llu(rc=%lld) topckgen cfg1=%08x(disp0=%u disp1=%u) cfg2=%08x(mminfra=%u)\n",
+	    mode, target_dram, (unsigned long long)opp_type, (long long)ot_rc,
+	    (unsigned long long)fw_type, (long long)ft_rc,
+	    clk_cfg1, clk_cfg1 & 0xfu, (clk_cfg1 >> 8) & 0xfu,
+	    clk_cfg2, clk_cfg2 & 0xfu);
+	printf("dvfsrc: vcore_uv[0..4]=%u,%u,%u,%u,%u dram_khz[0..8]=%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
+	    vcore_uv[0], vcore_uv[1], vcore_uv[2], vcore_uv[3], vcore_uv[4],
+	    dram_khz[0], dram_khz[1], dram_khz[2], dram_khz[3], dram_khz[4],
+	    dram_khz[5], dram_khz[6], dram_khz[7], dram_khz[8]);
+
+	if (mode == 1) {
+		snprintf(dvfsrc_summary, sizeof(dvfsrc_summary),
+		    "ro mode=1 ot=%llu(rc=%lld) ft=%llu(rc=%lld) cfg1=%08x(d0=%u,d1=%u) cfg2=%08x(mm=%u) v=%u,%u,%u,%u,%u d=%u,%u,%u,%u,%u,%u,%u,%u,%u",
+		    (unsigned long long)opp_type, (long long)ot_rc,
+		    (unsigned long long)fw_type, (long long)ft_rc,
+		    clk_cfg1, clk_cfg1 & 0xfu, (clk_cfg1 >> 8) & 0xfu,
+		    clk_cfg2, clk_cfg2 & 0xfu,
+		    vcore_uv[0], vcore_uv[1], vcore_uv[2], vcore_uv[3], vcore_uv[4],
+		    dram_khz[0], dram_khz[1], dram_khz[2], dram_khz[3], dram_khz[4],
+		    dram_khz[5], dram_khz[6], dram_khz[7], dram_khz[8]);
+		return;
+	}
+
+	/* mode >= 2: single-variable stock INIT + SW_REQ[15:12] DRAM floor + START (no VCORE/FORCE/BW writes). */
+	if (target_dram >= MT6895_DVFSRC_NUM_DRAM - 1u) {
+		target_dram = MT6895_DVFSRC_NUM_DRAM - 2u; /* clamp <= 7 (6400 MHz); gear 7 == gear 8 */
+	}
+	if (dram_khz[target_dram] == 0u) {
+		printf("dvfsrc: refusing vote: dram_khz[%u] == 0\n", target_dram);
+		snprintf(dvfsrc_summary, sizeof(dvfsrc_summary), "refused_zero_freq target_dram=%u", target_dram);
+		return;
+	}
+	if (dvfsrc_base_va == 0) {
+		dvfsrc_base_va = ml_io_map(MT6895_DVFSRC_PHYS, MT6895_DVFSRC_SIZE);
+	}
+	if (dvfsrc_base_va == 0) {
+		printf("dvfsrc: failed to map 0x%llx\n", (unsigned long long)MT6895_DVFSRC_PHYS);
+		snprintf(dvfsrc_summary, sizeof(dvfsrc_summary), "map_failed");
+		return;
+	}
+
+	{
+		uint32_t b_basic, b_req, b_lvl;
+		uint64_t init_r0 = 0, init_r1 = 0, start_r0 = 0, start_r1 = 0;
+		uint32_t init_basic, init_req, init_lvl;
+		uint32_t new_req, a_basic, a_req, a_lvl;
+		int a_opp = -1;
+		unsigned a_v = 0u, a_d = 0u;
+		unsigned idle_us = 0u, opp_us = 0u;
+		bool reached = false;
+
+		b_basic = cpufreq_rd32(dvfsrc_base_va, DVFSRC_REG_BASIC_CONTROL);
+		b_req   = cpufreq_rd32(dvfsrc_base_va, DVFSRC_REG_SW_REQ);
+		b_lvl   = cpufreq_rd32(dvfsrc_base_va, DVFSRC_REG_LEVEL);
+		printf("dvfsrc: BEFORE basic=%08x req=%08x lvl=%08x\n", b_basic, b_req, b_lvl);
+
+		/* Exact stock mtk-dvfsrc.ko (.text+0xca4): MTK_SIP_DVFSRC_INIT(0, 0) */
+		dvfsrc_smc(MTK_SIP_DVFSRC_INIT, 0, 0, &init_r0, &init_r1);
+		init_basic = cpufreq_rd32(dvfsrc_base_va, DVFSRC_REG_BASIC_CONTROL);
+		init_req   = cpufreq_rd32(dvfsrc_base_va, DVFSRC_REG_SW_REQ);
+		init_lvl   = cpufreq_rd32(dvfsrc_base_va, DVFSRC_REG_LEVEL);
+		printf("dvfsrc: POST_INIT r0=%lld dt=%llu basic=%08x req=%08x lvl=%08x\n",
+		    (long long)init_r0, (unsigned long long)init_r1, init_basic, init_req, init_lvl);
+		if (init_r0 != 0) {
+			snprintf(dvfsrc_summary, sizeof(dvfsrc_summary),
+			    "init_fail r0=%lld basic=%08x lvl=%08x", (long long)init_r0, init_basic, init_lvl);
+			return;
+		}
+
+		/* Save only our SW_REQ[15:12] DRAM field for clean RMW restore on quiesce. */
+		dvfsrc_orig_dram_lvl = (init_req >> 12) & 0xfu;
+		if (target_dram < dvfsrc_orig_dram_lvl) {
+			target_dram = dvfsrc_orig_dram_lvl;
+		}
+		new_req = (init_req & ~0xf000u) | ((target_dram & 0xfu) << 12);
+		cpufreq_wr32(dvfsrc_base_va, DVFSRC_REG_SW_REQ, new_req);
+		dvfsrc_voted = true;
+
+		if (target_hrt > 0u) {
+			uint32_t cur_hrt = cpufreq_rd32(dvfsrc_base_va, DVFSRC_REG_SW_HRT_BW);
+
+			if (target_hrt > 0x3ffu) {
+				target_hrt = 0x3ffu;
+			}
+			dvfsrc_orig_hrt_bw = cur_hrt;
+			if (target_hrt > cur_hrt) {
+				cpufreq_wr32(dvfsrc_base_va, DVFSRC_REG_SW_HRT_BW, target_hrt);
+				dvfsrc_hrt_voted = true;
+			}
+		}
+
+		/* Release TF-A boot lock into normal free-run (mtk-dvfsrc-start.c:25). */
+		if (mode == 2) {
+			dvfsrc_smc(MTK_SIP_DVFSRC_START, 0, 0, &start_r0, &start_r1);
+		}
+
+		/* Bounded wait per stock + Sol audit: >=2T -> idle (bit16=0) -> >=2T -> actual dram_opp >= target. */
+		i2c_spin_us(10u);
+		for (i = 0; i < 200u; i++) {
+			a_lvl = cpufreq_rd32(dvfsrc_base_va, DVFSRC_REG_LEVEL);
+			if (((a_lvl >> 16) & 1u) == 0u) {
+				break;
+			}
+			i2c_spin_us(10u);
+			idle_us += 10u;
+		}
+		i2c_spin_us(10u);
+		for (i = 0; i < 200u; i++) {
+			a_lvl = cpufreq_rd32(dvfsrc_base_va, DVFSRC_REG_LEVEL);
+			a_opp = dvfsrc_decode_opp_checked(a_lvl);
+			if (((a_lvl >> 16) & 1u) == 0u && a_opp >= 0 &&
+			    dvfsrc_opp_mt6895[a_opp].dram_opp >= target_dram) {
+				reached = true;
+				break;
+			}
+			i2c_spin_us(10u);
+			opp_us += 10u;
+		}
+
+		a_basic = cpufreq_rd32(dvfsrc_base_va, DVFSRC_REG_BASIC_CONTROL);
+		a_req   = cpufreq_rd32(dvfsrc_base_va, DVFSRC_REG_SW_REQ);
+		a_lvl   = cpufreq_rd32(dvfsrc_base_va, DVFSRC_REG_LEVEL);
+		a_opp   = dvfsrc_decode_opp_checked(a_lvl);
+		if (a_opp >= 0) {
+			a_v = dvfsrc_opp_mt6895[a_opp].vcore_opp;
+			a_d = dvfsrc_opp_mt6895[a_opp].dram_opp;
+		}
+
+		printf("dvfsrc: AFTER mode=%d start_r0=%lld target_d=%u(%ukHz) hrt=%u reached=%u idle=%uus opp=%uus | basic=%08x req=%08x hrt_reg=%u lvl=%08x (opp=%d v=%u[%uuV] d=%u[%ukHz] busy=%u)\n",
+		    mode, (long long)start_r0, target_dram, dram_khz[target_dram], target_hrt,
+		    reached ? 1u : 0u, idle_us, opp_us,
+		    a_basic, a_req, cpufreq_rd32(dvfsrc_base_va, DVFSRC_REG_SW_HRT_BW),
+		    a_lvl, a_opp, a_v, vcore_uv[a_v], a_d, dram_khz[a_d],
+		    (a_lvl >> 16) & 1u);
+
+		snprintf(dvfsrc_summary, sizeof(dvfsrc_summary),
+		    "ok mode=%d dt=%llu target_d=%u(%ukHz) reached=%u basic=%08x->%08x req=%08x->%08x lvl=%08x->%08x opp=%d(%ukHz/%uuV) idle=%uus opp=%uus",
+		    mode, (unsigned long long)init_r1, target_dram, dram_khz[target_dram],
+		    reached ? 1u : 0u, b_basic, a_basic, b_req, a_req, b_lvl, a_lvl,
+		    a_opp, dram_khz[a_d], vcore_uv[a_v], idle_us, opp_us);
+	}
+}
+
+static void
+hakios_mt6895_dvfsrc_quiesce(void)
+{
+	uint32_t cur_req, rest_req;
+	unsigned i;
+
+	if (!dvfsrc_voted || dvfsrc_base_va == 0) {
+		return;
+	}
+	/* RMW-restore ONLY our SW_REQ[15:12] field, preserving all other live request bits. */
+	cur_req = cpufreq_rd32(dvfsrc_base_va, DVFSRC_REG_SW_REQ);
+	rest_req = (cur_req & ~0xf000u) | ((dvfsrc_orig_dram_lvl & 0xfu) << 12);
+	cpufreq_wr32(dvfsrc_base_va, DVFSRC_REG_SW_REQ, rest_req);
+	if (dvfsrc_hrt_voted) {
+		cpufreq_wr32(dvfsrc_base_va, DVFSRC_REG_SW_HRT_BW, dvfsrc_orig_hrt_bw);
+		dvfsrc_hrt_voted = false;
+	}
+	i2c_spin_us(10u);
+	for (i = 0; i < 200u; i++) {
+		if (((cpufreq_rd32(dvfsrc_base_va, DVFSRC_REG_LEVEL) >> 16) & 1u) == 0u) {
+			break;
+		}
+		i2c_spin_us(10u);
+	}
+	dvfsrc_voted = false;
+}
+
+/*
+ * MT6895 display SMI QoS init (opt-in smi_qos=1/2, default 0 = untouched).
+ *
+ * Verified live on boot-1142 against stock mtk-smi.ko (sol-smi-ovl-audit.md §2.1-2.2):
+ *   LK leaves SMI_DISP_COMM/MDP_COMM/SUB0/SUB1/LARB0/LARB20 at raw reset defaults:
+ *   M4U_TH=0x06080608 (stock 0x0e100e10), FIFO_TH=0x05070507 (stock 0x0506090a),
+ *   DCM=0x4ff (stock 0x4f1), SUB PREULTRA_MASK1=0x7147 (stock 0x2105),
+ *   LARB CMD_THRT=0x370246 (stock 0x370256).
+ *
+ * Precondition gates (all checked BEFORE touching any SMI register):
+ *   - SPM_PWR_STATUS (0x1c001f34) & 2ND (0x1c001f38): bits 25(DISP), 26(DISP1), 27(MM_INFRA) == 1
+ *   - MMSYS0/1_CG1 (0x14000110 / 0x14400110): bit 20 (smi_common) == 0 (clock ON)
+ *   - MMINFRA_CG0 (0x1e800100): bit 2 (mminfra_smi) == 0 (clock ON)
+ * Never touches BUS_SEL (0x220), NON_SEC_CON (0x380+), or base+0; quiesce restores every written word.
+ */
+#define SMI_QOS_MAX_SAVED               32u
+
+struct smi_qos_saved_reg {
+	vm_offset_t va;
+	uint32_t    off;
+	uint32_t    orig;
+};
+
+static struct smi_qos_saved_reg smi_qos_saved[SMI_QOS_MAX_SAVED];
+static unsigned smi_qos_saved_cnt;
+
+static void
+smi_qos_write_saved(vm_offset_t va, uint32_t off, uint32_t val)
+{
+	uint32_t orig = cpufreq_rd32(va, off);
+
+	if (smi_qos_saved_cnt < SMI_QOS_MAX_SAVED) {
+		smi_qos_saved[smi_qos_saved_cnt].va = va;
+		smi_qos_saved[smi_qos_saved_cnt].off = off;
+		smi_qos_saved[smi_qos_saved_cnt].orig = orig;
+		smi_qos_saved_cnt++;
+	}
+	cpufreq_wr32(va, off, val);
+}
+
+static void
+hakios_mt6895_smi_qos_setup(int mode)
+{
+	vm_offset_t spm, mm0, mm1, mminfra;
+	vm_offset_t disp_comm, mdp_comm, sub0, sub1, larb0, larb20;
+	uint32_t pwr1, pwr2, cg_mm0, cg_mm1, cg_mmi;
+	static const struct {
+		uint32_t off;
+		uint32_t val;
+	} comm_tbl[] = {
+		{ 0x100u, 0x0000000bu }, /* SMI_L1LEN */
+		{ 0x234u, 0x0e100e10u }, /* SMI_M4U_TH */
+		{ 0x238u, 0x0506090au }, /* SMI_FIFO_TH1 */
+		{ 0x23cu, 0x0506090au }, /* SMI_FIFO_TH2 */
+		{ 0x300u, 0x000004f1u }, /* SMI_DCM */
+		{ 0x444u, 0x00000001u }, /* SMI_DUMMY */
+	};
+	static const struct {
+		uint32_t off;
+		uint32_t val;
+	} sub_tbl[] = {
+		{ 0x100u, 0x0000000au }, /* SMI_L1LEN */
+		{ 0x244u, 0x00002105u }, /* SMI_PREULTRA_MASK1 */
+		{ 0x300u, 0x000004f1u }, /* SMI_DCM */
+		{ 0x444u, 0x00000001u }, /* SMI_DUMMY */
+	};
+	static const struct {
+		uint32_t off;
+		uint32_t val;
+	} larb_tbl[] = {
+		{ 0x024u, 0x00370256u }, /* SMI_LARB_CMD_THRT_CON */
+		{ 0x524u, 0x00370256u }, /* internal CMD_THRT_CON */
+		{ 0x040u, 0x00000001u }, /* SMI_LARB_SW_FLAG */
+	};
+	unsigned i;
+
+	spm = (i2c_spm_cached != 0) ? i2c_spm_cached : ml_io_map(MT6895_SPM_PHYS, 0x1000u);
+	if (spm == 0) {
+		printf("smi_qos: failed to map SPM; aborting\n");
+		return;
+	}
+	i2c_spm_cached = spm;
+	pwr1 = cpufreq_rd32(spm, 0xf34u);
+	pwr2 = cpufreq_rd32(spm, 0xf38u);
+	if ((pwr1 & 0x0e000000u) != 0x0e000000u || (pwr2 & 0x0e000000u) != 0x0e000000u) {
+		printf("smi_qos: SPM power gate not ready (f34=%08x f38=%08x); aborting\n", pwr1, pwr2);
+		return;
+	}
+
+	mm0 = ml_io_map(0x14000000ull, 0x1000u);
+	mm1 = ml_io_map(0x14400000ull, 0x1000u);
+	mminfra = ml_io_map(0x1e800000ull, 0x1000u);
+	if (mm0 == 0 || mm1 == 0 || mminfra == 0) {
+		printf("smi_qos: failed to map CG regs; aborting\n");
+		return;
+	}
+	cg_mm0 = cpufreq_rd32(mm0, 0x110u);
+	cg_mm1 = cpufreq_rd32(mm1, 0x110u);
+	cg_mmi = cpufreq_rd32(mminfra, 0x100u);
+	if ((cg_mm0 & (1u << 20)) != 0u || (cg_mm1 & (1u << 20)) != 0u || (cg_mmi & (1u << 2)) != 0u) {
+		printf("smi_qos: CG not ready (mm0=%08x mm1=%08x mmi=%08x); aborting\n",
+		    cg_mm0, cg_mm1, cg_mmi);
+		return;
+	}
+
+	disp_comm = ml_io_map(0x1e801000ull, 0x1000u);
+	mdp_comm  = ml_io_map(0x1e80f000ull, 0x1000u);
+	sub0      = ml_io_map(0x14023000ull, 0x1000u);
+	sub1      = ml_io_map(0x14423000ull, 0x1000u);
+	larb0     = ml_io_map(0x14021000ull, 0x1000u);
+	larb20    = ml_io_map(0x14421000ull, 0x1000u);
+	if (disp_comm == 0 || mdp_comm == 0 || sub0 == 0 || sub1 == 0 || larb0 == 0 || larb20 == 0) {
+		printf("smi_qos: failed to map SMI blocks; aborting\n");
+		return;
+	}
+
+	smi_qos_saved_cnt = 0u;
+	for (i = 0; i < sizeof(comm_tbl) / sizeof(comm_tbl[0]); i++) {
+		smi_qos_write_saved(disp_comm, comm_tbl[i].off, comm_tbl[i].val);
+		smi_qos_write_saved(mdp_comm,  comm_tbl[i].off, comm_tbl[i].val);
+	}
+	for (i = 0; i < sizeof(sub_tbl) / sizeof(sub_tbl[0]); i++) {
+		smi_qos_write_saved(sub0, sub_tbl[i].off, sub_tbl[i].val);
+		smi_qos_write_saved(sub1, sub_tbl[i].off, sub_tbl[i].val);
+	}
+	for (i = 0; i < sizeof(larb_tbl) / sizeof(larb_tbl[0]); i++) {
+		smi_qos_write_saved(larb0,  larb_tbl[i].off, larb_tbl[i].val);
+		smi_qos_write_saved(larb20, larb_tbl[i].off, larb_tbl[i].val);
+	}
+
+	/* Optional mode>=2: also set stock display HRT L1ARB on DISP port0 (0x104) & MDP port1 (0x108). */
+	if (mode >= 2) {
+		smi_qos_write_saved(disp_comm, 0x104u, 0x00001fffu);
+		smi_qos_write_saved(mdp_comm,  0x108u, 0x00001fffu);
+	}
+
+	printf("smi_qos: mode=%d applied %u regs | disp(100=%x 234=%08x 238=%08x 300=%x) sub0(244=%x) larb0(024=%08x)\n",
+	    mode, smi_qos_saved_cnt,
+	    cpufreq_rd32(disp_comm, 0x100u), cpufreq_rd32(disp_comm, 0x234u),
+	    cpufreq_rd32(disp_comm, 0x238u), cpufreq_rd32(disp_comm, 0x300u),
+	    cpufreq_rd32(sub0, 0x244u), cpufreq_rd32(larb0, 0x024u));
+}
+
+static void
+hakios_mt6895_smi_qos_quiesce(void)
+{
+	while (smi_qos_saved_cnt > 0u) {
+		smi_qos_saved_cnt--;
+		cpufreq_wr32(smi_qos_saved[smi_qos_saved_cnt].va,
+		    smi_qos_saved[smi_qos_saved_cnt].off,
+		    smi_qos_saved[smi_qos_saved_cnt].orig);
+	}
+}
+
+/*
+ * MT6895 MMSYS0/1 stock SODI policy (opt-in mmsys_sodi=1, default 0 = untouched).
+ * Per Sol R16 Audit #4 §1.3 (mt6895_mtk_sodi_config CPU branch 0x89c90..0x89d5c):
+ *   - Guards: SPM f34/f38 bits 25..27 == 1, MMSYS0/1 0xf0 & 0x3c3c == 0,
+ *     MMSYS0 0xf8 == 0xdf, MMSYS1 0xf8 == 0xff, and baseline 0xf4 == 0x3f3ff000 / 0x400 == 0.
+ *   - Writes in exact stock order: mm0+0xf4=0xf500 -> mm0+0x400=0x7 -> mm1+0xf4=0xf500 -> mm1+0x400=0x7
+ *     with per-word dirty_mask and readback verification (aborts & rolls back on mismatch).
+ *   - Quiesce restores dirty_mask words in exact reverse order while clocks & DVFSRC remain held.
+ */
+static struct smi_qos_saved_reg mmsys_sodi_saved[4];
+static uint32_t mmsys_sodi_dirty_mask;
+
+static void
+hakios_mt6895_mmsys_sodi_quiesce(void)
+{
+	int idx;
+
+	for (idx = 3; idx >= 0; idx--) {
+		if ((mmsys_sodi_dirty_mask & (1u << idx)) != 0u && mmsys_sodi_saved[idx].va != 0) {
+			cpufreq_wr32(mmsys_sodi_saved[idx].va,
+			    mmsys_sodi_saved[idx].off,
+			    mmsys_sodi_saved[idx].orig);
+			(void)cpufreq_rd32(mmsys_sodi_saved[idx].va, mmsys_sodi_saved[idx].off);
+		}
+	}
+	mmsys_sodi_dirty_mask = 0u;
+}
+
+static void
+hakios_mt6895_mmsys_sodi_setup(int mode)
+{
+	vm_offset_t spm, mm0, mm1;
+	uint32_t pwr1, pwr2, mm0_f0, mm1_f0, mm0_f8, mm1_f8;
+	uint32_t orig[4], targets[4] = { 0x0000f500u, 0x00000007u, 0x0000f500u, 0x00000007u };
+	uint32_t expected_orig[4] = { 0x3f3ff000u, 0x00000000u, 0x3f3ff000u, 0x00000000u };
+	uint32_t offs[4] = { 0x0f4u, 0x400u, 0x0f4u, 0x400u };
+	vm_offset_t vas[4];
+	unsigned i;
+
+	if (mode <= 0) {
+		return;
+	}
+
+	spm = (i2c_spm_cached != 0) ? i2c_spm_cached : ml_io_map(MT6895_SPM_PHYS, 0x1000u);
+	if (spm == 0) {
+		printf("mmsys_sodi: failed to map SPM; aborting\n");
+		return;
+	}
+	i2c_spm_cached = spm;
+	pwr1 = cpufreq_rd32(spm, 0xf34u);
+	pwr2 = cpufreq_rd32(spm, 0xf38u);
+	if ((pwr1 & 0x0e000000u) != 0x0e000000u || (pwr2 & 0x0e000000u) != 0x0e000000u) {
+		printf("mmsys_sodi: SPM power gate not ready (f34=%08x f38=%08x); aborting\n", pwr1, pwr2);
+		return;
+	}
+
+	mm0 = ml_io_map(0x14000000ull, 0x1000u);
+	mm1 = ml_io_map(0x14400000ull, 0x1000u);
+	if (mm0 == 0 || mm1 == 0) {
+		printf("mmsys_sodi: failed to map MMSYS0/1; aborting\n");
+		return;
+	}
+
+	mm0_f0 = cpufreq_rd32(mm0, 0x0f0u);
+	mm1_f0 = cpufreq_rd32(mm1, 0x0f0u);
+	mm0_f8 = cpufreq_rd32(mm0, 0x0f8u);
+	mm1_f8 = cpufreq_rd32(mm1, 0x0f8u);
+	if ((mm0_f0 & 0x3c3cu) != 0u || (mm1_f0 & 0x3c3cu) != 0u || mm0_f8 != 0xdfu || mm1_f8 != 0xffu) {
+		printf("mmsys_sodi: guard mismatch (f0=%08x/%08x f8=%08x/%08x); aborting\n",
+		    mm0_f0, mm1_f0, mm0_f8, mm1_f8);
+		return;
+	}
+
+	vas[0] = mm0;
+	vas[1] = mm0;
+	vas[2] = mm1;
+	vas[3] = mm1;
+	for (i = 0; i < 4u; i++) {
+		orig[i] = cpufreq_rd32(vas[i], offs[i]);
+		if (orig[i] != expected_orig[i]) {
+			printf("mmsys_sodi: baseline mismatch idx=%u off=0x%x got=%08x exp=%08x; aborting\n",
+			    i, offs[i], orig[i], expected_orig[i]);
+			return;
+		}
+	}
+
+	mmsys_sodi_dirty_mask = 0u;
+	for (i = 0; i < 4u; i++) {
+		uint32_t rb;
+
+		mmsys_sodi_saved[i].va = vas[i];
+		mmsys_sodi_saved[i].off = offs[i];
+		mmsys_sodi_saved[i].orig = orig[i];
+		cpufreq_wr32(vas[i], offs[i], targets[i]);
+		mmsys_sodi_dirty_mask |= (1u << i);
+		rb = cpufreq_rd32(vas[i], offs[i]);
+		if (rb != targets[i]) {
+			printf("mmsys_sodi: readback mismatch idx=%u off=0x%x got=%08x exp=%08x; rolling back\n",
+			    i, offs[i], rb, targets[i]);
+			hakios_mt6895_mmsys_sodi_quiesce();
+			return;
+		}
+	}
+
+	printf("mmsys_sodi: mode=%d applied 4 words (mask=0x%x) | mm0(f4=%08x 400=%x) mm1(f4=%08x 400=%x)\n",
+	    mode, mmsys_sodi_dirty_mask,
+	    cpufreq_rd32(mm0, 0x0f4u), cpufreq_rd32(mm0, 0x400u),
+	    cpufreq_rd32(mm1, 0x0f4u), cpufreq_rd32(mm1, 0x400u));
+}
+
+/*
+ * MT6895 SMI LARB0/20 stock OSTDL init (opt-in larb_ostd=1[p7/9] or 2[all 16], default 0 = untouched).
+ * Per Sol R16 Audit #4 §2 (mtk_smi_larb_bw_set +0x900 full-word STR, independent of mmsys_sodi).
+ */
+#define LARB_OSTD_MAX_SAVED             32u
+static struct smi_qos_saved_reg larb_ostd_saved[LARB_OSTD_MAX_SAVED];
+static unsigned larb_ostd_saved_cnt;
+
+static void
+hakios_mt6895_larb_ostd_quiesce(void)
+{
+	while (larb_ostd_saved_cnt > 0u) {
+		larb_ostd_saved_cnt--;
+		cpufreq_wr32(larb_ostd_saved[larb_ostd_saved_cnt].va,
+		    larb_ostd_saved[larb_ostd_saved_cnt].off,
+		    larb_ostd_saved[larb_ostd_saved_cnt].orig);
+		(void)cpufreq_rd32(larb_ostd_saved[larb_ostd_saved_cnt].va,
+		    larb_ostd_saved[larb_ostd_saved_cnt].off);
+	}
+}
+
+static void
+larb_ostd_write_saved(vm_offset_t va, uint32_t off, uint32_t val)
+{
+	uint32_t orig = cpufreq_rd32(va, off);
+
+	if (larb_ostd_saved_cnt < LARB_OSTD_MAX_SAVED) {
+		larb_ostd_saved[larb_ostd_saved_cnt].va = va;
+		larb_ostd_saved[larb_ostd_saved_cnt].off = off;
+		larb_ostd_saved[larb_ostd_saved_cnt].orig = orig;
+		larb_ostd_saved_cnt++;
+	}
+	cpufreq_wr32(va, off, val);
+}
+
+static void
+hakios_mt6895_larb_ostd_setup(int mode)
+{
+	vm_offset_t spm, mm0, mm1, mminfra, larb0, larb20;
+	uint32_t pwr1, pwr2, cg_mm0, cg_mm1, cg_mmi;
+	static const uint32_t stock_ostd[16] = {
+		2u, 6u, 6u, 4u, 4u, 2u, 2u, 64u,
+		38u, 38u, 32u, 32u, 14u, 14u, 7u, 1u
+	};
+	unsigned p;
+
+	if (mode <= 0) {
+		return;
+	}
+
+	spm = (i2c_spm_cached != 0) ? i2c_spm_cached : ml_io_map(MT6895_SPM_PHYS, 0x1000u);
+	if (spm == 0) {
+		printf("larb_ostd: failed to map SPM; aborting\n");
+		return;
+	}
+	i2c_spm_cached = spm;
+	pwr1 = cpufreq_rd32(spm, 0xf34u);
+	pwr2 = cpufreq_rd32(spm, 0xf38u);
+	if ((pwr1 & 0x0e000000u) != 0x0e000000u || (pwr2 & 0x0e000000u) != 0x0e000000u) {
+		printf("larb_ostd: SPM power gate not ready (f34=%08x f38=%08x); aborting\n", pwr1, pwr2);
+		return;
+	}
+
+	mm0 = ml_io_map(0x14000000ull, 0x1000u);
+	mm1 = ml_io_map(0x14400000ull, 0x1000u);
+	mminfra = ml_io_map(0x1e800000ull, 0x1000u);
+	if (mm0 == 0 || mm1 == 0 || mminfra == 0) {
+		printf("larb_ostd: failed to map CG regs; aborting\n");
+		return;
+	}
+	cg_mm0 = cpufreq_rd32(mm0, 0x110u);
+	cg_mm1 = cpufreq_rd32(mm1, 0x110u);
+	cg_mmi = cpufreq_rd32(mminfra, 0x100u);
+	if ((cg_mm0 & (1u << 20)) != 0u || (cg_mm1 & (1u << 20)) != 0u || (cg_mmi & (1u << 2)) != 0u) {
+		printf("larb_ostd: CG not ready (mm0=%08x mm1=%08x mmi=%08x); aborting\n",
+		    cg_mm0, cg_mm1, cg_mmi);
+		return;
+	}
+
+	larb0  = ml_io_map(0x14021000ull, 0x1000u);
+	larb20 = ml_io_map(0x14421000ull, 0x1000u);
+	if (larb0 == 0 || larb20 == 0) {
+		printf("larb_ostd: failed to map LARB0/20; aborting\n");
+		return;
+	}
+
+	larb_ostd_saved_cnt = 0u;
+	if (mode == 1) {
+		/* Minimal OVL display ports 7 (OVL0/1) & 9 (OVL4/6) only. */
+		larb_ostd_write_saved(larb0,  0x21cu, stock_ostd[7]);
+		larb_ostd_write_saved(larb0,  0x224u, stock_ostd[9]);
+		larb_ostd_write_saved(larb20, 0x21cu, stock_ostd[7]);
+		larb_ostd_write_saved(larb20, 0x224u, stock_ostd[9]);
+	} else {
+		/* Full 16-port stock OSTDL table on both LARB0 & LARB20 (32 saved words). */
+		for (p = 0; p < 16u; p++) {
+			uint32_t off = 0x200u + (p << 2);
+			larb_ostd_write_saved(larb0,  off, stock_ostd[p]);
+			larb_ostd_write_saved(larb20, off, stock_ostd[p]);
+		}
+	}
+
+	printf("larb_ostd: mode=%d applied %u regs | larb0(p7=%x p9=%x) larb20(p7=%x p9=%x)\n",
+	    mode, larb_ostd_saved_cnt,
+	    cpufreq_rd32(larb0, 0x21cu), cpufreq_rd32(larb0, 0x224u),
+	    cpufreq_rd32(larb20, 0x21cu), cpufreq_rd32(larb20, 0x224u));
+}
+
+/*
+ * Helper: verify both RDMA0 & RDMA2 output line counters (+0x12c) advance over ~15 ms (IRQs enabled).
+ */
+static bool
+ovl_proto_check_rdma_progress(vm_offset_t rdma0, vm_offset_t rdma2,
+    uint32_t *y0_start, uint32_t *y0_end, uint32_t *y2_start, uint32_t *y2_end)
+{
+	uint32_t s0 = cpufreq_rd32(rdma0, 0x12cu);
+	uint32_t s2 = cpufreq_rd32(rdma2, 0x12cu);
+	uint32_t e0 = s0, e2 = s2;
+	bool m0 = false, m2 = false;
+	unsigned step;
+
+	for (step = 0; step < 30u; step++) {
+		i2c_spin_us(500u);
+		e0 = cpufreq_rd32(rdma0, 0x12cu);
+		e2 = cpufreq_rd32(rdma2, 0x12cu);
+		if (e0 != s0) {
+			m0 = true;
+		}
+		if (e2 != s2) {
+			m2 = true;
+		}
+		if (m0 && m2) {
+			break;
+		}
+	}
+	if (y0_start != NULL) { *y0_start = s0; }
+	if (y0_end   != NULL) { *y0_end   = e0; }
+	if (y2_start != NULL) { *y2_start = s2; }
+	if (y2_end   != NULL) { *y2_end   = e2; }
+	return m0 && m2;
+}
+
+/*
+ * Candidate D (Sol R16 Audit #6 §1): OVL0/1/4/6 +0x208 = 0xffffffff (stock mtk_ovl_start).
+ * Always performs a short-pulse (~20 ms) verify + restore check BEFORE optional long hold (mode==2).
+ * Never touches MUTEX REQ; restores OVL6 -> OVL4 -> OVL1 -> OVL0 before SMI/DVFS quiesce on return.
+ */
+static vm_offset_t ovl_208_va[4];   /* OVL0, OVL1, OVL4, OVL6 */
+static uint32_t    ovl_208_orig[4];
+static uint32_t    ovl_208_dirty_mask;
+
+static void
+hakios_mt6895_ovl_208_quiesce(void)
+{
+	int idx;
+
+	for (idx = 3; idx >= 0; idx--) {
+		if ((ovl_208_dirty_mask & (1u << idx)) != 0u && ovl_208_va[idx] != 0) {
+			*(volatile uint32_t *)(ovl_208_va[idx] + 0x208u) = ovl_208_orig[idx];
+			__builtin_arm_dsb(0xf);
+			(void)*(volatile uint32_t *)(ovl_208_va[idx] + 0x208u);
+		}
+	}
+	ovl_208_dirty_mask = 0u;
+}
+
+static void
+ovl_208_apply_4stores(void)
+{
+	boolean_t irq_state;
+	unsigned i;
+
+	irq_state = ml_set_interrupts_enabled(FALSE);
+	__builtin_arm_dsb(0xf);
+	for (i = 0; i < 4u; i++) {
+		ovl_208_dirty_mask |= (1u << i);
+		*(volatile uint32_t *)(ovl_208_va[i] + 0x208u) = 0xffffffffu;
+	}
+	__builtin_arm_dsb(0xf);
+	(void)ml_set_interrupts_enabled(irq_state);
+}
+
+static void
+hakios_mt6895_ovl_208_setup(int mode)
+{
+	static const uint64_t phys[4] = {
+		0x14002000ull, 0x14402000ull, 0x14004000ull, 0x14404000ull
+	};
+	vm_offset_t spm, mm0, mm1, mminfra, mtx0, mtx1, rdma0, rdma2;
+	uint32_t pwr1, pwr2, cg0_0, cg0_1, cg1_0, cg1_1, cg_mmi;
+	uint32_t req0, req1, rb[4], y0s, y0e, y2s, y2e;
+	unsigned i;
+	bool ok;
+
+	if (mode <= 0) {
+		return;
+	}
+	spm = (i2c_spm_cached != 0) ? i2c_spm_cached : ml_io_map(MT6895_SPM_PHYS, 0x1000u);
+	if (spm == 0) {
+		printf("ovl_208: failed to map SPM; aborting\n");
+		return;
+	}
+	i2c_spm_cached = spm;
+	pwr1 = cpufreq_rd32(spm, 0xf34u);
+	pwr2 = cpufreq_rd32(spm, 0xf38u);
+	if ((pwr1 & 0x0e000000u) != 0x0e000000u || (pwr2 & 0x0e000000u) != 0x0e000000u) {
+		printf("ovl_208: SPM gate not ready (f34=%08x f38=%08x); aborting\n", pwr1, pwr2);
+		return;
+	}
+
+	mm0 = ml_io_map(0x14000000ull, 0x1000u);
+	mm1 = ml_io_map(0x14400000ull, 0x1000u);
+	mminfra = ml_io_map(0x1e800000ull, 0x1000u);
+	mtx0 = ml_io_map(0x14001000ull, 0x1000u);
+	mtx1 = ml_io_map(0x14401000ull, 0x1000u);
+	rdma0 = ml_io_map(0x14006000ull, 0x1000u);
+	rdma2 = ml_io_map(0x14406000ull, 0x1000u);
+	if (mm0 == 0 || mm1 == 0 || mminfra == 0 || mtx0 == 0 || mtx1 == 0 || rdma0 == 0 || rdma2 == 0) {
+		printf("ovl_208: failed to map guard blocks; aborting\n");
+		return;
+	}
+
+	cg0_0 = cpufreq_rd32(mm0, 0x100u);
+	cg0_1 = cpufreq_rd32(mm1, 0x100u);
+	cg1_0 = cpufreq_rd32(mm0, 0x110u);
+	cg1_1 = cpufreq_rd32(mm1, 0x110u);
+	cg_mmi = cpufreq_rd32(mminfra, 0x100u);
+	if ((cg0_0 & 0x203u) != 0u || (cg0_1 & 0x203u) != 0u ||
+	    (cg1_0 & ((1u << 12) | (1u << 20))) != 0u ||
+	    (cg1_1 & ((1u << 12) | (1u << 20))) != 0u ||
+	    (cg_mmi & (1u << 2)) != 0u) {
+		printf("ovl_208: CG not ready (cg0=%08x/%08x cg1=%08x/%08x mmi=%08x); aborting\n",
+		    cg0_0, cg0_1, cg1_0, cg1_1, cg_mmi);
+		return;
+	}
+
+	req0 = cpufreq_rd32(mtx0, 0x024u);
+	req1 = cpufreq_rd32(mtx1, 0x024u);
+	if (req0 != 3u || req1 != 3u) {
+		printf("ovl_208: MUTEX REQ mismatch (%x/%x != 3/3); aborting\n", req0, req1);
+		return;
+	}
+
+	for (i = 0; i < 4u; i++) {
+		uint32_t en, cur;
+
+		ovl_208_va[i] = ml_io_map(phys[i], 0x1000u);
+		if (ovl_208_va[i] == 0) {
+			printf("ovl_208: failed to map OVL[%u]; aborting\n", i);
+			return;
+		}
+		en = cpufreq_rd32(ovl_208_va[i], 0x00cu);
+		cur = cpufreq_rd32(ovl_208_va[i], 0x208u);
+		if (en != 0x00e00001u || cur != 0u) {
+			printf("ovl_208: guard mismatch idx=%u en=%08x 208=%08x; aborting\n", i, en, cur);
+			return;
+		}
+		ovl_208_orig[i] = cur;
+	}
+
+	/* Step 1: Mandatory short-pulse verify + restore (20 ms, IRQs enabled outside 4-store section). */
+	ovl_208_dirty_mask = 0u;
+	ovl_208_apply_4stores();
+	ok = true;
+	for (i = 0; i < 4u; i++) {
+		rb[i] = cpufreq_rd32(ovl_208_va[i], 0x208u);
+		if (rb[i] != 0x00ffffffu && rb[i] != 0xffffffffu) {
+			ok = false;
+		}
+	}
+	if (!ok || cpufreq_rd32(mtx0, 0x024u) != 3u || cpufreq_rd32(mtx1, 0x024u) != 3u) {
+		printf("ovl_208: pulse readback/REQ failed (%08x %08x %08x %08x); restoring\n",
+		    rb[0], rb[1], rb[2], rb[3]);
+		hakios_mt6895_ovl_208_quiesce();
+		return;
+	}
+	i2c_spin_us(15000u);
+	ok = ovl_proto_check_rdma_progress(rdma0, rdma2, &y0s, &y0e, &y2s, &y2e);
+	hakios_mt6895_ovl_208_quiesce();
+	for (i = 0; i < 4u; i++) {
+		rb[i] = cpufreq_rd32(ovl_208_va[i], 0x208u);
+		if (rb[i] != ovl_208_orig[i]) {
+			ok = false;
+		}
+	}
+	if (!ok || !ovl_proto_check_rdma_progress(rdma0, rdma2, NULL, NULL, NULL, NULL) ||
+	    cpufreq_rd32(mtx0, 0x024u) != 3u || cpufreq_rd32(mtx1, 0x024u) != 3u) {
+		printf("ovl_208: pulse/restore verify FAILED (rb=%08x/%08x/%08x/%08x y0=%x->%x y2=%x->%x); staying restored\n",
+		    rb[0], rb[1], rb[2], rb[3], y0s, y0e, y2s, y2e);
+		return;
+	}
+	printf("ovl_208: short-pulse PASS (y0=%x->%x y2=%x->%x restored=0/0/0/0 req=3/3)\n",
+	    y0s, y0e, y2s, y2e);
+
+	if (mode < 2) {
+		return;
+	}
+
+	/* Step 2 (mode>=2): Re-apply for long hold; loader_return restores OVL6->4->1->0 before SMI/DVFS quiesce. */
+	ovl_208_apply_4stores();
+	for (i = 0; i < 4u; i++) {
+		rb[i] = cpufreq_rd32(ovl_208_va[i], 0x208u);
+		if (rb[i] != 0x00ffffffu && rb[i] != 0xffffffffu) {
+			printf("ovl_208: hold readback mismatch idx=%u got=%08x; rolling back\n", i, rb[i]);
+			hakios_mt6895_ovl_208_quiesce();
+			return;
+		}
+	}
+	printf("ovl_208: mode=%d HOLD active (0=%08x 1=%08x 4=%08x 6=%08x)\n",
+	    mode, rb[0], rb[1], rb[2], rb[3]);
+}
+
+/*
+ * Candidate C (Sol R16 Audit #6 §2): Paired redundant LK OVL0 L1 + OVL1 L1 off prototype.
+ * Preserves inherited MUTEX0/1 REQ=3 (NEVER writes MUTEX), validates zero-mask baseline,
+ * uses heuristic tail window (2400 < out_y < 2460, 50 ms deadline, IRQs enabled),
+ * performs mandatory short-pulse (~25 ms) off->on verify before optional long hold (mode==2),
+ * and restores via stock mtk_ovl_layer_on (e0=1 -> DSB -> SRC|=2) before SMI/DVFS quiesce on return.
+ */
+static vm_offset_t ovl_l1_va0, ovl_l1_va1;
+static uint32_t    ovl_l1_saved_src0, ovl_l1_saved_src1;
+static bool        ovl_l1_dirty;
+
+static void
+hakios_mt6895_ovl_l1_off_quiesce(void)
+{
+	uint32_t cur0, cur1;
+
+	if (!ovl_l1_dirty || ovl_l1_va0 == 0 || ovl_l1_va1 == 0) {
+		return;
+	}
+	__builtin_arm_dsb(0xf);
+	*(volatile uint32_t *)(ovl_l1_va0 + 0x0e0u) = 1u;
+	*(volatile uint32_t *)(ovl_l1_va1 + 0x0e0u) = 1u;
+	__builtin_arm_dsb(0xf);
+	cur0 = *(volatile uint32_t *)(ovl_l1_va0 + 0x02cu);
+	cur1 = *(volatile uint32_t *)(ovl_l1_va1 + 0x02cu);
+	*(volatile uint32_t *)(ovl_l1_va0 + 0x02cu) = cur0 | (ovl_l1_saved_src0 & 2u);
+	*(volatile uint32_t *)(ovl_l1_va1 + 0x02cu) = cur1 | (ovl_l1_saved_src1 & 2u);
+	__builtin_arm_dsb(0xf);
+	(void)*(volatile uint32_t *)(ovl_l1_va0 + 0x02cu);
+	(void)*(volatile uint32_t *)(ovl_l1_va1 + 0x02cu);
+	ovl_l1_dirty = false;
+}
+
+static bool
+ovl_l1_wait_tail_window(vm_offset_t rdma0, vm_offset_t rdma2, uint32_t *y0_out, uint32_t *y2_out)
+{
+	unsigned iter;
+	uint32_t p0 = 0u, p2 = 0u;
+	bool have_prev = false;
+
+	/* Heuristic tail window: 2400 < out_y < 2460 on both RDMA0 & RDMA2, non-wrapping, max 50 ms, IRQs enabled. */
+	for (iter = 0; iter < 5000u; iter++) {
+		uint32_t y0 = cpufreq_rd32(rdma0, 0x12cu);
+		uint32_t y2 = cpufreq_rd32(rdma2, 0x12cu);
+
+		if (have_prev && y0 > 2400u && y0 < 2460u && y2 > 2400u && y2 < 2460u &&
+		    y0 >= p0 && y2 >= p2) {
+			if (y0_out != NULL) { *y0_out = y0; }
+			if (y2_out != NULL) { *y2_out = y2; }
+			return true;
+		}
+		p0 = y0;
+		p2 = y2;
+		have_prev = true;
+		i2c_spin_us(10u);
+	}
+	return false;
+}
+
+static void
+ovl_l1_do_4store_off(void)
+{
+	boolean_t irq_state;
+
+	irq_state = ml_set_interrupts_enabled(FALSE);
+	ovl_l1_dirty = true;
+	__builtin_arm_dsb(0xf);
+	*(volatile uint32_t *)(ovl_l1_va0 + 0x02cu) = ovl_l1_saved_src0 & ~2u;
+	*(volatile uint32_t *)(ovl_l1_va1 + 0x02cu) = ovl_l1_saved_src1 & ~2u;
+	__builtin_arm_dsb(0xf);
+	*(volatile uint32_t *)(ovl_l1_va0 + 0x0e0u) = 0u;
+	*(volatile uint32_t *)(ovl_l1_va1 + 0x0e0u) = 0u;
+	__builtin_arm_dsb(0xf);
+	(void)ml_set_interrupts_enabled(irq_state);
+}
+
+static void
+hakios_mt6895_ovl_l1_off_setup(int mode)
+{
+	vm_offset_t spm, mm0, mm1, mminfra, mtx0, mtx1, rdma0, rdma2;
+	uint32_t pwr1, pwr2, cg0_0, cg0_1, cg1_0, cg1_1, cg_mmi;
+	uint32_t wy0 = 0u, wy2 = 0u, ay0 = 0u, ay2 = 0u, y0s = 0u, y0e = 0u, y2s = 0u, y2e = 0u;
+	uint32_t s0, s1, e0, e1;
+	bool ok;
+
+	if (mode <= 0) {
+		return;
+	}
+	spm = (i2c_spm_cached != 0) ? i2c_spm_cached : ml_io_map(MT6895_SPM_PHYS, 0x1000u);
+	if (spm == 0) {
+		printf("ovl_l1_off: failed to map SPM; aborting\n");
+		return;
+	}
+	i2c_spm_cached = spm;
+	pwr1 = cpufreq_rd32(spm, 0xf34u);
+	pwr2 = cpufreq_rd32(spm, 0xf38u);
+	if ((pwr1 & 0x0e000000u) != 0x0e000000u || (pwr2 & 0x0e000000u) != 0x0e000000u) {
+		printf("ovl_l1_off: SPM gate not ready (%08x/%08x); aborting\n", pwr1, pwr2);
+		return;
+	}
+
+	mm0 = ml_io_map(0x14000000ull, 0x1000u);
+	mm1 = ml_io_map(0x14400000ull, 0x1000u);
+	mminfra = ml_io_map(0x1e800000ull, 0x1000u);
+	mtx0 = ml_io_map(0x14001000ull, 0x1000u);
+	mtx1 = ml_io_map(0x14401000ull, 0x1000u);
+	rdma0 = ml_io_map(0x14006000ull, 0x1000u);
+	rdma2 = ml_io_map(0x14406000ull, 0x1000u);
+	ovl_l1_va0 = ml_io_map(0x14002000ull, 0x1000u);
+	ovl_l1_va1 = ml_io_map(0x14402000ull, 0x1000u);
+	if (mm0 == 0 || mm1 == 0 || mminfra == 0 || mtx0 == 0 || mtx1 == 0 ||
+	    rdma0 == 0 || rdma2 == 0 || ovl_l1_va0 == 0 || ovl_l1_va1 == 0) {
+		printf("ovl_l1_off: failed to map display blocks; aborting\n");
+		return;
+	}
+
+	cg0_0 = cpufreq_rd32(mm0, 0x100u);
+	cg0_1 = cpufreq_rd32(mm1, 0x100u);
+	cg1_0 = cpufreq_rd32(mm0, 0x110u);
+	cg1_1 = cpufreq_rd32(mm1, 0x110u);
+	cg_mmi = cpufreq_rd32(mminfra, 0x100u);
+	if ((cg0_0 & 0x203u) != 0u || (cg0_1 & 0x203u) != 0u ||
+	    (cg1_0 & (1u << 20)) != 0u || (cg1_1 & (1u << 20)) != 0u ||
+	    (cg_mmi & (1u << 2)) != 0u) {
+		printf("ovl_l1_off: CG not ready; aborting\n");
+		return;
+	}
+
+	/* Verify inherited MUTEX0/1 state (read-only, NEVER modify MUTEX). */
+	if (cpufreq_rd32(mtx0, 0x020u) != 1u || cpufreq_rd32(mtx0, 0x024u) != 3u || cpufreq_rd32(mtx0, 0x02cu) != 0x41u ||
+	    cpufreq_rd32(mtx1, 0x020u) != 1u || cpufreq_rd32(mtx1, 0x024u) != 3u || cpufreq_rd32(mtx1, 0x02cu) != 0xc3u) {
+		printf("ovl_l1_off: MUTEX baseline mismatch; aborting\n");
+		return;
+	}
+
+	/* Full Sol Audit #6 §2.2 OVL0/1 physical L1 baseline admission check. */
+	ovl_l1_saved_src0 = cpufreq_rd32(ovl_l1_va0, 0x02cu);
+	ovl_l1_saved_src1 = cpufreq_rd32(ovl_l1_va1, 0x02cu);
+	if (cpufreq_rd32(ovl_l1_va0, 0x00cu) != 0x00e00001u || cpufreq_rd32(ovl_l1_va1, 0x00cu) != 0x00e00001u ||
+	    cpufreq_rd32(ovl_l1_va0, 0x024u) != 0x07000005u || cpufreq_rd32(ovl_l1_va1, 0x024u) != 0x07000005u ||
+	    ovl_l1_saved_src0 != 2u || ovl_l1_saved_src1 != 2u ||
+	    cpufreq_rd32(ovl_l1_va0, 0x050u) != 0x21ffu || cpufreq_rd32(ovl_l1_va1, 0x050u) != 0x21ffu ||
+	    cpufreq_rd32(ovl_l1_va0, 0x058u) != 0x099c021cu || cpufreq_rd32(ovl_l1_va1, 0x058u) != 0x099c021cu ||
+	    cpufreq_rd32(ovl_l1_va0, 0x064u) != 0x10e0u || cpufreq_rd32(ovl_l1_va1, 0x064u) != 0x10e0u ||
+	    (cpufreq_rd32(ovl_l1_va0, 0x2d8u) & 0x70u) != 0u || (cpufreq_rd32(ovl_l1_va1, 0x2d8u) & 0x70u) != 0u ||
+	    (cpufreq_rd32(ovl_l1_va0, 0x2dcu) & 0xf0u) != 0u || (cpufreq_rd32(ovl_l1_va1, 0x2dcu) & 0xf0u) != 0u ||
+	    cpufreq_rd32(ovl_l1_va0, 0x324u) != 0u || cpufreq_rd32(ovl_l1_va1, 0x324u) != 0u ||
+	    (cpufreq_rd32(ovl_l1_va0, 0x0e0u) & 1u) != 1u || (cpufreq_rd32(ovl_l1_va1, 0x0e0u) & 1u) != 1u ||
+	    cpufreq_rd32(ovl_l1_va0, 0xf60u) != 0xfeb88000u || cpufreq_rd32(ovl_l1_va1, 0xf60u) != 0xfeb88870u) {
+		printf("ovl_l1_off: OVL0/1 L1 admission guard mismatch; aborting\n");
+		return;
+	}
+
+	/* Step 1: Mandatory short-pulse (~25 ms, <=50 ms) OFF -> ON verify. */
+	if (!ovl_l1_wait_tail_window(rdma0, rdma2, &wy0, &wy2)) {
+		printf("ovl_l1_off: tail window timeout (50 ms) before pulse; skipping\n");
+		return;
+	}
+	ovl_l1_do_4store_off();
+	ay0 = cpufreq_rd32(rdma0, 0x12cu);
+	ay2 = cpufreq_rd32(rdma2, 0x12cu);
+	s0 = cpufreq_rd32(ovl_l1_va0, 0x02cu);
+	s1 = cpufreq_rd32(ovl_l1_va1, 0x02cu);
+	e0 = cpufreq_rd32(ovl_l1_va0, 0x0e0u);
+	e1 = cpufreq_rd32(ovl_l1_va1, 0x0e0u);
+	ok = ((s0 & 2u) == 0u && (s1 & 2u) == 0u && (e0 & 1u) == 0u && (e1 & 1u) == 0u &&
+	    cpufreq_rd32(mtx0, 0x024u) == 3u && cpufreq_rd32(mtx1, 0x024u) == 3u);
+	if (ok) {
+		i2c_spin_us(15000u);
+		ok = ovl_proto_check_rdma_progress(rdma0, rdma2, &y0s, &y0e, &y2s, &y2e);
+	}
+	hakios_mt6895_ovl_l1_off_quiesce();
+	s0 = cpufreq_rd32(ovl_l1_va0, 0x02cu);
+	s1 = cpufreq_rd32(ovl_l1_va1, 0x02cu);
+	e0 = cpufreq_rd32(ovl_l1_va0, 0x0e0u);
+	e1 = cpufreq_rd32(ovl_l1_va1, 0x0e0u);
+	if (!ok || (s0 & 2u) != 2u || (s1 & 2u) != 2u || (e0 & 1u) != 1u || (e1 & 1u) != 1u ||
+	    cpufreq_rd32(mtx0, 0x024u) != 3u || cpufreq_rd32(mtx1, 0x024u) != 3u ||
+	    !ovl_proto_check_rdma_progress(rdma0, rdma2, NULL, NULL, NULL, NULL)) {
+		printf("ovl_l1_off: short-pulse verify FAILED (win=%u/%u->%u/%u src=%x/%x e0=%08x/%08x); staying ON\n",
+		    wy0, wy2, ay0, ay2, s0, s1, e0, e1);
+		return;
+	}
+	printf("ovl_l1_off: short-pulse PASS (win=%u/%u->%u/%u prog=%x->%x/%x->%x restored src=%x/%x e0=%08x/%08x)\n",
+	    wy0, wy2, ay0, ay2, y0s, y0e, y2s, y2e, s0, s1, e0, e1);
+
+	if (mode < 2) {
+		return;
+	}
+
+	/* Step 2 (mode>=2): Re-apply OFF in tail window for video hold; loader_return restores ON first. */
+	if (!ovl_l1_wait_tail_window(rdma0, rdma2, &wy0, &wy2)) {
+		printf("ovl_l1_off: tail window timeout (50 ms) before hold; skipping hold\n");
+		return;
+	}
+	ovl_l1_do_4store_off();
+	ay0 = cpufreq_rd32(rdma0, 0x12cu);
+	ay2 = cpufreq_rd32(rdma2, 0x12cu);
+	s0 = cpufreq_rd32(ovl_l1_va0, 0x02cu);
+	s1 = cpufreq_rd32(ovl_l1_va1, 0x02cu);
+	e0 = cpufreq_rd32(ovl_l1_va0, 0x0e0u);
+	e1 = cpufreq_rd32(ovl_l1_va1, 0x0e0u);
+	if ((s0 & 2u) != 0u || (s1 & 2u) != 0u || (e0 & 1u) != 0u || (e1 & 1u) != 0u ||
+	    !ovl_proto_check_rdma_progress(rdma0, rdma2, &y0s, &y0e, &y2s, &y2e)) {
+		printf("ovl_l1_off: hold verify FAILED; rolling back ON\n");
+		hakios_mt6895_ovl_l1_off_quiesce();
+		return;
+	}
+	printf("ovl_l1_off: mode=%d HOLD OFF active (win=%u/%u->%u/%u src=%x/%x e0=%08x/%08x prog=%x->%x/%x->%x)\n",
+	    mode, wy0, wy2, ay0, ay2, s0, s1, e0, e1, y0s, y0e, y2s, y2e);
+}
+
 void
 hakios_mt6895_cpufreq_quiesce(void)
 {
 	unsigned d;
 
+	hakios_mt6895_ovl_l1_off_quiesce();
+	hakios_mt6895_ovl_208_quiesce();
+	hakios_mt6895_mmsys_sodi_quiesce();
+	hakios_mt6895_larb_ostd_quiesce();
+	hakios_mt6895_smi_qos_quiesce();
+	hakios_mt6895_dvfsrc_quiesce();
 	if (cpufreq_csram_va == 0) {
 		return;
 	}

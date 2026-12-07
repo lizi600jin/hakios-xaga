@@ -1,0 +1,28 @@
+diff --git a/mtk/mt6895/drivers/gpu/hakios.mali610.cpp b/mtk/mt6895/drivers/gpu/hakios.mali610.cpp
+index f2f5cfb..6de1094 100644
+--- a/mtk/mt6895/drivers/gpu/hakios.mali610.cpp
++++ b/mtk/mt6895/drivers/gpu/hakios.mali610.cpp
+@@ -30,7 +30,8 @@
+  * OVL0/1, DSI0), and reading one of them is how the scanout layout gets worked
+  * out without a kernel build per register.
+  */
+-extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++#include <vm/memory_types.h> /* VM_WIMG_IO */
++extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
+ extern "C" void ml_io_unmap(vm_offset_t address, vm_size_t size);
+ 
+ extern "C" {
+@@ -2962,7 +2963,12 @@ HakiosMali610UserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		 */
+ 		const uint64_t page = r.mmio.addr & ~(uint64_t)(PAGE_SIZE - 1);
+ 		const uint64_t within = r.mmio.addr - page;
+-		vm_offset_t window = ml_io_map((vm_offset_t)page, PAGE_SIZE);
++		/*
++		 * ml_io_map() allocates from io_submap with KMA_PERMANENT, so pairing it with
++		 * ml_io_unmap() -> kmem_free(kernel_map, ...) panics immediately. Use
++		 * ml_io_map_unmappable(..., VM_WIMG_IO) so the temporary mapping lives in kernel_map.
++		 */
++		vm_offset_t window = ml_io_map_unmappable((vm_offset_t)page, PAGE_SIZE, VM_WIMG_IO);
+ 
+ 		if (window == 0) {
+ 			return kIOReturnNoMemory;

@@ -35,7 +35,7 @@ UFS 驱动是全新写的、从未在真机上跑过。**先单独验证它**，
 不用现编，直接刷：
 
 ```sh
-cd /home/lizi/IOS/hakios-mtk
+cd /path/to/hakios-xnu-kernel
 fastboot -s $HAKIOS_SERIAL flash boot_a ufs-test-slot_a.img
 fastboot -s $HAKIOS_SERIAL reboot
 ```
@@ -43,7 +43,7 @@ fastboot -s $HAKIOS_SERIAL reboot
 要自己重打则：
 
 ```sh
-cd /home/lizi/IOS/hakios-mtk
+cd /path/to/hakios-xnu-kernel
 DEVICE=xaga ./mtk/loader/build.sh -DUFS_TEST=1
 python3 mtk/loader/build_flashed.py
 mv xnu-flashed-slot_a.img ufs-test-slot_a.img   # 主镜像别被这个版本覆盖
@@ -137,7 +137,7 @@ fastboot -s $HAKIOS_SERIAL flash boot_a backup/boot_a_magisk.img
 fastboot -s $HAKIOS_SERIAL reboot
 ```
 
-如果连 fastboot 都进不去：MTK 的 BROM 模式（关机状态下按住两个音量键插 USB），用 SP Flash Tool 刷官方 ROM 的 `boot.img`。官方包在 `/home/lizi/下载/xaga_images_OS2.0.12.0.ULOCNXM_14.0.zip`。
+如果连 fastboot 都进不去：MTK 的 BROM 模式（关机状态下按住两个音量键插 USB），用 SP Flash Tool 刷官方 ROM 的 `boot.img`（需从 Xiaomi 官方固件包提取，如 `xaga_images_OS2.0.12.0.ULOCNXM_14.0.zip`）。
 
 ## 每步之间记什么
 

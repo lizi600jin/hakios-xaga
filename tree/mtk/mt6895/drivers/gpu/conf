@@ -7,6 +7,7 @@
 
 driver MALI610
 	file    bsd/dev/hakios.mali610.c
+	file    iokit/Kernel/hakios.mali610.cpp iokitcpp
 	requires MT6895_PMIF
 	default n
 	help    the Mali-G610 MC6 of this SoC brought up from the kernel (mali=1): the twelve MFG power

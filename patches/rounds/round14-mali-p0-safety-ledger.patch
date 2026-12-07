@@ -1,0 +1,1115 @@
+--- a/mtk/mt6895/drivers/gpu/hakios.mali610.c
++++ b/mtk/mt6895/drivers/gpu/hakios.mali610.c
+@@ -617,6 +617,7 @@
+  */
+ static bool gpueb_bringup_held;                  /* Trial922: this run holds a GPUEB reference */
+ static unsigned gMaliStopped;                    /* Trial927: the clean stop has run */
++static bool gMaliDmaQuiesced; /* Separate proof: emergency quiesce also sets gMaliStopped. */
+ static unsigned gMaliGpuebPower = 1;
+ /*
+  * Trial931/936: mali_m2 builds a command stream group and runs two short instruction sequences
+@@ -6618,6 +6619,7 @@
+ 	bool active;
+ 	bool unusable;
+ 	bool hw_parked;
++	bool quarantined;
+ 	unsigned as_slot;                       /* 1..7 */
+ 	struct mali_uvm_pt *root;
+ 	struct mali_uvm_pt *tables;
+@@ -6651,6 +6653,8 @@
+ struct mali_uapi_group {
+ 	bool active;
+ 	bool terminated;
++	bool start_sent;
++	bool quarantined;
+ 	bool timedout;
+ 	uint32_t fatal_queues;
+ 	unsigned csg_slot;                      /* 0..3 */
+@@ -6936,8 +6940,15 @@
+ 	    va >= MALI_UVM_FULL_VA || size > MALI_UVM_FULL_VA - va) {
+ 		return EINVAL;
+ 	}
+-	bool locked = !vm->hw_parked && mali_uapi_hw_live_locked() &&
++	if (gMaliStopped && !gMaliDmaQuiesced) return EIO;
++	bool offline = vm->hw_parked || (gMaliStopped && gMaliDmaQuiesced);
++	bool locked = !offline && mali_uapi_hw_live_locked() &&
+ 	    mali_as_lock_region_locked(vm->as_slot, va, size);
++	if (!offline && !locked) {
++		vm->quarantined = vm->unusable = true;
++		return EIO; /* No PTE change without a confirmed AS lock. */
++	}
++	bool walk_ok = true;
+ 	struct mali_uvm_pt *retired = NULL;
+ 	uint64_t end = va + size;
+ 	uint64_t cur = va;
+@@ -6952,6 +6963,7 @@
+ 		}
+ 		struct mali_uvm_pt *t1 = mali_uvm_find_pt(vm, e0 & PTE_ADDRESS);
+ 		if (t1 == NULL) {
++			walk_ok = false;
+ 			break;
+ 		}
+ 		unsigned i1 = (unsigned)((cur >> 30) & 511u);
+@@ -6963,6 +6975,7 @@
+ 		}
+ 		struct mali_uvm_pt *t2 = mali_uvm_find_pt(vm, e1 & PTE_ADDRESS);
+ 		if (t2 == NULL) {
++			walk_ok = false;
+ 			break;
+ 		}
+ 		unsigned i2 = (unsigned)((cur >> 21) & 511u);
+@@ -6974,6 +6987,7 @@
+ 		}
+ 		struct mali_uvm_pt *t3 = mali_uvm_find_pt(vm, e2 & PTE_ADDRESS);
+ 		if (t3 == NULL) {
++			walk_ok = false;
+ 			break;
+ 		}
+ 		unsigned i3 = (unsigned)((cur >> 12) & 511u);
+@@ -7011,7 +7025,7 @@
+ 		cur += PT_LEAF_GRANULE;
+ 	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+-	bool safe_to_free = vm->hw_parked;
++	bool safe_to_free = offline;
+ 	if (locked) {
+ 		safe_to_free = mali_as_unlock_region_locked(vm->as_slot);
+ 		if (!safe_to_free) {
+@@ -7028,6 +7042,10 @@
+ 			vm->tables = retired;
+ 		}
+ 		retired = next;
++	}
++	if (!safe_to_free || !walk_ok) {
++		vm->quarantined = vm->unusable = true;
++		return EIO; /* Caller must keep every affected BO pinned. */
+ 	}
+ 	return 0;
+ }
+@@ -7152,13 +7170,14 @@
+ static bool
+ mali_uvm_park_hw_locked(struct mali_uvm *vm)
+ {
++	if (gMaliStopped) return gMaliDmaQuiesced;
+ 	if (!vm || !vm->active || vm->hw_parked) {
+ 		return true;
+ 	}
+ 	if (!gGpu || !gpueb_bringup_held || !as_ready(vm->as_slot)) {
+ 		return false;
+ 	}
+-	(void)mali_gpu_flush_all_caches_locked();
++	if (!mali_gpu_flush_all_caches_locked()) return false;
+ 	gpu_wr64(asReg(vm->as_slot, kAsTranstab), 0ull);
+ 	gpu_wr64(asReg(vm->as_slot, kAsMemattr), 0ull);
+ 	gpu_wr64(asReg(vm->as_slot, kAsTranscfg), kAsTranscfgUnmapped);
+@@ -7264,55 +7283,42 @@
+ 	return false;
+ }
+ 
+-static void
++static int
+ mali_uapi_group_release_locked(struct mali_uapi_group *grp)
+ {
+-	if (!grp || !grp->active) {
+-		return;
+-	}
+-	bool term_ok = mali_uapi_group_terminate_locked(grp);
+-	bool mcu_off = gMaliStopped || (gGpu != 0 && (mrd(kMcuStatus) & 0xfu) == 0u);
+-	bool can_free_dma = term_ok || mcu_off;
+-	struct mali_uvm *vm = mali_uvm_by_id_locked(grp->vm_id);
+-
+-	for (unsigned q = 0; q < grp->queue_count; q++) {
+-		struct mali_uapi_queue *qu = &grp->queues[q];
+-		if (!qu->active) {
+-			continue;
+-		}
+-		if (qu->doorbell_id > 0u && qu->doorbell_id < 32u) {
+-			gDoorbellMask &= ~(1u << qu->doorbell_id);
+-		}
+-		if (vm != NULL && qu->ring_gpu_va != 0ull) {
+-			(void)mali_uvm_unmap_locked(vm, qu->ring_gpu_va, qu->ring_size);
+-			mali_uvm_free_kva_locked(vm, qu->ring_gpu_va, qu->ring_size);
+-		}
+-		if (can_free_dma) {
+-			if (qu->ring_mem.kva != 0) {
+-				kmem_free(kernel_map, qu->ring_mem.kva, qu->ring_mem.size);
+-			}
+-			mali_shared_free_pages_locked(qu->shared_off, 1u);
+-		}
+-	}
+-	if (vm != NULL && grp->sync_gpu_va != 0ull) {
+-		(void)mali_uvm_unmap_locked(vm, grp->sync_gpu_va, PT_LEAF_GRANULE);
+-		mali_uvm_free_kva_locked(vm, grp->sync_gpu_va, PT_LEAF_GRANULE);
+-	}
+-	if (can_free_dma) {
+-		if (grp->sync_mem.kva != 0) {
+-			kmem_free(kernel_map, grp->sync_mem.kva, grp->sync_mem.size);
+-		}
+-		if (grp->sus_pages != 0u) {
+-			mali_shared_free_pages_locked(grp->sus_off, grp->sus_pages);
+-		}
+-		if (grp->protm_pages != 0u) {
+-			mali_shared_free_pages_locked(grp->protm_off, grp->protm_pages);
+-		}
+-	} else {
+-		printf("mali: uapi: retaining CSG%u DMA pages across unconfirmed terminate\n",
+-		    grp->csg_slot);
+-	}
+-	memset(grp, 0, sizeof(*grp));
++ if (!grp || !grp->active) return 0;
++ struct mali_uvm *vm = mali_uvm_by_id_locked(grp->vm_id);
++ bool safe = gMaliStopped ? gMaliDmaQuiesced : mali_uapi_group_terminate_locked(grp);
++ if (!vm && !gMaliStopped) safe = false;
++ /* Confirm every invalidation before freeing ANY DMA or recycling identities.
++  * A previous attempt may have removed some PTEs: retrying those holes is safe. */
++ if (safe && vm) {
++  for (unsigned q = 0; q < grp->queue_count; ++q) {
++   struct mali_uapi_queue *qu = &grp->queues[q];
++   if (qu->active && qu->ring_gpu_va &&
++       mali_uvm_unmap_locked(vm, qu->ring_gpu_va, qu->ring_size) != 0) safe = false;
++  }
++  if (grp->sync_gpu_va && mali_uvm_unmap_locked(vm, grp->sync_gpu_va, PT_LEAF_GRANULE) != 0) safe = false;
++ }
++ if (!safe) {
++  grp->quarantined = true;
++  if (vm) { vm->quarantined = true; vm->unusable = true; }
++  return EIO;
++ }
++ for (unsigned q = 0; q < grp->queue_count; ++q) {
++  struct mali_uapi_queue *qu = &grp->queues[q];
++  if (!qu->active) continue;
++  if (qu->doorbell_id > 0 && qu->doorbell_id < 32) gDoorbellMask &= ~(1u << qu->doorbell_id);
++  if (vm && qu->ring_gpu_va) mali_uvm_free_kva_locked(vm, qu->ring_gpu_va, qu->ring_size);
++  if (qu->ring_mem.kva) kmem_free(kernel_map, qu->ring_mem.kva, qu->ring_mem.size);
++  mali_shared_free_pages_locked(qu->shared_off, 1);
++ }
++ if (vm && grp->sync_gpu_va) mali_uvm_free_kva_locked(vm, grp->sync_gpu_va, PT_LEAF_GRANULE);
++ if (grp->sync_mem.kva) kmem_free(kernel_map, grp->sync_mem.kva, grp->sync_mem.size);
++ if (grp->sus_pages) mali_shared_free_pages_locked(grp->sus_off, grp->sus_pages);
++ if (grp->protm_pages) mali_shared_free_pages_locked(grp->protm_off, grp->protm_pages);
++ memset(grp, 0, sizeof(*grp));
++ return 0;
+ }
+ 
+ static void
+@@ -7575,6 +7581,7 @@
+ 		lck_mtx_unlock(&gMaliApiLock);
+ 		return EIO;
+ 	}
++	vm->active = true; /* park must not skip an AS already programmed by create. */
+ 	mwr(kMmuIntClear, (1u << slot) | (1u << (slot + 16u)));
+ 	gpu_wr64(asReg(slot, kAsTranstab), vm->root->pa);
+ 	gpu_wr64(asReg(slot, kAsMemattr), MALI_MEMATTR);
+@@ -7585,7 +7592,13 @@
+ 	    gpu_rd64(asReg(slot, kAsMemattr)) != MALI_MEMATTR ||
+ 	    gpu_rd64(asReg(slot, kAsTranscfg)) != 0x42000006ull ||
+ 	    (mrd(asReg(slot, kAsFaultStatus)) & 0xffu) != 0u) {
+-		(void)mali_uvm_park_hw_locked(vm);
++		if (!mali_uvm_park_hw_locked(vm)) {
++			vm->active = vm->quarantined = vm->unusable = true;
++			*inout_user_va_range = uva;
++			*out_vm_id = slot; /* Caller retains a teardown owner even on failure. */
++			lck_mtx_unlock(&gMaliApiLock);
++			return EIO;
++		}
+ 		kmem_free(kernel_map, (vm_offset_t)vm->root, PAGE_SIZE);
+ 		memset(vm, 0, sizeof(*vm));
+ 		lck_mtx_unlock(&gMaliApiLock);
+@@ -7607,36 +7620,29 @@
+ int
+ hakios_mali610_vm_destroy(uint32_t vm_id)
+ {
+-	if (!gMaliApiLockInit) {
+-		return EINVAL;
+-	}
+-	lck_mtx_lock(&gMaliApiLock);
+-	struct mali_uvm *vm = mali_uvm_by_id_locked(vm_id);
+-	if (vm == NULL) {
+-		lck_mtx_unlock(&gMaliApiLock);
+-		return EINVAL;
+-	}
+-	/* Ensure any group still referencing this VM is terminated first. */
+-	for (unsigned g = 0; g < MALI_UAPI_MAX_CSGS; g++) {
+-		if (gUserGroups[g].active && gUserGroups[g].vm_id == vm_id) {
+-			mali_uapi_group_release_locked(&gUserGroups[g]);
+-		}
+-	}
+-	bool parked = mali_uvm_park_hw_locked(vm) || gMaliStopped ||
+-	    (gGpu != 0 && (mrd(kMcuStatus) & 0xfu) == 0u);
+-	if (parked) {
+-		while (vm->tables != NULL) {
+-			struct mali_uvm_pt *pt = vm->tables;
+-			vm->tables = pt->next;
+-			kmem_free(kernel_map, (vm_offset_t)pt, PAGE_SIZE);
+-		}
+-	} else {
+-		printf("mali: uapi: retaining AS%u PT pages across unconfirmed park\n",
+-		    vm->as_slot);
+-	}
+-	memset(vm, 0, sizeof(*vm));
+-	lck_mtx_unlock(&gMaliApiLock);
+-	return 0;
++ if (!gMaliApiLockInit) return EINVAL;
++ lck_mtx_lock(&gMaliApiLock);
++ struct mali_uvm *vm = mali_uvm_by_id_locked(vm_id);
++ if (!vm) { lck_mtx_unlock(&gMaliApiLock); return EINVAL; }
++ int err = 0;
++ for (unsigned g = 0; g < MALI_UAPI_MAX_CSGS; g++) {
++  if (gUserGroups[g].active && gUserGroups[g].vm_id == vm_id &&
++      mali_uapi_group_release_locked(&gUserGroups[g]) != 0) err = EIO;
++ }
++ /* A live/unknown CSG may still refer to this AS. Never retire its identity. */
++ if (err || !(gMaliStopped ? gMaliDmaQuiesced : mali_uvm_park_hw_locked(vm))) {
++  vm->quarantined = vm->unusable = true;
++  lck_mtx_unlock(&gMaliApiLock);
++  return EIO;
++ }
++ while (vm->tables) {
++  struct mali_uvm_pt *pt = vm->tables;
++  vm->tables = pt->next;
++  kmem_free(kernel_map, (vm_offset_t)pt, PAGE_SIZE);
++ }
++ memset(vm, 0, sizeof(*vm));
++ lck_mtx_unlock(&gMaliApiLock);
++ return 0;
+ }
+ 
+ int
+@@ -7937,6 +7943,7 @@
+ 	csg_in->cs_irq_ack = csg_out->cs_irq_req;
+ 
+ 	uint32_t want_ep = (csg_out->ack ^ kCsgEndpointConfig) & kCsgEndpointConfig;
++	grp->start_sent = true;
+ 	csg_in->req = (csg_out->ack & ~(kCsgStateMask | kCsgEndpointConfig)) |
+ 	    kCsgStateStart | want_ep;
+ 	uint32_t qmask = (1u << args->queue_count) - 1u;
+@@ -7983,8 +7990,8 @@
+ 	return 0;
+ 
+ fail:
+-	grp->terminated = true;
+-	mali_uapi_group_release_locked(grp);
++	grp->terminated = !grp->start_sent;
++	if (mali_uapi_group_release_locked(grp) != 0) { *out_hw_group = csg_slot + 1u; err = EIO; }
+ 	lck_mtx_unlock(&gMaliApiLock);
+ 	return err;
+ }
+@@ -8001,9 +8008,9 @@
+ 		lck_mtx_unlock(&gMaliApiLock);
+ 		return EINVAL;
+ 	}
+-	mali_uapi_group_release_locked(grp);
++	int err = mali_uapi_group_release_locked(grp);
+ 	lck_mtx_unlock(&gMaliApiLock);
+-	return 0;
++	return err;
+ }
+ 
+ int
+@@ -8200,6 +8207,11 @@
+ 		*out_done = true;
+ 		lck_mtx_unlock(&gMaliApiLock);
+ 		return 0;
++	}
++	struct mali_uvm *owner = mali_uvm_by_id_locked(grp->vm_id);
++	if (grp->quarantined || owner == NULL || owner->quarantined) {
++		lck_mtx_unlock(&gMaliApiLock);
++		return EIO;
+ 	}
+ 	if (!mali_uapi_hw_live_locked()) {
+ 		lck_mtx_unlock(&gMaliApiLock);
+@@ -8986,6 +8998,8 @@
+ 	mcu_final = mrd(kMcuStatus);
+ 	tiler_final = mrd(kTilerReady);
+ 	l2_final = mrd(kL2Ready);
++	/* Record only the existing final acknowledgements; no new stop command/MMIO. */
++	gMaliDmaQuiesced = (mcu_final & 0xfu) == 0u && tiler_final == 0u && l2_final == 0u;
+ 
+ 	/*
+ 	 * Trial928: claim the flag before releasing, not after.
+@@ -9693,3 +9707,25 @@
+ 		printf("mali: no thread to bring the GPU up with\n");
+ 	}
+ }
++
++/* D0: snapshot physical ownership, including quarantined resources. */
++void
++hakios_mali610_ledger(const char *event, const void *client, int pid,
++    uint32_t vm_id, uint32_t group_handle, uint32_t hw_group, int error)
++{
++ if (!gMaliApiLockInit) return;
++ lck_mtx_lock(&gMaliApiLock);
++ unsigned vms = 0, csgs = 0, qas = 0, qcsg = 0;
++ for (unsigned i = 0; i < MALI_UVM_SLOTS; ++i) {
++  vms += gUserVms[i].active;
++  if (gUserVms[i].quarantined) qas |= 1u << (i + 1);
++ }
++ for (unsigned i = 0; i < MALI_UAPI_MAX_CSGS; ++i) {
++  csgs += gUserGroups[i].active;
++  if (gUserGroups[i].quarantined) qcsg |= 1u << i;
++ }
++ printf("mali: ledger %s client=%p pid=%d vm=%u as=%u group=%u slot=%d active_csgs=%u active_vms=%u quarantined_mask=%#x/%#x err=%d\n",
++     event, client, pid, vm_id, vm_id, group_handle, hw_group ? (int)hw_group - 1 : -1,
++     csgs, vms, qcsg, qas, error);
++ lck_mtx_unlock(&gMaliApiLock);
++}
+--- a/mtk/mt6895/drivers/gpu/hakios.mali610.cpp
++++ b/mtk/mt6895/drivers/gpu/hakios.mali610.cpp
+@@ -21,6 +21,7 @@
+ #include <machine/machine_routines.h>
+ #include <sys/errno.h>
+ #include <sys/systm.h>
++#include <sys/proc.h>
+ 
+ #include "MiniIOSurface.h"
+ 
+@@ -104,6 +105,7 @@
+ bool hakios_mali610_query_timestamp_info(struct mali610_timestamp_info *inout);
+ void hakios_mali610_flush_dcache(void *kva, size_t size);
+ void hakios_mali610_report_fault(const char *why);
++void hakios_mali610_ledger(const char *, const void *, int, uint32_t, uint32_t, uint32_t, int);
+ int hakios_mali610_vm_create(uint64_t *inout_user_va_range, uint32_t *out_vm_id);
+ int hakios_mali610_vm_destroy(uint32_t vm_id);
+ int hakios_mali610_vm_get_state(uint32_t vm_id, uint32_t *out_state);
+@@ -520,7 +522,11 @@
+ #define PANTHOR_MAX_WAIT_HANDLES        64u
+ #define PANTHOR_WAIT_CAP_NS             (5ull * NSEC_PER_SEC)
+ 
++struct panthor_bo_ref;
++struct panthor_binding;
++
+ struct panthor_bo {
++	struct panthor_bo_ref *backing;
+ 	IOMemoryDescriptor *memory;
+ 	void *kva;
+ 	MiniIOSurface *surface;
+@@ -533,13 +539,28 @@
+ 	bool prepared;
+ };
+ 
++/* Stable backing ownership is separate from a reusable userspace handle slot.
++ * All refcounts/binding lists are under gPanthorLock; final IOKit releases are not. */
++struct panthor_bo_ref {
++ uint32_t refs;
++ struct panthor_bo value;
++ struct panthor_bo_ref *next;
++};
++struct panthor_binding {
++ uint64_t va, size;
++ struct panthor_bo_ref *backing;
++ struct panthor_binding *next;
++};
+ struct panthor_client_vm {
+ 	bool active;
++	bool closing;
+ 	uint32_t vm_id;
+ 	uint64_t user_va_range;
++	struct panthor_binding *bindings;
+ };
+ 
+ struct panthor_heap_chunk {
++	uint32_t vm_id;
+ 	struct panthor_heap_chunk *next;
+ 	IOBufferMemoryDescriptor *mem;
+ 	uint64_t gpu_va;
+@@ -670,6 +691,22 @@
+ }
+ 
+ /* Must be called with gPanthorLock held; internally calls VM helpers (gMaliApiLock). */
++
++static struct panthor_heap_chunk *gOrphanChunks;
++static void
++panthor_failed_chunk_locked(uint32_t vm_id, struct panthor_heap_chunk *chunk, uint64_t size)
++{
++ if (hakios_mali610_vm_unmap(vm_id, chunk->gpu_va, size) != 0) {
++  chunk->vm_id = vm_id;
++  chunk->next = gOrphanChunks;
++  gOrphanChunks = chunk;
++  return;
++ }
++ hakios_mali610_vm_free_kernel_va(vm_id, chunk->gpu_va, size);
++ chunk->mem->release();
++ IODelete(chunk, struct panthor_heap_chunk, 1);
++}
++
+ static bool
+ panthor_alloc_heap_chunk_locked(uint32_t vm_id, uint32_t chunk_size,
+     struct panthor_heap_chunk **out_chunk)
+@@ -709,25 +746,13 @@
+ 			pas[p] = (uint64_t)cmem->getPhysicalSegment(
+ 			    (IOByteCount)((done_4k + p) << 12), &slen, kIOMemoryMapperNone);
+ 			if (pas[p] == 0ull) {
+-				if (done_4k > 0u) {
+-					(void)hakios_mali610_vm_unmap(vm_id, cva,
+-					    (uint64_t)done_4k << 12);
+-				}
+-				hakios_mali610_vm_free_kernel_va(vm_id, cva, chunk_size);
+-				cmem->release();
+-				IODelete(chunk, struct panthor_heap_chunk, 1);
++				panthor_failed_chunk_locked(vm_id, chunk, chunk_size);
+ 				return false;
+ 			}
+ 		}
+ 		if (hakios_mali610_vm_map_pas(vm_id, cva + ((uint64_t)done_4k << 12),
+ 		    pas, batch, DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC) != 0) {
+-			if (done_4k > 0u) {
+-				(void)hakios_mali610_vm_unmap(vm_id, cva,
+-				    (uint64_t)done_4k << 12);
+-			}
+-			hakios_mali610_vm_free_kernel_va(vm_id, cva, chunk_size);
+-			cmem->release();
+-			IODelete(chunk, struct panthor_heap_chunk, 1);
++			panthor_failed_chunk_locked(vm_id, chunk, chunk_size);
+ 			return false;
+ 		}
+ 		done_4k += batch;
+@@ -904,6 +929,10 @@
+ 	OSDeclareDefaultStructors(HakiosMali610UserClient);
+ 
+ 	task_t                          fTask;
++ int fPid;
++ bool fClosing, fOnQuarantine;
++ HakiosMali610UserClient *fQuarantineNext;
++ struct panthor_bo_ref *fRetiredBos;
+ 	struct panthor_bo *             fBos;
+ 	uint32_t                        fNextBo;
+ 	struct panthor_client_vm        fVms[PANTHOR_MAX_CLIENT_VMS];
+@@ -920,6 +949,13 @@
+ 
+ 	struct panthor_bo *bo(uint32_t handle);
+ 	void detachBoLocked(struct panthor_bo *b, struct panthor_bo *retired);
++ struct panthor_bo_ref *backingLocked(struct panthor_bo *b);
++ void putBackingLocked(struct panthor_bo_ref *b);
++ IOReturn mapBindingLocked(struct panthor_client_vm *vm, struct panthor_bo *b,
++     uint64_t va, uint64_t size, uint64_t offset, uint32_t flags);
++ IOReturn unmapBindingsLocked(struct panthor_client_vm *vm, uint64_t va, uint64_t size);
++ bool teardownLocked(void);
++ void ledger(const char *event, uint32_t vm, uint32_t group, uint32_t hw, int error);
+ 	void flushImportedSurfacesPreSubmitLocked(void);
+ 	void tagImportedSurfacesPostSubmitLocked(uint32_t hw_group, uint32_t queue_idx,
+ 	    uint64_t gpu_seq);
+@@ -951,7 +987,7 @@
+ 	IOReturn groupGetState(struct drm_panthor_group_get_state *req);
+ 	IOReturn tilerHeapCreate(struct drm_panthor_tiler_heap_create *req);
+ 	IOReturn tilerHeapDestroy(struct drm_panthor_tiler_heap_destroy *req);
+-	void freeHeapLocked(struct panthor_tiler_heap *h);
++	bool freeHeapLocked(struct panthor_tiler_heap *h, bool vm_retired = false);
+ 	IOReturn surfaceBuffer(struct hakios_surface *req);
+ 
+ 	IOReturn syncobjCreate(struct drm_syncobj_create *req);
+@@ -963,7 +999,11 @@
+ 	IOReturn syncobjTransfer(struct drm_syncobj_transfer *req);
+ 
+ public:
+-	virtual bool initWithTask(task_t owningTask, void *securityToken, UInt32 type,
++ void drainRetiredBos(void);
++ void drainClosedHandles(void);
++ static void reapQuarantine(void);
++ static HakiosMali610UserClient *quarantinedClients;
++ virtual bool initWithTask(task_t owningTask, void *securityToken, UInt32 type,
+ 	    OSDictionary *properties) APPLE_KEXT_OVERRIDE;
+ 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+@@ -976,6 +1016,7 @@
+ };
+ 
+ OSDefineMetaClassAndStructors(HakiosMali610UserClient, IOUserClient);
++HakiosMali610UserClient *HakiosMali610UserClient::quarantinedClients;
+ 
+ bool
+ HakiosMali610UserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type,
+@@ -985,12 +1026,14 @@
+ 		return false;
+ 	}
+ 	fTask = owningTask;
++	fPid = proc_selfpid();
+ 	return true;
+ }
+ 
+ bool
+ HakiosMali610UserClient::start(IOService *provider)
+ {
++	reapQuarantine();
+ 	if (!hakios_mali610_ready() || !IOUserClient::start(provider)) {
+ 		return false;
+ 	}
+@@ -1046,7 +1089,8 @@
+ 	}
+ 	/* Transfer ownership before making the handle reusable. Never release through
+ 	 * b after unlocking: another thread can already have filled that slot. */
+-	*retired = *b;
++	if (b->backing) putBackingLocked(b->backing);
++	else *retired = *b;
+ 	memset(b, 0, sizeof(*b));
+ }
+ 
+@@ -1065,6 +1109,157 @@
+ 		MiniIOSurfaceDrop(b->surface);
+ 	}
+ 	memset(b, 0, sizeof(*b));
++}
++
++
++struct panthor_bo_ref *
++HakiosMali610UserClient::backingLocked(struct panthor_bo *b)
++{
++ if (!b->backing) {
++  struct panthor_bo_ref *r = IONewZero(struct panthor_bo_ref, 1);
++  if (!r) return NULL;
++  r->refs = 1; /* The current handle transfers its ownership, no second prepare. */
++  r->value = *b;
++  r->value.backing = NULL;
++  b->backing = r;
++ }
++ return b->backing;
++}
++
++void
++HakiosMali610UserClient::putBackingLocked(struct panthor_bo_ref *b)
++{
++ assert(b->refs != 0);
++ if (--b->refs == 0) {
++  b->next = fRetiredBos;
++  fRetiredBos = b;
++ }
++}
++
++void
++HakiosMali610UserClient::drainRetiredBos(void)
++{
++ for (;;) {
++  IOLockLock(gPanthorLock);
++  struct panthor_bo_ref *b = fRetiredBos;
++  if (b) fRetiredBos = b->next;
++  IOLockUnlock(gPanthorLock);
++  if (!b) break;
++  releaseRetiredBo(&b->value);
++  IODelete(b, struct panthor_bo_ref, 1);
++ }
++}
++
++void
++HakiosMali610UserClient::drainClosedHandles(void)
++{
++ for (uint32_t i = 0; fBos && i < PANTHOR_MAX_BOS; ++i) {
++  struct panthor_bo retired = {};
++  IOLockLock(gPanthorLock);
++  if (fBos[i].memory) detachBoLocked(&fBos[i], &retired);
++  IOLockUnlock(gPanthorLock);
++  releaseRetiredBo(&retired);
++ }
++ drainRetiredBos();
++}
++
++void
++HakiosMali610UserClient::ledger(const char *event, uint32_t vm, uint32_t group,
++    uint32_t hw, int error)
++{
++ hakios_mali610_ledger(event, this, fPid, vm, group, hw, error);
++}
++
++IOReturn
++HakiosMali610UserClient::mapBindingLocked(struct panthor_client_vm *vm,
++    struct panthor_bo *b, uint64_t va, uint64_t size, uint64_t offset, uint32_t flags)
++{
++ if (vm->closing) return kIOReturnNotReady;
++ for (struct panthor_binding *n = vm->bindings; n; n = n->next) {
++  if (va < n->va + n->size && n->va < va + size) return kIOReturnBusy;
++ }
++ struct panthor_binding *n = IONewZero(struct panthor_binding, 1);
++ if (!n) return kIOReturnNoMemory;
++ struct panthor_bo_ref *owner = backingLocked(b);
++ if (!owner) { IODelete(n, struct panthor_binding, 1); return kIOReturnNoMemory; }
++ n->va = va; n->size = size; n->backing = owner;
++ owner->refs++; /* Pin before the very first PTE can become visible. */
++ n->next = vm->bindings; vm->bindings = n;
++ uint64_t done = 0;
++ int err = 0;
++ while (done < size) {
++  uint64_t pas[64];
++  uint32_t count = (uint32_t)(((size - done) >> 12) > 64 ? 64 : ((size - done) >> 12));
++  for (uint32_t i = 0; i < count; ++i) {
++   IOByteCount bytes = 0;
++   pas[i] = owner->value.memory->getPhysicalSegment(offset + done + ((uint64_t)i << 12),
++       &bytes, kIOMemoryMapperNone);
++   if (!pas[i] || (pas[i] & 0xfff) || bytes < 0x1000) { err = EFAULT; break; }
++  }
++  if (err) break;
++  err = hakios_mali610_vm_map_pas(vm->vm_id, va + done, pas, count, flags);
++  if (err) break;
++  done += (uint64_t)count << 12;
++ }
++ if (err) {
++  /* A failing map may already have installed some entries of its last batch. */
++  if (hakios_mali610_vm_unmap(vm->vm_id, va, size) == 0) {
++   vm->bindings = n->next;
++   putBackingLocked(owner);
++   IODelete(n, struct panthor_binding, 1);
++  } else {
++   vm->closing = true; /* Keep the entire attempted range pinned until AS teardown. */
++  }
++  return panthor_errno_to_ior(err);
++ }
++ return kIOReturnSuccess;
++}
++
++IOReturn
++HakiosMali610UserClient::unmapBindingsLocked(struct panthor_client_vm *vm,
++    uint64_t va, uint64_t size)
++{
++ if (vm->closing) return kIOReturnNotReady;
++ uint64_t end = va + size;
++ struct panthor_binding *split = NULL;
++ /* At most one interval can contain both ends; allocate before touching PTEs. */
++ for (struct panthor_binding *n = vm->bindings; n; n = n->next) {
++  if (n->va < va && end < n->va + n->size) {
++   split = IONewZero(struct panthor_binding, 1);
++   if (!split) return kIOReturnNoMemory;
++   break;
++  }
++ }
++ int err = hakios_mali610_vm_unmap(vm->vm_id, va, size);
++ if (err) {
++  if (split) IODelete(split, struct panthor_binding, 1);
++  vm->closing = true;
++  return panthor_errno_to_ior(err); /* No release before confirmed TLB/cache flush. */
++ }
++ struct panthor_binding **link = &vm->bindings;
++ while (*link) {
++  struct panthor_binding *n = *link;
++  uint64_t hi = n->va + n->size;
++  if (end <= n->va || hi <= va) { link = &n->next; continue; }
++  if (va <= n->va && hi <= end) {
++   *link = n->next;
++   putBackingLocked(n->backing);
++   IODelete(n, struct panthor_binding, 1);
++   continue;
++  }
++  if (n->va < va && end < hi) {
++   assert(split != NULL);
++   split->va = end; split->size = hi - end; split->backing = n->backing;
++   split->backing->refs++; split->next = n->next;
++   n->size = va - n->va; n->next = split; split = NULL;
++   break;
++  }
++  if (va <= n->va) { n->va = end; n->size = hi - end; }
++  else n->size = va - n->va;
++  link = &n->next;
++ }
++ if (split) IODelete(split, struct panthor_binding, 1);
++ return kIOReturnSuccess;
+ }
+ 
+ void
+@@ -1535,87 +1730,84 @@
+ 		}
+ 	}
+ 	if (slot == NULL) {
++		ledger("vm-create", 0, 0, 0, ENOSPC);
+ 		return kIOReturnNoResources;
+ 	}
+ 	uint64_t uva = req->user_va_range;
+ 	uint32_t vm_id = 0u;
+ 	int err = hakios_mali610_vm_create(&uva, &vm_id);
+-	if (err != 0) {
+-		return panthor_errno_to_ior(err);
+-	}
++	ledger("vm-create", vm_id, 0, 0, err);
++	if (err != 0 && vm_id == 0) return panthor_errno_to_ior(err);
++	slot->closing = err != 0;
+ 	slot->active = true;
+ 	slot->vm_id = vm_id;
+ 	slot->user_va_range = uva;
+ 	req->id = vm_id;
+ 	req->user_va_range = uva;
+-	return kIOReturnSuccess;
+-}
+-
+-void
+-HakiosMali610UserClient::freeHeapLocked(struct panthor_tiler_heap *h)
+-{
+-	if (h == NULL || !h->active) {
+-		return;
+-	}
+-	struct panthor_tiler_heap **pp = &gActiveHeapList;
+-	while (*pp != NULL) {
+-		if (*pp == h) {
+-			*pp = h->global_next;
+-			break;
+-		}
+-		pp = &(*pp)->global_next;
+-	}
+-	h->global_next = NULL;
+-
+-	struct panthor_heap_chunk *c = h->chunk_head;
+-	while (c != NULL) {
+-		struct panthor_heap_chunk *next = c->next;
+-		if (c->gpu_va != 0ull) {
+-			(void)hakios_mali610_vm_unmap(h->vm_id, c->gpu_va, h->chunk_size);
+-			hakios_mali610_vm_free_kernel_va(h->vm_id, c->gpu_va, h->chunk_size);
+-		}
+-		OSSafeReleaseNULL(c->mem);
+-		IODelete(c, struct panthor_heap_chunk, 1);
+-		c = next;
+-	}
+-	h->chunk_head = NULL;
+-	h->chunk_tail = NULL;
+-
+-	if (h->ctx_gpu_va != 0ull) {
+-		(void)hakios_mali610_vm_unmap(h->vm_id, h->ctx_gpu_va, 0x1000ull);
+-		hakios_mali610_vm_free_kernel_va(h->vm_id, h->ctx_gpu_va, 0x1000ull);
+-	}
+-	OSSafeReleaseNULL(h->ctx_mem);
+-	memset(h, 0, sizeof(*h));
++	return panthor_errno_to_ior(err);
++}
++
++bool
++HakiosMali610UserClient::freeHeapLocked(struct panthor_tiler_heap *h, bool vm_retired)
++{
++ if (!h || !h->active) return true;
++ while (h->chunk_head) {
++  struct panthor_heap_chunk *c = h->chunk_head;
++  if (!vm_retired && c->gpu_va) {
++   if (hakios_mali610_vm_unmap(h->vm_id, c->gpu_va, h->chunk_size) != 0) return false;
++   hakios_mali610_vm_free_kernel_va(h->vm_id, c->gpu_va, h->chunk_size);
++  }
++  h->chunk_head = c->next;
++  OSSafeReleaseNULL(c->mem);
++  IODelete(c, struct panthor_heap_chunk, 1);
++ }
++ h->chunk_tail = NULL;
++ if (!vm_retired && h->ctx_gpu_va) {
++  if (hakios_mali610_vm_unmap(h->vm_id, h->ctx_gpu_va, 0x1000) != 0) return false;
++  hakios_mali610_vm_free_kernel_va(h->vm_id, h->ctx_gpu_va, 0x1000);
++ }
++ struct panthor_tiler_heap **pp = &gActiveHeapList;
++ while (*pp && *pp != h) pp = &(*pp)->global_next;
++ if (*pp) *pp = h->global_next;
++ OSSafeReleaseNULL(h->ctx_mem);
++ memset(h, 0, sizeof(*h));
++ return true;
+ }
+ 
+ IOReturn
+ HakiosMali610UserClient::vmDestroy(struct drm_panthor_vm_destroy *req)
+ {
+-	if (req->pad != 0u) {
+-		return kIOReturnBadArgument;
+-	}
+-	struct panthor_client_vm *cvm = findClientVmLocked(req->id);
+-	if (cvm == NULL) {
+-		return kIOReturnBadArgument;
+-	}
+-	for (uint32_t g = 0; g < PANTHOR_MAX_CLIENT_GROUPS; g++) {
+-		if (fGroups[g] != 0u && fGroupVms[g] == req->id) {
+-			uint32_t hw_grp = fGroups[g];
+-			fGroups[g] = 0u;
+-			fGroupVms[g] = 0u;
+-			(void)hakios_mali610_group_destroy(hw_grp);
+-		}
+-	}
+-	for (uint32_t i = 0; fHeaps != NULL && i < PANTHOR_MAX_HEAPS; i++) {
+-		if (fHeaps[i].active && fHeaps[i].vm_id == req->id) {
+-			freeHeapLocked(&fHeaps[i]);
+-		}
+-	}
+-	int err = hakios_mali610_vm_destroy(req->id);
+-	memset(cvm, 0, sizeof(*cvm));
+-	panthor_publish_flush_id();
+-	return panthor_errno_to_ior(err);
++ if (req->pad) return kIOReturnBadArgument;
++ struct panthor_client_vm *vm = findClientVmLocked(req->id);
++ if (!vm) return kIOReturnBadArgument;
++ vm->closing = true;
++ /* C owns physical group identities from here; do not keep stale local handles. */
++ for (uint32_t g = 0; g < PANTHOR_MAX_CLIENT_GROUPS; ++g) {
++  if (fGroupVms[g] == req->id) { fGroups[g] = 0; fGroupVms[g] = 0; }
++ }
++ int err = hakios_mali610_vm_destroy(req->id);
++ ledger("vm-destroy", req->id, 0, 0, err);
++ if (err) return panthor_errno_to_ior(err); /* Retain mappings/heaps if AS is not parked. */
++ struct panthor_heap_chunk **orphan = &gOrphanChunks;
++ while (*orphan) {
++  struct panthor_heap_chunk *c = *orphan;
++  if (c->vm_id != req->id) { orphan = &c->next; continue; }
++  *orphan = c->next;
++  c->mem->release();
++  IODelete(c, struct panthor_heap_chunk, 1);
++ }
++ for (uint32_t h = 0; fHeaps && h < PANTHOR_MAX_HEAPS; ++h) {
++  if (fHeaps[h].active && fHeaps[h].vm_id == req->id) (void)freeHeapLocked(&fHeaps[h], true);
++ }
++ while (vm->bindings) {
++  struct panthor_binding *n = vm->bindings;
++  vm->bindings = n->next;
++  putBackingLocked(n->backing);
++  IODelete(n, struct panthor_binding, 1);
++ }
++ memset(vm, 0, sizeof(*vm));
++ panthor_publish_flush_id();
++ return kIOReturnSuccess;
+ }
+ 
+ IOReturn
+@@ -1697,7 +1889,7 @@
+ 
+ 		IOLockLock(gPanthorLock);
+ 		struct panthor_client_vm *cvm = findClientVmLocked(req->vm_id);
+-		if (cvm == NULL) {
++		if (cvm == NULL || cvm->closing || fClosing) {
+ 			IOLockUnlock(gPanthorLock);
+ 			return kIOReturnBadArgument;
+ 		}
+@@ -1723,34 +1915,7 @@
+ 			if (!b->imported && (b->create_flags & DRM_PANTHOR_BO_WB_MMAP) == 0u) {
+ 				mflags |= DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED;
+ 			}
+-			uint64_t pas[64];
+-			uint64_t total_4k = op.size >> 12;
+-			uint64_t done_4k = 0ull;
+-			while (done_4k < total_4k) {
+-				uint32_t batch = (total_4k - done_4k) > 64ull
+-				    ? 64u : (uint32_t)(total_4k - done_4k);
+-				for (uint32_t p = 0; p < batch; p++) {
+-					IOByteCount seg_len = 0;
+-					uint64_t bo_off = op.bo_offset + ((done_4k + p) << 12);
+-					addr64_t phys = b->memory->getPhysicalSegment(
+-					    (IOByteCount)bo_off, &seg_len, kIOMemoryMapperNone);
+-					if (phys == 0ull) {
+-						op_ret = kIOReturnVMError;
+-						break;
+-					}
+-					pas[p] = (uint64_t)phys;
+-				}
+-				if (op_ret != kIOReturnSuccess) {
+-					break;
+-				}
+-				int merr = hakios_mali610_vm_map_pas(req->vm_id,
+-				    op.va + (done_4k << 12), pas, batch, mflags);
+-				if (merr != 0) {
+-					op_ret = panthor_errno_to_ior(merr);
+-					break;
+-				}
+-				done_4k += batch;
+-			}
++			op_ret = mapBindingLocked(cvm, b, op.va, op.size, op.bo_offset, mflags);
+ 			panthor_publish_flush_id();
+ 		} else if (op_type == DRM_PANTHOR_VM_BIND_OP_TYPE_UNMAP) {
+ 			if (low_flags != 0u || op.bo_handle != 0u || op.bo_offset != 0ull ||
+@@ -1760,8 +1925,7 @@
+ 				IOLockUnlock(gPanthorLock);
+ 				return kIOReturnBadArgument;
+ 			}
+-			int uerr = hakios_mali610_vm_unmap(req->vm_id, op.va, op.size);
+-			op_ret = panthor_errno_to_ior(uerr);
++			op_ret = unmapBindingsLocked(cvm, op.va, op.size);
+ 			panthor_publish_flush_id();
+ 		} else if (op_type == DRM_PANTHOR_VM_BIND_OP_TYPE_SYNC_ONLY) {
+ 			if (!is_async || op.syncs.count == 0u || low_flags != 0u ||
+@@ -1818,7 +1982,7 @@
+ 	    (req->flags & DRM_PANTHOR_BO_WB_MMAP) != 0u)) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	if (req->exclusive_vm_id != 0u && findClientVmLocked(req->exclusive_vm_id) == NULL) {
++	if (req->exclusive_vm_id != 0u && (findClientVmLocked(req->exclusive_vm_id) == NULL || findClientVmLocked(req->exclusive_vm_id)->closing)) {
+ 		return kIOReturnBadArgument;
+ 	}
+ 	if (req->size == 0ull || req->size > PANTHOR_MAX_BO_SIZE) {
+@@ -1906,6 +2070,12 @@
+ 	}
+ 
+ 	IOLockLock(gPanthorLock);
++	if (__atomic_load_n(&fClosing, __ATOMIC_ACQUIRE)) {
++		IOLockUnlock(gPanthorLock);
++		(void)mem->complete(kIODirectionInOut);
++		mem->release();
++		return kIOReturnNotOpen;
++	}
+ 	struct panthor_bo *slot = NULL;
+ 	uint32_t handle = 0u;
+ 	for (uint32_t n = 0; n < PANTHOR_MAX_BOS; n++) {
+@@ -2006,7 +2176,7 @@
+ 	    req->queues.stride < sizeof(struct mali610_queue_spec)) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	if (findClientVmLocked(req->vm_id) == NULL) {
++	if ((findClientVmLocked(req->vm_id) == NULL || findClientVmLocked(req->vm_id)->closing)) {
+ 		return kIOReturnBadArgument;
+ 	}
+ 	uint32_t gslot = 0xffffffffu;
+@@ -2017,6 +2187,7 @@
+ 		}
+ 	}
+ 	if (gslot == 0xffffffffu) {
++		ledger("group-create", req->vm_id, 0, 0, ENOSPC);
+ 		return kIOReturnNoResources;
+ 	}
+ 
+@@ -2044,6 +2215,7 @@
+ 
+ 	uint32_t hw_group = 0u;
+ 	int err = hakios_mali610_group_create(&cargs, &hw_group);
++	ledger("group-create", req->vm_id, gslot + 1, hw_group, err);
+ 	if (err != 0) {
+ 		return panthor_errno_to_ior(err);
+ 	}
+@@ -2065,9 +2237,13 @@
+ 	if (hw_group == 0u) {
+ 		return kIOReturnNotFound;
+ 	}
+-	fGroups[req->group_handle - 1u] = 0u;
+-	fGroupVms[req->group_handle - 1u] = 0u;
++	uint32_t vm = fGroupVms[req->group_handle - 1u];
+ 	int err = hakios_mali610_group_destroy(hw_group);
++	ledger("group-destroy", vm, req->group_handle, hw_group, err);
++	if (!err) {
++		fGroups[req->group_handle - 1u] = 0;
++		fGroupVms[req->group_handle - 1u] = 0;
++	}
+ 	panthor_publish_flush_id();
+ 	return panthor_errno_to_ior(err);
+ }
+@@ -2261,7 +2437,7 @@
+ 	    req->chunk_size < (128u << 10) || req->chunk_size > (8u << 20)) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	if (findClientVmLocked(req->vm_id) == NULL) {
++	if ((findClientVmLocked(req->vm_id) == NULL || findClientVmLocked(req->vm_id)->closing)) {
+ 		return kIOReturnBadArgument;
+ 	}
+ 	struct panthor_tiler_heap *h = NULL;
+@@ -2345,7 +2521,7 @@
+ 	    fHeaps == NULL || !fHeaps[req->handle - 1u].active) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	freeHeapLocked(&fHeaps[req->handle - 1u]);
++	if (!freeHeapLocked(&fHeaps[req->handle - 1u])) return kIOReturnIOError;
+ 	panthor_publish_flush_id();
+ 	return kIOReturnSuccess;
+ }
+@@ -2696,50 +2872,58 @@
+ 	return kIOReturnSuccess;
+ }
+ 
++bool
++HakiosMali610UserClient::teardownLocked(void)
++{
++ bool safe = true;
++ for (uint32_t v = 0; v < PANTHOR_MAX_CLIENT_VMS; ++v) {
++  if (!fVms[v].active) continue;
++  struct drm_panthor_vm_destroy req = {};
++  req.id = fVms[v].vm_id;
++  if (vmDestroy(&req) != kIOReturnSuccess) safe = false;
++ }
++ return safe; /* Closed handles drain without allocating, after every AS is retired. */
++}
++
++void
++HakiosMali610UserClient::reapQuarantine(void)
++{
++ if (!gPanthorLock) return;
++ IOLockLock(gPanthorLock);
++ HakiosMali610UserClient **link = &quarantinedClients;
++ while (*link) {
++  HakiosMali610UserClient *c = *link;
++  if (!c->teardownLocked()) { link = &c->fQuarantineNext; continue; }
++  *link = c->fQuarantineNext;
++  c->fOnQuarantine = false;
++  /* Retired descriptors can enter VM/IOKit; never release them under the lock. */
++  IOLockUnlock(gPanthorLock);
++  c->drainClosedHandles();
++  c->release();
++  IOLockLock(gPanthorLock);
++  link = &quarantinedClients; /* Another reaper may have changed the list. */
++ }
++ IOLockUnlock(gPanthorLock);
++}
++
+ IOReturn
+ HakiosMali610UserClient::clientClose(void)
+ {
+-	if (gPanthorLock != NULL) {
+-		IOLockLock(gPanthorLock);
+-		for (uint32_t g = 0; g < PANTHOR_MAX_CLIENT_GROUPS; g++) {
+-			if (fGroups[g] != 0u) {
+-				uint32_t hw_grp = fGroups[g];
+-				fGroups[g] = 0u;
+-				fGroupVms[g] = 0u;
+-				(void)hakios_mali610_group_destroy(hw_grp);
+-			}
+-		}
+-		for (uint32_t h = 0; fHeaps != NULL && h < PANTHOR_MAX_HEAPS; h++) {
+-			if (fHeaps[h].active) {
+-				freeHeapLocked(&fHeaps[h]);
+-			}
+-		}
+-		for (uint32_t v = 0; v < PANTHOR_MAX_CLIENT_VMS; v++) {
+-			if (fVms[v].active) {
+-				uint32_t vm_id = fVms[v].vm_id;
+-				memset(&fVms[v], 0, sizeof(fVms[v]));
+-				(void)hakios_mali610_vm_destroy(vm_id);
+-			}
+-		}
+-		for (uint32_t i = 0; fBos != NULL && i < PANTHOR_MAX_BOS; i++) {
+-			if (fBos[i].memory != NULL) {
+-				struct panthor_bo retired = {};
+-				detachBoLocked(&fBos[i], &retired);
+-				IOLockUnlock(gPanthorLock);
+-				releaseRetiredBo(&retired);
+-				IOLockLock(gPanthorLock);
+-			}
+-		}
+-		if (fSyncobjs != NULL) {
+-			memset(fSyncobjs, 0, sizeof(struct panthor_syncobj) * PANTHOR_MAX_SYNCOBJS);
+-		}
+-		memset(fSyncFiles, 0, sizeof(fSyncFiles));
+-		fSurfaceBoCount = 0u;
+-		fSurfaceBoOverflow = false;
+-		IOLockUnlock(gPanthorLock);
+-	}
+-	terminate();
+-	return kIOReturnSuccess;
++ if (gPanthorLock) {
++  IOLockLock(gPanthorLock);
++  __atomic_store_n(&fClosing, true, __ATOMIC_RELEASE);
++  bool safe = teardownLocked();
++  if (!safe && !fOnQuarantine) {
++   retain(); /* Keep resources reachable until physical ownership is confirmed retired. */
++   fOnQuarantine = true;
++   fQuarantineNext = quarantinedClients;
++   quarantinedClients = this;
++  }
++  IOLockUnlock(gPanthorLock);
++  if (safe) drainClosedHandles(); else drainRetiredBos();
++ }
++ terminate();
++ return kIOReturnSuccess;
+ }
+ 
+ IOReturn
+@@ -2783,6 +2967,8 @@
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+     __unused void *reference)
+ {
++ struct Drain { HakiosMali610UserClient *client; ~Drain() { if (gPanthorLock) client->drainRetiredBos(); } } drain{this};
++
+ 	union {
+ 		struct drm_gem_close gem_close;
+ 		struct drm_panthor_dev_query dev_query;
+@@ -2828,6 +3014,7 @@
+ 	memset(&r, 0, sizeof(r));
+ 	memcpy(&r, args->structureInput, size);
+ 
++	if (__atomic_load_n(&fClosing, __ATOMIC_ACQUIRE)) return kIOReturnNotOpen;
+ 	IOReturn ret = kIOReturnSuccess;
+ 
+ 	/* Dispatch sleeping/copyin operations without holding gPanthorLock across waits. */
+@@ -3001,6 +3188,7 @@
+ 	}
+ 
+ 	IOLockLock(gPanthorLock);
++	if (__atomic_load_n(&fClosing, __ATOMIC_ACQUIRE)) { IOLockUnlock(gPanthorLock); ret = kIOReturnNotOpen; goto out; }
+ 	switch (selector) {
+ 	case kPanthorVmCreate:
+ 		ret = vmCreate(&r.vm_create);

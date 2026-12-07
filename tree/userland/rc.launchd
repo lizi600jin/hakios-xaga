@@ -1,0 +1,15 @@
+# Hand process 1 over to the real iOS launchd.
+#
+# Why launchd.ios and not launchd: the root here is the big system image
+# (userland/system.apfs, /dev/md0), and that image's /sbin/launchd is stage0 --
+# the 34 KB program that mounts THIS image on /redwood and runs init, which is
+# the process reading this file. Executing /sbin/launchd again would run stage0
+# a second time and mount /redwood over itself. The real Apple launchd sits
+# beside it as /sbin/launchd.ios, because userland/build.sh moves it there
+# before copying stage0 into its place.
+#
+# With boot-arg root_apfs=DEV the root is instead the untouched volume on the
+# phone's flash, whose /sbin/launchd IS Apple's own, and src/init.c rewrites
+# this path to /sbin/launchd for that case (flash_root_mode) -- so this line is
+# right for both.
+exec /sbin/launchd.ios

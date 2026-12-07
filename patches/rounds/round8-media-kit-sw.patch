@@ -1,0 +1,222 @@
+--- a/userland/src/inject_app.c
++++ b/userland/src/inject_app.c
+@@ -17,6 +17,7 @@
+ #include <fcntl.h>
+ #include <mach-o/dyld.h>
+ #include <signal.h>
++#include <stdatomic.h>
+ #include <stdarg.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+@@ -27,6 +28,206 @@
+ 
+ #define CACHE_BASE 0x180000000UL
+ 
++/*
++ * media_kit_video's hardware texture path force-unwraps an EAGL ES3 context.
++ * A Metal device does not imply that OpenGLES has a driver. Keep the plugin's
++ * own software renderer when ES3 context creation fails, without changing mpv's
++ * decoder options or Flutter's Metal renderer. All Foundation messages and the
++ * capability probe run at the method call, never in a dyld notification.
++ *
++ * HAKIOS_MEDIA_KIT_SW_ONLY builds this fix alone for injection alongside the
++ * application's existing diagnostic library, without replacing its handlers.
++ */
++static _Atomic(IMP) media_kit_original;
++static atomic_flag media_kit_installing = ATOMIC_FLAG_INIT;
++static atomic_flag media_kit_pending = ATOMIC_FLAG_INIT;
++
++static id
++media_kit_get(id object, const char *selector)
++{
++	return ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName(selector));
++}
++
++static id
++media_kit_string(const char *text)
++{
++	return ((id (*)(id, SEL, const char *))objc_msgSend)((id)objc_getClass("NSString"),
++	    sel_registerName("stringWithUTF8String:"), text);
++}
++
++static int
++media_kit_is(id object, const char *class_name)
++{
++	Class class = objc_getClass(class_name);
++
++	return object != NULL && class != NULL &&
++	       ((signed char (*)(id, SEL, Class))objc_msgSend)(object,
++	       sel_registerName("isKindOfClass:"), class);
++}
++
++static id
++media_kit_item(id dictionary, id key)
++{
++	return ((id (*)(id, SEL, id))objc_msgSend)(dictionary, sel_registerName("objectForKey:"), key);
++}
++
++static void
++media_kit_set(id dictionary, id key, id value)
++{
++	((void (*)(id, SEL, id, id))objc_msgSend)(dictionary, sel_registerName("setObject:forKey:"), value, key);
++}
++
++/* A successful context is left unused and released; no GL dispatch is called. */
++static int
++media_kit_has_es3(void)
++{
++	Class class = objc_getClass("EAGLContext");
++	id context;
++
++	if (class == NULL || class_getInstanceMethod(class, sel_registerName("initWithAPI:")) == NULL) {
++		return 0;
++	}
++	context = media_kit_get((id)class, "alloc");
++	context = ((id (*)(id, SEL, unsigned long))objc_msgSend)(context, sel_registerName("initWithAPI:"), 3UL);
++	if (context == NULL) {
++		return 0;
++	}
++	(void)media_kit_get(context, "release");
++	return 1;
++}
++
++static void
++media_kit_handle(id self, SEL cmd, id call, id result)
++{
++	void (*original)(id, SEL, id, id) = (void (*)(id, SEL, id, id))
++	    atomic_load_explicit(&media_kit_original, memory_order_acquire);
++	id method, arguments, configuration, key, configuration_key, enabled, disabled;
++	id new_configuration = NULL, new_arguments = NULL, new_call = NULL;
++	Class call_class = objc_getClass("FlutterMethodCall");
++	SEL factory = sel_registerName("methodCallWithMethodName:arguments:");
++
++	if (!media_kit_is(call, "FlutterMethodCall")) {
++		goto unchanged;
++	}
++	method = media_kit_get(call, "method");
++	if (!media_kit_is(method, "NSString") ||
++	    !((signed char (*)(id, SEL, id))objc_msgSend)(method, sel_registerName("isEqualToString:"),
++	    media_kit_string("VideoOutputManager.Create"))) {
++		goto unchanged;
++	}
++	arguments = media_kit_get(call, "arguments");
++	configuration_key = media_kit_string("configuration");
++	key = media_kit_string("enableHardwareAcceleration");
++	if (!media_kit_is(arguments, "NSDictionary")) {
++		goto unchanged;
++	}
++	configuration = media_kit_item(arguments, configuration_key);
++	if (!media_kit_is(configuration, "NSDictionary")) {
++		goto unchanged;
++	}
++	enabled = ((id (*)(id, SEL, signed char))objc_msgSend)((id)objc_getClass("NSNumber"),
++	    sel_registerName("numberWithBool:"), 1);
++	/* NSNumber's Boolean factory returns CFBoolean singletons. Do not turn
++	 * malformed numeric/string values (or a missing field) into valid settings. */
++	if (enabled == NULL || media_kit_item(configuration, key) != enabled ||
++	    !class_respondsToSelector(object_getClass((id)call_class), factory) || media_kit_has_es3()) {
++		goto unchanged;
++	}
++	disabled = ((id (*)(id, SEL, signed char))objc_msgSend)((id)objc_getClass("NSNumber"),
++	    sel_registerName("numberWithBool:"), 0);
++	if (disabled == NULL) {
++		goto unchanged;
++	}
++	new_configuration = media_kit_get(configuration, "mutableCopy");
++	new_arguments = media_kit_get(arguments, "mutableCopy");
++	if (!media_kit_is(new_configuration, "NSMutableDictionary") ||
++	    !media_kit_is(new_arguments, "NSMutableDictionary")) {
++		goto unchanged;
++	}
++	media_kit_set(new_configuration, key, disabled);
++	media_kit_set(new_arguments, configuration_key, new_configuration);
++	new_call = ((id (*)(id, SEL, id, id))objc_msgSend)((id)call_class, factory, method, new_arguments);
++	if (new_call != NULL) {
++		static const char line[] = "hakios: media_kit_video: forcing TextureSW (enableHardwareAcceleration=NO)\n";
++
++		(void)write(STDERR_FILENO, line, sizeof(line) - 1);
++	}
++unchanged:
++	/* FlutterMethodCall owns its arguments; the original call and dictionaries
++	 * were never mutated. Forward the result block and selector unchanged. */
++	(void)media_kit_get(new_arguments, "release");
++	(void)media_kit_get(new_configuration, "release");
++	original(self, cmd, new_call != NULL ? new_call : call, result);
++}
++
++static void
++media_kit_install(void)
++{
++	Class class;
++	Method method;
++	IMP original;
++	char *type;
++	int valid;
++
++	if (atomic_load_explicit(&media_kit_original, memory_order_acquire) != NULL ||
++	    atomic_flag_test_and_set_explicit(&media_kit_installing, memory_order_acquire)) {
++		return;
++	}
++	class = objc_lookUpClass("_TtC15media_kit_video19MediaKitVideoPlugin");
++	if (class == NULL) {
++		class = objc_lookUpClass("media_kit_video.MediaKitVideoPlugin");
++	}
++	method = class != NULL ? class_getInstanceMethod(class, sel_registerName("handleMethodCall:result:")) : NULL;
++	if (method == NULL || method_getNumberOfArguments(method) != 4) {
++		goto out;
++	}
++	type = method_copyReturnType(method);
++	valid = type != NULL && strcmp(type, "v") == 0;
++	free(type);
++	for (unsigned i = 2; valid && i < 4; i++) {
++		type = method_copyArgumentType(method, i);
++		valid = type != NULL && type[0] == '@';
++		free(type);
++	}
++	original = valid ? method_getImplementation(method) : NULL;
++	if (original != NULL && original != (IMP)media_kit_handle) {
++		/* Publish before installing: another thread can enter immediately. */
++		atomic_store_explicit(&media_kit_original, original, memory_order_release);
++		method_setImplementation(method, (IMP)media_kit_handle);
++	}
++out:
++	atomic_flag_clear_explicit(&media_kit_installing, memory_order_release);
++}
++
++static void
++media_kit_install_deferred(void *unused)
++{
++	(void)unused;
++	atomic_flag_clear_explicit(&media_kit_pending, memory_order_release);
++	media_kit_install();
++}
++
++static void
++media_kit_image_added(const struct mach_header *header, intptr_t image_slide)
++{
++	(void)header;
++	(void)image_slide;
++	media_kit_install();
++	/* ObjC registration may follow the image notification. A queued retry
++	 * covers that ordering; no Foundation initialization under the dyld lock. */
++	if (atomic_load_explicit(&media_kit_original, memory_order_acquire) == NULL &&
++	    !atomic_flag_test_and_set_explicit(&media_kit_pending, memory_order_acquire)) {
++		dispatch_async_f(dispatch_get_main_queue(), NULL, media_kit_install_deferred);
++	}
++}
++
++__attribute__((constructor)) static void
++media_kit_sw_init(void)
++{
++	_dyld_register_func_for_add_image(media_kit_image_added);
++}
++
++#ifndef HAKIOS_MEDIA_KIT_SW_ONLY
+ static uintptr_t slide;
+ static int console = -1;
+ static const char *who = "?";
+@@ -379,3 +580,4 @@
+ 	    name, (int)getuid(), (int)geteuid());
+ 	say(line, (size_t)(n > 0 ? n : 0));
+ }
++#endif /* !HAKIOS_MEDIA_KIT_SW_ONLY */

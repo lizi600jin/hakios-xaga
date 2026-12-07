@@ -70,6 +70,75 @@ IODelay(unsigned microseconds)
 	(void)microseconds;   /* the stub does not wait; the checks are about ordering */
 }
 
+void
+delay(int microseconds)
+{
+	(void)microseconds;
+}
+
+void
+delay_for_interval(uint32_t interval, uint32_t scale_factor)
+{
+	(void)interval;
+	(void)scale_factor;
+}
+
+int
+kernel_thread_start(void (*continuation)(void *, int), void *parameter, void **new_thread)
+{
+	(void)continuation;
+	(void)parameter;
+	if (new_thread) {
+		*new_thread = NULL;
+	}
+	return 0;
+}
+
+void
+thread_deallocate(void *thread)
+{
+	(void)thread;
+}
+
+void *
+current_thread(void)
+{
+	return NULL;
+}
+
+int
+thread_terminate(void *thread)
+{
+	(void)thread;
+	return 0;
+}
+
+int
+pmif_init(void)
+{
+	return 0;
+}
+
+int
+pmif_read8(uint32_t sid, uint32_t addr, uint8_t *out)
+{
+	(void)sid;
+	(void)addr;
+	if (out) {
+		*out = 0;
+	}
+	return 0;
+}
+
+int
+pmif_write8(uint32_t sid, uint32_t addr, uint32_t value)
+{
+	(void)sid;
+	(void)addr;
+	(void)value;
+	return 0;
+}
+
 int
 PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_len)
 {

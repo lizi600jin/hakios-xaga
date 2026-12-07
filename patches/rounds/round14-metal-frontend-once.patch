@@ -1,0 +1,65 @@
+--- a/gpu-panvk/src/MaliMetal/metal-plugin/frontend/NativeBridgeMetalFrontend.mm
++++ b/gpu-panvk/src/MaliMetal/metal-plugin/frontend/NativeBridgeMetalFrontend.mm
+@@ -4588,8 +4588,7 @@
+  }
+ }
+ 
+-extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint64_t registryID,void (*missing)(const char *,const char *)) {
+- if(gDeviceObject)return gDeviceObject;
++static id makeNativeMetalDevice(const char *loader,const char *cache,uint64_t registryID,void (*missing)(const char *,const char *)) {
+  gMissing=missing;gInFlight=[NSMutableSet set];
+  gNarrowXR=strcmp(getprogname(),"backboardd")!=0;
+  const uint64_t openBegan=nowUs();
+@@ -4621,7 +4620,10 @@
+  }
+ #endif
+  if(!base)base=[NSObject class];
+- Class cls=objc_allocateClassPair(base,"NativeBridgeMetalDevice",0);if(!cls)return nil;
++ static Class registeredClass;
++ Class cls=registeredClass;
++ if(!cls) {
++ cls=objc_allocateClassPair(base,"NativeBridgeMetalDevice",0);if(!cls)return nil;
+  unsigned count=0;Method *methods=class_copyMethodList([NBDeviceMethods class],&count);
+  for(unsigned i=0;i<count;i++)class_addMethod(cls,method_getName(methods[i]),method_getImplementation(methods[i]),method_getTypeEncoding(methods[i]));
+  free(methods);installAnswers(cls);class_addProtocol(cls,@protocol(MTLDevice));
+@@ -4637,10 +4639,39 @@
+    {"NBComputeEncoder","MTLComputeCommandEncoder"},{"NBRenderEncoder","MTLRenderCommandEncoder"},{"NBBlitEncoder","MTLBlitCommandEncoder"},
+    {"NBHeap","MTLHeap"},{"NBBinaryArchive","MTLBinaryArchive"}};
+   for(const auto &c:conformances){Class k=objc_getClass(c[0]);Protocol *pr=objc_getProtocol(c[1]);if(k&&pr)class_addProtocol(k,pr);}}
+- objc_registerClassPair(cls);
++ objc_registerClassPair(cls);registeredClass=cls;
++ }
+  gDeviceObject=[cls new];
+  NBLOG(@"native-metal: device object ready %llu ms after the open began",(unsigned long long)((nowUs()-openBegan)/1000));
+  return gDeviceObject;
++}
++
++
++/* Serialize bridge creation, not just the final ObjC publication. A reentrant call
++ * on the initializer's own thread cannot wait for itself and is refused transiently. */
++static std::mutex gDeviceOpenLock;
++static thread_local bool gDeviceOpening;
++static uint64_t gDeviceOpenAttempts;
++static void rollbackDeviceOpen() {
++ NmbDevice *failed=gDevice;gDevice=nullptr;
++ gDeviceObject=nil;gInFlight=nil;gName=nil;gMissing=nullptr;gRegistryID=0;
++ gJournalPath.clear();gJournalBegan=0;
++ if(failed)nmb_device_release(failed);
++}
++extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint64_t registryID,void (*missing)(const char *,const char *)) {
++ if(gDeviceOpening)return nil;
++ std::unique_lock<std::mutex> lock(gDeviceOpenLock);
++ if(gDeviceObject)return gDeviceObject;
++ gDeviceOpening=true;
++ struct Attempt {
++  bool published=false;
++  ~Attempt(){if(!published)rollbackDeviceOpen();gDeviceOpening=false;}
++ } attempt;
++ ++gDeviceOpenAttempts;
++ NBLOG(@"native-metal: bridge-open attempt=%llu pid=%d",(unsigned long long)gDeviceOpenAttempts,getpid());
++ id device=makeNativeMetalDevice(loader,cache,registryID,missing);
++ if(device){gDeviceObject=device;attempt.published=true;}
++ return device;
+ }
+ 
+ // Bare AIR bitcode (no metallib wrapper), which Metal itself refuses: for the bridge's own fixtures only.

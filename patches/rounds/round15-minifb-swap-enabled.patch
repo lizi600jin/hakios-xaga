@@ -1,0 +1,57 @@
+diff --git a/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+index 00dfaf0..d38f21e 100644
+--- a/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -1847,17 +1847,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 	}
+ 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+ 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
++		uint32_t enabled = swapWord(swap, SWAP_ENABLED(layer));
+ 		int32_t src[4], dst[4];
+ 		MiniIOSurface * s;
+-
+-		layers |= sid != 0 ? 1u << layer : 0;
+-		/* the frames' surfaces: is it a few, in turn? */
+-		for (unsigned i = 0; layer == 0 && sid != 0 && i < 8; i++) {
+-			if (fStatSurfaces[i] == 0 || fStatSurfaces[i] == sid) {
+-				fStatSurfaces[i] = sid;
+-				break;
+-			}
+-		}
+ 		if (sid == 0) {
+ 			/* the bottom layer taken away: nothing is shown, the screen is black */
+ 			if (layer == 0 && (set & 1) && fGraphics) {
+@@ -1869,11 +1861,31 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+ 		}
+ 		memcpy(src, swap + SWAP_SOURCE(layer), sizeof(src));
+ 		memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
++		/*
++		 * 20F66 IOMobileFramebufferSwapSetLayer leaves SID populated and enabled=0 with
++		 * zeroed src/dst when a layer is clipped empty; do not let drawLayer() turn that
++		 * empty clip into a full-surface / full-display redraw.
++		 */
++		if (enabled == 0 && (src[2] <= 0 || src[3] <= 0 || dst[2] <= 0 || dst[3] <= 0)) {
++			if (report) {
++				IOLog("MiniIOMobileFramebuffer: swap %u layer %u: surface %u skipped (enabled=0 empty clip)\n",
++				    swapWord(swap, SWAP_ID), layer, sid);
++			}
++			continue;
++		}
++		layers |= 1u << layer;
++		/* the frames' surfaces: is it a few, in turn? */
++		for (unsigned i = 0; layer == 0 && i < 8; i++) {
++			if (fStatSurfaces[i] == 0 || fStatSurfaces[i] == sid) {
++				fStatSurfaces[i] = sid;
++				break;
++			}
++		}
+ 		s = surfaces[layer];
+ 		if (report) {
+-			IOLog("MiniIOMobileFramebuffer: swap %u layer %u: surface %u%s (%ux%u '%c%c%c%c') "
++			IOLog("MiniIOMobileFramebuffer: swap %u layer %u: surface %u%s (en=%u %ux%u '%c%c%c%c') "
+ 			    "from %d,%d %dx%d to %d,%d %dx%d, layers set 0x%x\n", swapWord(swap, SWAP_ID), layer, sid,
+-			    s ? "" : " MISSING", s ? s->info.width : 0, s ? s->info.height : 0,
++			    s ? "" : " MISSING", enabled, s ? s->info.width : 0, s ? s->info.height : 0,
+ 			    s ? (int) (s->info.pixelFormat >> 24 & 0xff) : '?', s ? (int) (s->info.pixelFormat >> 16 & 0xff) : '?',
+ 			    s ? (int) (s->info.pixelFormat >> 8 & 0xff) : '?', s ? (int) (s->info.pixelFormat & 0xff) : '?',
+ 			    src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3], set);

@@ -41,7 +41,7 @@ fi
 
 if [ "$REAL" = 1 ]; then
 	# 真实：插件外壳 + MaliMetal 前端（MIT）+ 桥（BSD）+ PanVK
-	"$HK_CC" -arch arm64e -isysroot "$HK_SDK" -O2 -g -fobjc-arc -std=c++17 -bundle \
+	"$HK_CC" -arch arm64 -isysroot "$HK_SDK" -O2 -g -fobjc-arc -std=c++17 -bundle \
 		-Wno-deprecated-declarations -Wno-unused-parameter \
 		-I "$HERE" -I "$HK_FRONTEND" -I "$HK_FRONTEND/bridge" \
 		-x objective-c++ "$HERE/HakiosMetalPlugin.mm" "$HK_FRONTEND/NativeBridgeMetalFrontend.mm" -x none \
@@ -50,7 +50,7 @@ if [ "$REAL" = 1 ]; then
 		-o "$B/HakiosMetal"
 else
 	echo "build-bundle: stub mode (no HK_BRIDGE): the bundle loads and reports, no device"
-	"$HK_CC" -arch arm64e -isysroot "$HK_SDK" -O2 -g -fobjc-arc -bundle \
+	"$HK_CC" -arch arm64 -isysroot "$HK_SDK" -O2 -g -fobjc-arc -bundle \
 		-I "$HERE" \
 		-x objective-c++ "$HERE/HakiosMetalPlugin.mm" \
 		-x objective-c "$HERE/HakiosMetalBridge_stub.m" \
@@ -62,11 +62,50 @@ fi
 [ -f "$HK_ICD" ] && cp "$HK_ICD" "$B/libvulkan_panfrost.dylib"
 
 cp "$HERE/Info.plist.in" "$B/Info.plist"
-cp "$HERE/HakiosMetal.clients.example" "$B/HakiosMetal.clients"
+# The client list is not the example's to overwrite: the example names only
+# metal_smoke, and copying it over a list that had been extended (Runner, which is
+# what makes a third-party application be shown the device) silently removed the
+# entry -- the bundle then loads in that application and is never shown a device.
+# An environment variable names the list to use; without one the example is copied
+# only when no list is already there.
+if [ -n "${HK_CLIENTS:-}" ] && [ -f "$HK_CLIENTS" ]; then
+	cp "$HK_CLIENTS" "$B/HakiosMetal.clients"
+elif [ -f "$B/HakiosMetal.clients" ]; then
+	echo "build-bundle: keeping the existing HakiosMetal.clients"
+else
+	cp "$HERE/HakiosMetal.clients.example" "$B/HakiosMetal.clients"
+fi
 
-codesign -s - -f "$B/libvulkan_panfrost.dylib" 2>/dev/null || true
-codesign -s - -f "$B/HakiosMetal" 2>/dev/null || true
-codesign -s - -f "$B" 2>/dev/null || true
+# The bundle is signed here rather than by the caller: AMFI refuses to load an
+# unsigned one, and `codesign ... || true` hid that on a machine without it -- the
+# 30 November bundle went out unsigned for exactly that reason.  ldid is what the
+# rest of this tree signs with; codesign is used when it is the one available.
+if command -v ldid >/dev/null 2>&1; then
+	ldid -S "$B/libvulkan_panfrost.dylib" "$B/HakiosMetal"
+elif command -v codesign >/dev/null 2>&1; then
+	codesign -s - -f "$B/libvulkan_panfrost.dylib"
+	codesign -s - -f "$B/HakiosMetal"
+else
+	echo "build-bundle: no ldid and no codesign: the bundle is unsigned and AMFI will refuse it" >&2
+	exit 1
+fi
+# and say so, because a silent skip is what went wrong
+for f in "$B/HakiosMetal" "$B/libvulkan_panfrost.dylib"; do
+	if /usr/bin/python3 -c "import struct,sys
+d=open(sys.argv[1],'rb').read()
+n=struct.unpack_from('<I',d,16)[0]
+o=32
+for _ in range(n):
+    c,z=struct.unpack_from('<II',d,o)
+    if c==0x1d: sys.exit(0)
+    o+=z
+sys.exit(1)" "$f"; then
+		echo "build-bundle: signed $(basename "$f")"
+	else
+		echo "build-bundle: $(basename "$f") is NOT signed" >&2
+		exit 1
+	fi
+done
 
 # 导出符号自检：真实模式下必须有 native_bridge_metal_open，不能有 hk_metal_open
 if command -v nm >/dev/null; then

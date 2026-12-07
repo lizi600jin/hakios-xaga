@@ -14,7 +14,7 @@
  *     zeroes, which makes every job flush the caches (the GPU is not cache coherent with the CPU);
  *   - DRM syncobjs are the kernel's (0xbf..0xcd), including fake sync-file fds 0x4000+slot.
  *
- * Not offered: PRIME / dma-buf, VK_EXT_external_memory_host (no host-page BO in the kernel).
+ * Not offered: PRIME / dma-buf. VK_EXT_external_memory_host uses kHakiosBoCreateHost (0x81).
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -44,7 +44,11 @@
 #define HAKIOS_SERVICE "HakiosMali610"
 
 #define KDRM_GEM_CLOSE 0x09
+#define KHAKIOS_BO_CREATE_HOST 0x81
 #define KSYNCOBJ_BASE 0xbf
+
+#define MAX_HOST_BOS 4096
+#define MAPPING_HOST 0xffffffffu
 
 #define KMMAP_BASE_OFFSET 0x100000ull
 #define KFLUSH_ID_TYPE 0x7fff0000u
@@ -56,6 +60,33 @@ static io_connect_t g_conn;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static dev_t g_null_dev;
 static ino_t g_null_ino;
+
+struct hakios_bo_create_host {
+   uint64_t addr;
+   uint64_t size;
+   uint32_t handle;
+   uint32_t pad;
+};
+
+static struct {
+   void *ptr;
+   size_t size;
+} g_host_bo[MAX_HOST_BOS];
+
+static int host_bo_lookup(uint32_t handle, void **ptr, size_t *size)
+{
+   int found = 0;
+   if (handle == 0 || handle > MAX_HOST_BOS)
+      return 0;
+   pthread_mutex_lock(&g_lock);
+   if (g_host_bo[handle - 1].ptr) {
+      *ptr = g_host_bo[handle - 1].ptr;
+      *size = g_host_bo[handle - 1].size;
+      found = 1;
+   }
+   pthread_mutex_unlock(&g_lock);
+   return found;
+}
 
 static int kr_errno(kern_return_t kr)
 {
@@ -151,6 +182,22 @@ static int kcall(unsigned selector, const void *in, size_t in_size, void *out, s
    return 0;
 }
 
+/* Serialize kernel handle retirement and host-registry publication. Holding the
+ * lock only after kcall would let a new host BO reuse the handle before we clear
+ * it. The host-create path holds the same lock through allocation/publication.
+ * kcall does not take g_lock; connect_once must run before either locked path. */
+static int close_bo(const struct drm_gem_close *req)
+{
+   pthread_mutex_lock(&g_lock);
+   int ret = kcall(KDRM_GEM_CLOSE, req, sizeof *req, NULL, 0);
+   if (ret == 0 && req->handle > 0 && req->handle <= MAX_HOST_BOS) {
+      g_host_bo[req->handle - 1].ptr = NULL;
+      g_host_bo[req->handle - 1].size = 0;
+   }
+   pthread_mutex_unlock(&g_lock);
+   return ret;
+}
+
 /* Every Panthor / syncobj request is the structure itself: the kernel copies the user-pointer arrays
  * inside it and writes the answer back into the same buffer. */
 /* Mesa's drm-uapi/drm.h encodes ioctl numbers with the BSD convention on Darwin, whose low byte is
@@ -173,7 +220,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
    switch ((uint32_t)request) {
    case (uint32_t)DRM_IOCTL_GEM_CLOSE: {
       struct drm_gem_close *a = arg;
-      ret = kcall(KDRM_GEM_CLOSE, a, sizeof *a, NULL, 0);
+      ret = close_bo(a);
       break;
    }
    case (uint32_t)DRM_IOCTL_PANTHOR_DEV_QUERY: PASS(0x40, struct drm_panthor_dev_query);
@@ -248,7 +295,7 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 
 /* ---------------------------------------------------------------- mappings ---------------------------------------------------------------- */
 
-#define MAX_MAPPINGS 256
+#define MAX_MAPPINGS 8192
 struct mapping {
    void *addr;
    size_t size;
@@ -321,6 +368,17 @@ void *drm_darwin_mmap(void *addr, size_t length, int prot, int flags, int fd, of
       return MAP_FAILED;
    }
    const uint32_t handle = handle_from_offset((uint64_t)offset);
+   {
+      void *host = NULL;
+      size_t host_size = 0;
+      if (host_bo_lookup(handle, &host, &host_size)) {
+         if (host_size < length || mapping_add(host, host_size, MAPPING_HOST) != 0) {
+            errno = ENOMEM;
+            return MAP_FAILED;
+         }
+         return host;
+      }
+   }
    size_t size = 0;
    void *p = kmap(handle, &size);
    if (p == NULL || size < length) {
@@ -353,21 +411,52 @@ int drm_darwin_munmap(void *addr, size_t length)
    pthread_mutex_unlock(&g_lock);
    if (!found)
       return munmap(addr, length);
+   if (type == MAPPING_HOST)
+      return 0;
    const kern_return_t kr = IOConnectUnmapMemory64(g_conn, type, mach_task_self(),
                                                   (mach_vm_address_t)(uintptr_t)addr);
    return kr == KERN_SUCCESS ? 0 : -1;
 }
 
-/* Buffer objects over the caller's own pages (VK_EXT_external_memory_host) would need a kernel-side
- * host-page import this driver does not have: say so instead of pretending. */
+/* VK_EXT_external_memory_host: wire the caller's own pages (whole 4 KiB pages) into a kernel BO.
+ * The CPU mapping remains owned by the caller, so drm_darwin_mmap returns ptr and drm_darwin_munmap
+ * leaves the caller's mapping intact. */
 int drm_darwin_bo_create_host(int fd, void *ptr, size_t size, uint32_t *handle)
 {
    (void)fd;
-   (void)ptr;
-   (void)size;
-   (void)handle;
-   errno = ENOTSUP;
-   return -1;
+   if (!connect_once()) {
+      errno = ENODEV;
+      return -1;
+   }
+   if (ptr == NULL || size == 0 || handle == NULL || (((uintptr_t)ptr | size) & 4095u) != 0) {
+      errno = EINVAL;
+      return -1;
+   }
+   struct hakios_bo_create_host req = {
+      .addr = (uint64_t)(uintptr_t)ptr,
+      .size = (uint64_t)size,
+      .handle = 0,
+      .pad = 0,
+   };
+   pthread_mutex_lock(&g_lock);
+   int ret = kcall(KHAKIOS_BO_CREATE_HOST, &req, sizeof req, &req, sizeof req);
+   if (ret < 0) {
+      pthread_mutex_unlock(&g_lock);
+      errno = -ret;
+      return -1;
+   }
+   if (req.handle == 0 || req.handle > MAX_HOST_BOS) {
+      struct drm_gem_close c = { .handle = req.handle, .pad = 0 };
+      (void)kcall(KDRM_GEM_CLOSE, &c, sizeof c, NULL, 0);
+      pthread_mutex_unlock(&g_lock);
+      errno = ENOMEM;
+      return -1;
+   }
+   g_host_bo[req.handle - 1].ptr = ptr;
+   g_host_bo[req.handle - 1].size = size;
+   pthread_mutex_unlock(&g_lock);
+   *handle = req.handle;
+   return 0;
 }
 
 /* ---------------------------------------------------------------- syncobj ---------------------------------------------------------------- */
@@ -748,7 +837,7 @@ int drmCloseBufferHandle(int fd, uint32_t handle)
    (void)fd;
    struct drm_gem_close a = {0};
    a.handle = handle;
-   int ret = kcall(KDRM_GEM_CLOSE, &a, sizeof a, NULL, 0);
+   int ret = close_bo(&a);
    if (ret < 0) {
       errno = -ret;
       return -1;

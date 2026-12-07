@@ -1,0 +1,209 @@
+diff --git a/userland/src/inject_font.c b/userland/src/inject_font.c
+new file mode 100644
+--- /dev/null
++++ b/userland/src/inject_font.c
+@@ -0,0 +1,204 @@
++/* Standalone, failure-only CoreText fallback. No font registration or system writes. */
++#include <CoreFoundation/CoreFoundation.h>
++#include <CoreText/CoreText.h>
++#include <CoreGraphics/CoreGraphics.h>
++#include <stdbool.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <string.h>
++
++static _Thread_local unsigned font_active;
++static atomic_uint font_reports;
++typedef struct { char region[3]; bool medium; } FontChoice;
++
++static bool string_bytes(CFTypeRef value, char *out, size_t cap) {
++    return value && CFGetTypeID(value) == CFStringGetTypeID() &&
++        CFStringGetCString((CFStringRef)value, out, (CFIndex)cap, kCFStringEncodingUTF8);
++}
++
++/* Accept exactly the four missing weights, never a substring or a different font. */
++static bool missing_name(CFTypeRef value, FontChoice *choice) {
++    char name[128];
++    if (!string_bytes(value, name, sizeof(name))) return false;
++    const char *p = name + (name[0] == '.');
++    if (strncmp(p, "PingFang", 8)) return false;
++    p += 8;
++    if (strlen(p) < 4 || p[2] != '-' ||
++        (strncmp(p, "SC", 2) && strncmp(p, "TC", 2) && strncmp(p, "HK", 2))) return false;
++    const char *weight = p + 3;
++    if (strcmp(weight, "Medium") && strcmp(weight, "Light") &&
++        strcmp(weight, "Thin") && strcmp(weight, "Ultralight")) return false;
++    memcpy(choice->region, p, 2); choice->region[2] = 0;
++    choice->medium = !strcmp(weight, "Medium");
++    return true;
++}
++
++static bool missing_url(CFTypeRef value, FontChoice *choice) {
++    if (!value || CFGetTypeID(value) != CFURLGetTypeID()) return false;
++    CFStringRef fragment = CFURLCopyFragment((CFURLRef)value, NULL);
++    char text[160]; bool found = false;
++    if (string_bytes(fragment, text, sizeof(text)) &&
++        !strncmp(text, "postscript-name=", 16)) {
++        CFStringRef name = CFStringCreateWithCString(NULL, text + 16, kCFStringEncodingUTF8);
++        found = missing_name(name, choice);
++        if (name) CFRelease(name);
++    }
++    if (fragment) CFRelease(fragment);
++    return found;
++}
++
++static bool descriptor_choice(CTFontDescriptorRef descriptor, FontChoice *choice) {
++    if (!descriptor) return false;
++    CFTypeRef name = CTFontDescriptorCopyAttribute(descriptor, kCTFontNameAttribute);
++    bool found = missing_name(name, choice);
++    if (name) CFRelease(name);
++    if (!found) {
++        CFTypeRef url = CTFontDescriptorCopyAttribute(descriptor, kCTFontURLAttribute);
++        found = missing_url(url, choice);
++        if (url) CFRelease(url);
++    }
++    return found;
++}
++
++static bool font_choice(CTFontRef font, FontChoice *choice) {
++    if (!font) return false;
++    CFStringRef name = CTFontCopyPostScriptName(font);
++    bool found = missing_name(name, choice);
++    if (name) CFRelease(name);
++    if (!found) {
++        CFTypeRef url = CTFontCopyAttribute(font, kCTFontURLAttribute);
++        found = missing_url(url, choice);
++        if (url) CFRelease(url);
++    }
++    return found;
++}
++
++static bool graphics_name(CTFontRef font, char *name, size_t cap) {
++    CGFontRef graphics = font ? CTFontCopyGraphicsFont(font, NULL) : NULL;
++    if (!graphics) return false;
++    CFStringRef ps = CGFontCopyPostScriptName(graphics);
++    bool ok = string_bytes(ps, name, cap);
++    if (ps) CFRelease(ps);
++    CGFontRelease(graphics);
++    return ok;
++}
++
++static bool is_last_resort(const char *name) {
++    return !strcmp(name, "LastResort") || !strcmp(name, ".LastResort");
++}
++
++static bool han(unsigned code) {
++    return (code >= 0x3400 && code <= 0x9fff) ||
++        (code >= 0xf900 && code <= 0xfaff) || (code >= 0x20000 && code <= 0x323af);
++}
++
++/* Reject mixed scripts/emoji and malformed ranges. A surrogate pair maps to [glyph, 0]. */
++static bool han_range(CTFontRef font, CFStringRef text, CFRange range, bool check_glyphs) {
++    if (!text || range.location < 0 || range.length <= 0) return false;
++    CFIndex length = CFStringGetLength(text);
++    if (range.location > length || range.length > length - range.location) return false;
++    CFIndex end = range.location + range.length;
++    for (CFIndex i = range.location; i < end;) {
++        UniChar chars[2] = {CFStringGetCharacterAtIndex(text, i++), 0};
++        unsigned code = chars[0]; CFIndex count = 1;
++        if (code >= 0xd800 && code <= 0xdbff) {
++            if (i == end) return false;
++            chars[1] = CFStringGetCharacterAtIndex(text, i++); count = 2;
++            if (chars[1] < 0xdc00 || chars[1] > 0xdfff) return false;
++            code = 0x10000 + ((code - 0xd800) << 10) + chars[1] - 0xdc00;
++        }
++        if (!han(code)) return false;
++        if (check_glyphs) {
++            CGGlyph glyphs[2] = {0, 0};
++            if (!CTFontGetGlyphsForCharacters(font, chars, glyphs, count) || !glyphs[0]) return false;
++        }
++    }
++    return true;
++}
++
++static FontChoice language_choice(CFStringRef language) {
++    FontChoice result = {"SC", false}; char lang[128];
++    if (string_bytes(language, lang, sizeof(lang))) {
++        for (char *p = lang; *p; ++p) {
++            if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
++            if (*p == '_') *p = '-';
++        }
++        if (!strncmp(lang, "zh", 2)) {
++            if (strstr(lang, "-hk")) memcpy(result.region, "HK", 3);
++            else if (strstr(lang, "-hant") || strstr(lang, "-tw") || strstr(lang, "-mo"))
++                memcpy(result.region, "TC", 3);
++        }
++    }
++    return result;
++}
++
++/* original owns +1; consume it ONLY if a verified replacement owns +1. */
++static CTFontRef repair(CTFontRef original, FontChoice choice, CFStringRef text,
++                       CFRange range, const char *api) {
++    char target[64], actual[128] = "<unavailable>";
++    snprintf(target, sizeof(target), ".PingFang%s-%s", choice.region,
++             choice.medium ? "Semibold" : "Regular");
++    CFStringRef name = CFStringCreateWithCString(NULL, target, kCFStringEncodingUTF8);
++    CGAffineTransform matrix = CTFontGetMatrix(original);
++    CTFontRef candidate = name ? CTFontCreateWithName(name, CTFontGetSize(original), &matrix) : NULL;
++    if (name) CFRelease(name);
++    CFStringRef family = candidate ? CTFontCopyFamilyName(candidate) : NULL;
++    CFStringRef ps = candidate ? CTFontCopyPostScriptName(candidate) : NULL;
++    char candidate_ps[128];
++    bool valid = candidate && graphics_name(candidate, actual, sizeof(actual)) &&
++        !is_last_resort(actual) && string_bytes(ps, candidate_ps, sizeof(candidate_ps)) &&
++        !strcmp(candidate_ps, target) && family && CFStringGetLength(family) > 0 &&
++        CFStringGetCharacterAtIndex(family, 0) == '.';
++    if (valid && text) valid = han_range(candidate, text, range, true);
++    if (valid && !text) {
++        const UniChar chars[] = {0x4e2d, 0x6587, 0x6d4b, 0x8bd5}; CGGlyph glyphs[4] = {0};
++        valid = CTFontGetGlyphsForCharacters(candidate, chars, glyphs, 4);
++        for (unsigned i = 0; i < 4; ++i) valid = valid && glyphs[i] != 0;
++    }
++    if (family) CFRelease(family);
++    if (ps) CFRelease(ps);
++    unsigned report = atomic_fetch_add_explicit(&font_reports, 1, memory_order_relaxed);
++    if (report < 24) fprintf(stderr, "hakios: font: %s LastResort -> %s CG=%s %s\n",
++                            api, target, actual, valid ? "accepted" : "rejected");
++    if (valid) { CFRelease(original); return candidate; }
++    if (candidate) CFRelease(candidate);
++    return original;
++}
++
++static CTFontRef font_for_string(CTFontRef font, CFStringRef text, CFRange range,
++                                 CFStringRef language) {
++    if (font_active) return CTFontCreateForStringWithLanguage(font, text, range, language);
++    ++font_active;
++    CTFontRef result = CTFontCreateForStringWithLanguage(font, text, range, language);
++    char actual[128];
++    if (result && graphics_name(result, actual, sizeof(actual)) && is_last_resort(actual) &&
++        han_range(NULL, text, range, false)) {
++        FontChoice choice = language_choice(language);
++        if (!font_choice(result, &choice)) (void)font_choice(font, &choice);
++        result = repair(result, choice, text, range, "ForStringWithLanguage");
++    }
++    --font_active;
++    return result;
++}
++
++static CTFontRef font_with_descriptor(CTFontDescriptorRef descriptor, CGFloat size,
++                                      const CGAffineTransform *matrix) {
++    if (font_active) return CTFontCreateWithFontDescriptor(descriptor, size, matrix);
++    ++font_active;
++    CTFontRef result = CTFontCreateWithFontDescriptor(descriptor, size, matrix);
++    FontChoice choice; char actual[128];
++    if (result && graphics_name(result, actual, sizeof(actual)) && is_last_resort(actual) &&
++        descriptor_choice(descriptor, &choice))
++        result = repair(result, choice, NULL, CFRangeMake(0, 0), "WithFontDescriptor");
++    --font_active;
++    return result;
++}
++
++#ifdef __APPLE__
++#define FONT_INTERPOSE(replacement, original) \
++    __attribute__((used, section("__DATA,__interpose"))) \
++    static const struct { const void *replace; const void *original; } interpose_##replacement = \
++        { (const void *)(replacement), (const void *)(original) }
++FONT_INTERPOSE(font_for_string, CTFontCreateForStringWithLanguage);
++FONT_INTERPOSE(font_with_descriptor, CTFontCreateWithFontDescriptor);
++#endif

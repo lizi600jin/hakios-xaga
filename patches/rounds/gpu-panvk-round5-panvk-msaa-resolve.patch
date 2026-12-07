@@ -1,0 +1,28 @@
+diff --git a/crates/metal2vulkan-runtime/src/color_resolve.rs b/crates/metal2vulkan-runtime/src/color_resolve.rs
+index 86c998d8b..a3f822f08 100644
+--- a/crates/metal2vulkan-runtime/src/color_resolve.rs
++++ b/crates/metal2vulkan-runtime/src/color_resolve.rs
+@@ -66,7 +66,7 @@ use metal2vulkan::bind::{color_resolve_modules, ColorResolveFormat, PlanesCopy,
+ use metal2vulkan::device::DriverFact;
+ use metal2vulkan::error::Feature;
+ use metal2vulkan::vk::{
+-    ComponentMapping, Format, ImageAspectFlags, ImageUsageFlags, ImageViewType,
++    ComponentMapping, DriverId, Format, ImageAspectFlags, ImageUsageFlags, ImageViewType,
+ };
+ 
+ /// The most samples of a texture on Apple's GPUs, so the most whose resolve Metal measures.
+@@ -76,6 +76,14 @@ pub(super) const METAL_SAMPLES: u32 = 4;
+ /// format's rules where the format has them and the device's average is not measured to be
+ /// Metal's at that count (the module docs). `None` where the device resolves it in the pass.
+ pub(super) fn exact(device: &Device, format: Format, samples: u32) -> Option<ColorResolveFormat> {
++    // PanVK's multisampled INPUT_ATTACHMENT shader-resolve pass produces all zeroes on Mali-G610,
++    // whereas its native hardware VK_RESOLVE_MODE_AVERAGE_BIT subpass resolve writes exact pixels
++    // directly from tile memory without materialising a Memoryless MSAA attachment to DRAM.
++    if samples <= METAL_SAMPLES
++        && device.properties().description.driver_id == Some(DriverId::MESA_PANVK)
++    {
++        return None;
++    }
+     // Rules that hold at that count: a half's at 2 samples only.
+     let rules = ColorResolveFormat::of(format).filter(|rules| rules.resolves(samples))?;
+     (samples > 1 && !average_is_metals(device, samples)).then_some(rules)

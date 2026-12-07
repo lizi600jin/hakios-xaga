@@ -1,0 +1,94 @@
+--- a/gpu-panvk/userland/darwin-drm/drm_darwin.c
++++ b/gpu-panvk/userland/darwin-drm/drm_darwin.c
+@@ -73,16 +73,6 @@
+    size_t size;
+ } g_host_bo[MAX_HOST_BOS];
+ 
+-static void host_bo_clear(uint32_t handle)
+-{
+-   if (handle == 0 || handle > MAX_HOST_BOS)
+-      return;
+-   pthread_mutex_lock(&g_lock);
+-   g_host_bo[handle - 1].ptr = NULL;
+-   g_host_bo[handle - 1].size = 0;
+-   pthread_mutex_unlock(&g_lock);
+-}
+-
+ static int host_bo_lookup(uint32_t handle, void **ptr, size_t *size)
+ {
+    int found = 0;
+@@ -192,6 +182,22 @@
+    return 0;
+ }
+ 
++/* Serialize kernel handle retirement and host-registry publication. Holding the
++ * lock only after kcall would let a new host BO reuse the handle before we clear
++ * it. The host-create path holds the same lock through allocation/publication.
++ * kcall does not take g_lock; connect_once must run before either locked path. */
++static int close_bo(const struct drm_gem_close *req)
++{
++   pthread_mutex_lock(&g_lock);
++   int ret = kcall(KDRM_GEM_CLOSE, req, sizeof *req, NULL, 0);
++   if (ret == 0 && req->handle > 0 && req->handle <= MAX_HOST_BOS) {
++      g_host_bo[req->handle - 1].ptr = NULL;
++      g_host_bo[req->handle - 1].size = 0;
++   }
++   pthread_mutex_unlock(&g_lock);
++   return ret;
++}
++
+ /* Every Panthor / syncobj request is the structure itself: the kernel copies the user-pointer arrays
+  * inside it and writes the answer back into the same buffer. */
+ /* Mesa's drm-uapi/drm.h encodes ioctl numbers with the BSD convention on Darwin, whose low byte is
+@@ -214,8 +220,7 @@
+    switch ((uint32_t)request) {
+    case (uint32_t)DRM_IOCTL_GEM_CLOSE: {
+       struct drm_gem_close *a = arg;
+-      host_bo_clear(a->handle);
+-      ret = kcall(KDRM_GEM_CLOSE, a, sizeof *a, NULL, 0);
++      ret = close_bo(a);
+       break;
+    }
+    case (uint32_t)DRM_IOCTL_PANTHOR_DEV_QUERY: PASS(0x40, struct drm_panthor_dev_query);
+@@ -433,18 +438,20 @@
+       .handle = 0,
+       .pad = 0,
+    };
++   pthread_mutex_lock(&g_lock);
+    int ret = kcall(KHAKIOS_BO_CREATE_HOST, &req, sizeof req, &req, sizeof req);
+    if (ret < 0) {
++      pthread_mutex_unlock(&g_lock);
+       errno = -ret;
+       return -1;
+    }
+    if (req.handle == 0 || req.handle > MAX_HOST_BOS) {
+       struct drm_gem_close c = { .handle = req.handle, .pad = 0 };
+       (void)kcall(KDRM_GEM_CLOSE, &c, sizeof c, NULL, 0);
++      pthread_mutex_unlock(&g_lock);
+       errno = ENOMEM;
+       return -1;
+    }
+-   pthread_mutex_lock(&g_lock);
+    g_host_bo[req.handle - 1].ptr = ptr;
+    g_host_bo[req.handle - 1].size = size;
+    pthread_mutex_unlock(&g_lock);
+@@ -830,18 +837,7 @@
+    (void)fd;
+    struct drm_gem_close a = {0};
+    a.handle = handle;
+-   /*
+-    * The host entry goes with the handle, as it does through drmIoctl's DRM_IOCTL_GEM_CLOSE.
+-    *
+-    * Mesa frees a buffer object through drmCloseBufferHandle, not through the ioctl, so a host
+-    * buffer closed this way kept its pointer in the table below. The kernel reuses handles: the
+-    * next buffer given the same number then had drm_darwin_mmap answer with the *previous*
+-    * buffer's host address -- a page the caller had already freed. A command buffer made while a
+-    * video starts is exactly that shape, and the process left with a corpse and no signal in the
+-    * log.
+-    */
+-   host_bo_clear(handle);
+-   int ret = kcall(KDRM_GEM_CLOSE, &a, sizeof a, NULL, 0);
++   int ret = close_bo(&a);
+    if (ret < 0) {
+       errno = -ret;
+       return -1;

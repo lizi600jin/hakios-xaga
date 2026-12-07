@@ -18,6 +18,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,7 +42,9 @@ hk_say(NSString *text)
 	static FILE *out;                    /* 沙盒里拿不到控制台时留一份文件 */
 	if (out == NULL) {
 		char path[256];
-		snprintf(path, sizeof path, "/tmp/hakiosmetal-%s.log", getprogname());
+		NSString *temp = NSTemporaryDirectory();
+		snprintf(path, sizeof path, "%s/hakiosmetal-%s.log",
+		    temp.length ? temp.fileSystemRepresentation : "/tmp", getprogname());
 		out = fopen(path, "a");
 	}
 	if (out != NULL) {
@@ -178,6 +181,42 @@ hk_forward(id self, SEL _cmd, id invocation)
 
 /* ---------------------------------------------------------------- 设备外壳 */
 
+/* A root smoke test must not leave a shared /tmp/hakios-m2v (0700) that
+ * prevents mobile from creating its runtime cache. Check the actual write,
+ * and prefer the app's cache/temp directories when confstr is unavailable. */
+static NSString *
+hk_cache_directory(void)
+{
+	NSMutableArray *roots = [NSMutableArray array];
+	char userCache[1024] = {};
+	size_t count = confstr(_CS_DARWIN_USER_CACHE_DIR, userCache, sizeof userCache);
+	if (count > 1 && count <= sizeof userCache)
+		[roots addObject:[NSString stringWithUTF8String:userCache]];
+	[roots addObjectsFromArray:NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES)];
+	NSString *temp = NSTemporaryDirectory();
+	if (temp.length) [roots addObject:temp];
+	[roots addObject:@"/tmp"];
+	for (NSString *root in roots) {
+		NSString *path = [root stringByAppendingPathComponent:
+		    [NSString stringWithFormat:@"hakios-m2v-%u", (unsigned)geteuid()]];
+		NSError *error = nil;
+		if (![[NSFileManager defaultManager] createDirectoryAtPath:path withIntermediateDirectories:YES
+		    attributes:@{NSFilePosixPermissions: @0700} error:&error]) {
+			hk_say([NSString stringWithFormat:@"cache refused %@: %@", path, error]);
+			continue;
+		}
+		NSString *probe = [path stringByAppendingPathComponent:@".write-XXXXXX"];
+		char *name = strdup(probe.fileSystemRepresentation);
+		int fd = name ? mkstemp(name) : -1;
+		int saved = name ? errno : ENOMEM;
+		if (fd >= 0) { close(fd); unlink(name); }
+		free(name);
+		if (fd >= 0) return path;
+		hk_say([NSString stringWithFormat:@"cache not writable %@: %s", path, strerror(saved)]);
+	}
+	return nil;
+}
+
 static id
 hk_device_init(id self, SEL _cmd, unsigned port)
 {
@@ -226,20 +265,20 @@ hk_device_init(id self, SEL _cmd, unsigned port)
 		}
 	}
 
-	char cache[512] = {};
-	if (!confstr(_CS_DARWIN_USER_CACHE_DIR, cache, sizeof cache - 8) || !cache[0])
-		strlcpy(cache, "/tmp/", sizeof cache);
-	strlcat(cache, "hakios-m2v", sizeof cache);
-	for (char *p = cache + 1; *p; p++)
-		if (*p == '/') { *p = 0; mkdir(cache, 0700); *p = '/'; }
-	mkdir(cache, 0700);
+	NSString *cache = hk_cache_directory();
+	if (cache == nil) {
+		hk_say(@"no writable cache for the bridge");
+		return nil;
+	}
+	hk_say([NSString stringWithFormat:@"open bridge uid=%u icd=%@ cache=%@ registry=%llu",
+	    (unsigned)geteuid(), icd, cache, (unsigned long long)registryID]);
 
 	/* Real entry point of the bridge (Ken-u/MaliMetal frontend, MIT): no missing_out buffer, the
 	 * unimplemented selectors and the reasons go through hooks instead. */
 	native_bridge_metal_set_console(hk_bridge_console);
 	native_bridge_metal_problem_hook = hk_bridge_problem;
 	@try {
-		device = native_bridge_metal_open(icd.UTF8String, cache, registryID, hk_bridge_missing);
+		device = native_bridge_metal_open(icd.UTF8String, cache.fileSystemRepresentation, registryID, hk_bridge_missing);
 	} @catch (NSException *e) {
 		hk_say([NSString stringWithFormat:@"exception: %@", e.description]);
 		device = nil;
@@ -254,10 +293,31 @@ hk_device_init(id self, SEL _cmd, unsigned port)
 	}
 	gDevice = device;
 	hk_say([NSString stringWithFormat:@"device: %@", [device name]]);
+	hk_say([NSString stringWithFormat:@"Flutter featureSet=5: %d; Apple1: %d",
+	    (int)[device supportsFeatureSet:(MTLFeatureSet)5],
+	    (int)[device supportsFamily:(MTLGPUFamily)1001]]);
 
 	/* Metal 的 _MTLDevice 自答 acceleratorPort，但它的 state 从未初始化；返回的对象被问到时补答端口。 */
 	class_replaceMethod(object_getClass(device), sel_registerName("acceleratorPort"),
 	    imp_implementationWithBlock(^unsigned(id d) { (void)d; return port; }), "I16@0:8");
+
+	/*
+	 * DSH diagnostic: the runtime's own counters, twice, without waiting for the process to end.
+	 * The bridge's status line alone cannot say whether the application ever committed work: a
+	 * Flutter window that comes up black is either "nothing was submitted" or "something was
+	 * submitted and the GPU drew black", and c/D/F separate the two.
+	 */
+	for (NSNumber *delay in @[@3.0, @8.0]) {
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+		    (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			char status[256] = "", formats[192] = "";
+			native_bridge_metal_status(status, sizeof status);
+			native_bridge_metal_formats(formats, sizeof formats);
+			hk_say([NSString stringWithFormat:@"COUNTERS @%.0fs %s | %s",
+			    delay.doubleValue, status, formats]);
+		});
+	}
 	return device;
 }
 

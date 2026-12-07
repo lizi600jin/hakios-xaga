@@ -72,6 +72,25 @@ static bool arbiter_enabled;
 static bool vbus_monitor_wanted;
 static bool vbus_monitor_done;
 
+/*
+ * chg_ctrl=3 aicr_ma=<N>: a bounded bench experiment, not a charge strategy. It raises the PMU's
+ * input current limit for AICR_TRIAL_SECONDS and then puts the old value back, so that one
+ * variable -- the input ceiling -- can be watched against the gauge's current. Only 900 mA is
+ * accepted, because that is the one step the first round is meant to answer; the full executor
+ * stays unconnected and chg_ctrl=1 still only lowers.
+ */
+#define AICR_CMD            0x22u
+#define AICR_MASK           0x7fu
+#define AICR_TRIAL_SECONDS  30
+#define AICR_TRIAL_900      0x22u
+
+static bool aicr_trial_wanted;
+static uint8_t aicr_trial_code;
+static uint8_t aicr_saved;               /* what 0x22 held before the trial */
+static bool aicr_trial_saved;
+static uint64_t aicr_trial_started;
+static bool aicr_trial_done;
+
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_NODE(_kern_hakios, OID_AUTO, power, CTLFLAG_RD | CTLFLAG_LOCKED, 0,
     "xaga battery and charger diagnostics");
@@ -97,7 +116,18 @@ hakios_mt6895_power_init(void)
 			vbus_monitor_wanted = true;
 		}
 	}
-	arbiter_enabled = control_mode == CHG_CTRL_READONLY;
+	if (control_mode == CHG_CTRL_AICR_TRIAL) {
+		int ma = 0;
+
+		if (PE_parse_boot_argn("aicr_ma", &ma, sizeof(ma)) && ma == 900) {
+			aicr_trial_wanted = true;
+			aicr_trial_code = AICR_TRIAL_900;
+		} else {
+			printf("hakios-power: chg_ctrl=%d takes only aicr_ma=900; the trial is not armed\n",
+			    CHG_CTRL_AICR_TRIAL);
+		}
+	}
+	arbiter_enabled = control_mode == CHG_CTRL_READONLY || control_mode == CHG_CTRL_AICR_TRIAL;
 	if (arbiter_enabled) {
 		struct chg_arb_config config;
 
@@ -157,6 +187,135 @@ read_buck_config(struct hakios_power_sample *sample)
 		return error;
 	}
 	return hakios_mt6895_i2c_mt6375_read8(MT6375_PMU_ADDR, 0x51u, &sample->chg_bc12_stat);
+}
+
+/*
+ * The AICR trial, run from the sampling loop so it shares the I2C lock and the same 2 s cadence.
+ *
+ * Preconditions are re-checked every tick rather than once: a stable 5 V, no charger fault, and
+ * AICR still holding the value the trial expects. Anything off puts the old value back at once.
+ * The rollback triggers are the ones that mean "this is not a bench anymore": the JEITA band
+ * climbing back past 43 C, VBUS falling below 4.75 V, a fault in CHG_STAT, or the CC/attach
+ * state going away.
+ */
+static void
+aicr_trial_step(struct hakios_power_sample *sample)
+{
+	uint8_t now = 0;
+	int error;
+
+	if (!aicr_trial_wanted || aicr_trial_done) {
+		return;
+	}
+	/* Only act on a sample that is complete and healthy. */
+	if (sample->tcpc_vbus_error != 0 || sample->charger_error != 0) {
+		return;
+	}
+	error = hakios_mt6895_i2c_mt6375_read8(MT6375_PMU_ADDR, AICR_CMD, &now);
+	if (error != 0) {
+		printf("hakios-power: aicr trial: cannot read 0x%02x (%d), stopping\n", AICR_CMD, error);
+		aicr_trial_done = true;
+		return;
+	}
+	if (!aicr_trial_saved) {
+		/* Arm: remember what is there, refuse to start unless it is the expected 0x12. */
+		if (now != 0x12u) {
+			printf("hakios-power: aicr trial: 0x%02x holds 0x%02x not 0x12; not armed\n",
+			    AICR_CMD, now);
+			aicr_trial_done = true;
+			return;
+		}
+		if (sample->chg_ichg != 0x0au) {
+			printf("hakios-power: aicr trial: ICHG is 0x%02x not 0x0a; not armed\n",
+			    sample->chg_ichg);
+			aicr_trial_done = true;
+			return;
+		}
+		if (sample->chg_vbus_mv < 4750 || sample->chg_vbus_mv > 5500) {
+			printf("hakios-power: aicr trial: VBUS %d mV is not a stable 5 V; not armed\n",
+			    sample->chg_vbus_mv);
+			aicr_trial_done = true;
+			return;
+		}
+		if ((sample->chg_stat & 0x08u) != 0) {          /* FAULT */
+			printf("hakios-power: aicr trial: CHG_STAT 0x%02x shows a fault; not armed\n",
+			    sample->chg_stat);
+			aicr_trial_done = true;
+			return;
+		}
+		if (sample->temperature_dk > 4300) {            /* 43.00 C */
+			printf("hakios-power: aicr trial: %d dK is above 43 C; waiting is the operator's call\n",
+			    sample->temperature_dk);
+			aicr_trial_done = true;
+			return;
+		}
+		aicr_saved = now;
+		aicr_trial_saved = true;
+		aicr_trial_started = mach_continuous_time();
+		/* Masked write: keep bit 7, replace the low seven bits. */
+		error = hakios_mt6895_i2c_mt6375_write8(MT6375_PMU_ADDR, AICR_CMD,
+		    (uint8_t)((aicr_saved & 0x80u) | aicr_trial_code));
+		if (error != 0) {
+			printf("hakios-power: aicr trial: write failed (%d), restoring\n", error);
+			aicr_trial_done = true;
+			return;
+		}
+		if (hakios_mt6895_i2c_mt6375_read8(MT6375_PMU_ADDR, AICR_CMD, &now) != 0) {
+			printf("hakios-power: aicr trial: read-back failed, restoring\n");
+			aicr_trial_done = true;
+			return;
+		}
+		printf("hakios-power: aicr trial: 0x%02x 0x%02x -> 0x%02x (read back 0x%02x), "
+		    "IBUS is what decides; %d s\n", AICR_CMD, aicr_saved,
+		    (uint8_t)((aicr_saved & 0x80u) | aicr_trial_code), now, AICR_TRIAL_SECONDS);
+		/*
+		 * If the read-back did not take, put it back rather than pretend: AICR not moving
+		 * and IBUS not moving are the two outcomes that would otherwise be confused.
+		 */
+		if ((now & AICR_MASK) != aicr_trial_code) {
+			printf("hakios-power: aicr trial: read-back did not take, restoring\n");
+			aicr_trial_done = true;
+		}
+		return;
+	}
+
+	/* Running: decide whether to keep or to restore. */
+	{
+		uint64_t elapsed_ns = 0;
+		const char *why = NULL;
+
+		absolutetime_to_nanoseconds(mach_continuous_time() - aicr_trial_started, &elapsed_ns);
+		if (elapsed_ns / 1000000000ull >= AICR_TRIAL_SECONDS) {
+			why = "time";
+		} else if (sample->temperature_dk > 4300) {
+			why = "43 C";
+		} else if (sample->chg_vbus_mv < 4750) {
+			why = "VBUS sag";
+		} else if ((sample->chg_stat & 0x08u) != 0) {
+			why = "fault";
+		} else if (sample->chg_stat0 == 0 && !(sample->tcpc_power_status & 0x04u)) {
+			why = "detach";
+		} else if ((now & AICR_MASK) != aicr_trial_code) {
+			why = "AICR moved";
+		}
+		if (why == NULL) {
+			return;
+		}
+		error = hakios_mt6895_i2c_mt6375_write8(MT6375_PMU_ADDR, AICR_CMD, aicr_saved);
+		if (error == 0) {
+			uint8_t back = 0;
+
+			if (hakios_mt6895_i2c_mt6375_read8(MT6375_PMU_ADDR, AICR_CMD, &back) == 0) {
+				printf("hakios-power: aicr trial: restored 0x%02x to 0x%02x (read back 0x%02x), "
+				    "because %s\n", AICR_CMD, aicr_saved, back, why);
+			} else {
+				printf("hakios-power: aicr trial: restored on %s, read-back failed\n", why);
+			}
+		} else {
+			printf("hakios-power: aicr trial: restore failed on %s (%d)\n", why, error);
+		}
+		aicr_trial_done = true;
+	}
 }
 
 static int
@@ -301,6 +460,12 @@ hakios_power_read_sample(struct hakios_power_sample *sample)
 	sample->tcpc_error = read_tcpc(sample);
 	gauge_sample.updated_at = charger_sample.updated_at =
 	    arb_sample.updated_at = mach_continuous_time();
+	/*
+	 * The AICR trial runs before the arbiter so that its write and its rollback happen on the
+	 * same tick the sample was taken on, and so the arbiter's view is never a tick stale about
+	 * a limit that is temporarily not what it reads.
+	 */
+	aicr_trial_step(sample);
 	update_arbiter(sample, gauge_sample.error, &arb_sample);
 	lck_mtx_lock(&power_lock);
 	gauge = gauge_sample;

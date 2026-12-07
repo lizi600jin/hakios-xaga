@@ -1,0 +1,535 @@
+diff --git a/tools/font_trim.py b/tools/font_trim.py
+--- a/tools/font_trim.py
++++ b/tools/font_trim.py
+@@ -13,7 +13,12 @@
+       A font collection (PingFang.ttc: 18 faces, 78 MB) with only the faces whose PostScript name
+       matches REGEX, and only the tables they use.
+ 
+-Both write a TrueType collection that CoreText reads as it reads the original; DST may be SRC.
++  font_trim.py pingfang-aliases SRC DST
++      Complete [.]PingFang{SC,TC,HK} with Medium/Light/Thin/Ultralight aliases.
++      Keep existing faces; Medium borrows Semibold, the lighter weights borrow Regular.
++      Names and weight/style metadata describe the alias; glyph tables remain shared.
++
++All commands write a TrueType collection that CoreText reads as it reads the original; DST may be SRC.
+ sysimage/unpack.sh makes both for the system image this way.
+ """
+ import os
+@@ -50,10 +55,18 @@
+     at = header + sum(directories)
+     at += -at % 4
+     stored, blobs, place = {}, [], {}
++    checks = {}
++    def table_checksum(blob, head=False):
++        key = (id(blob), head)
++        if key not in checks:
++            # checkSumAdjustment is zero only for the head checksum; preserve the table itself.
++            value = blob[:8] + b'\0' * 4 + blob[12:] if head else blob
++            checks[key] = (blob, checksum(value))  # retain bytes: id cannot be reused
++        return checks[key][1]
+     for f, (_, tags) in enumerate(faces):
+         for tag in tags:
+             blob = tables[(f, tag)]
+-            key = (len(blob), checksum(blob), blob[:64])
++            key = (len(blob), table_checksum(blob, tag == b'head'), blob[:64])
+             if key not in stored or tables[stored[key]] != blob:
+                 stored[key] = (f, tag)
+                 place[(f, tag)] = at
+@@ -72,7 +85,7 @@
+         out += struct.pack('>IHHHH', version, n, power * 16, power.bit_length() - 1, n * 16 - power * 16)
+         for tag in sorted(tags):
+             blob = tables[(f, tag)]
+-            out += struct.pack('>4sIII', tag, checksum(blob), place[(f, tag)], len(blob))
++            out += struct.pack('>4sIII', tag, table_checksum(blob, tag == b'head'), place[(f, tag)], len(blob))
+     out += b'\0' * (-len(out) % 4)
+     for blob in blobs:
+         out += blob
+@@ -154,76 +167,137 @@
+     print('font_trim.py: %s: %.1f MB (was %.1f MB)' % (dst, len(out) / 1048576, len(d) / 1048576))
+ 
+ 
+-def rename_face(name_table, family, subfamily, full, postscript):
+-    """The same name table with a face's four names replaced, the rest of the strings kept.
+-
+-    A name record is (platform, encoding, language, name_id, length, offset) into one string block
+-    at the end. The four ids a font is found by are 1 (family), 2 (subfamily), 4 (full) and 6
+-    (PostScript name); every other record -- copyright, version, licence, the typographic names --
+-    is copied unchanged, so the alias answers exactly as the face it was made from except for the
+-    names that identify it.
++PINGFANG_WEIGHTS = {'Medium': (500, 'Semibold'), 'Light': (300, 'Regular'),
++                    'Thin': (200, 'Regular'), 'Ultralight': (100, 'Regular')}
++
++
++def name_records(blob):
++    fmt, count, start = struct.unpack_from('>3H', blob)
++    if fmt != 0:
++        raise SystemExit('font_trim.py: aliases require a format 0 name table')
++    records = []
++    for i in range(count):
++        p, e, l, n, size, offset = struct.unpack_from('>6H', blob, 6 + i * 12)
++        # Mac records retain their original bytes; all substituted text is ASCII.
++        codec = 'utf-16-be' if p in (0, 3) else 'latin-1'
++        if p not in (0, 3) and (p != 1 or e not in (0, 2)):
++            raise SystemExit('font_trim.py: unsupported name encoding %d/%d' % (p, e))
++        records.append((p, e, l, n, blob[start + offset:start + offset + size].decode(codec)))
++    return records
++
++
++def alias_names(blob, target_ps, source_ps):
++    """Retain localized families (1/16); replace style, unique/full and PS names (2/3/4/6/17).
++
++    The hidden family keeps its leading dot. CFF's shared Name INDEX is intentionally untouched:
++    the original collection already shares each CFF among SC/TC/HK and public/hidden faces.
+     """
+-    fmt, count, strings_at = struct.unpack('>HHH', name_table[:6])
+-    records, block = [], bytearray()
+-    replacements = {1: family, 2: subfamily, 4: full, 6: postscript}
+-    for i in range(count):
+-        platform, encoding, language, name_id, length, offset = struct.unpack(
+-            '>6H', name_table[6 + 12 * i:18 + 12 * i])
+-        want = replacements.get(name_id) if platform in (0, 3) else None
+-        if want is not None:
+-            raw = want.encode('utf-16-be')
+-        else:
+-            raw = name_table[strings_at + offset:strings_at + offset + length]
+-        records.append((platform, encoding, language, name_id, len(raw), len(block)))
+-        block += raw
+-    # strings_at points at the string storage, which starts right after the records -- not after
+-    # the strings themselves: adding len(block) here shifts every offset and the names read as garbage.
+-    out = bytearray(struct.pack('>HHH', fmt, count, 6 + 12 * count))
+-    for platform, encoding, language, name_id, length, offset in records:
+-        out += struct.pack('>6H', platform, encoding, language, name_id, length, offset)
+-    out += block
+-    return bytes(out)
++    rows = name_records(blob)
++    families = {(p, e, l): text for p, e, l, n, text in rows if n == 1}
++    style = target_ps.rsplit('-', 1)[1]
++    result, storage = [], bytearray()
++    for p, e, l, n, text in rows:
++        if n in (2, 17):
++            text = style
++        elif n == 3:
++            text = target_ps + '; HakiOS alias of ' + source_ps
++        elif n == 4:
++            text = families.get((p, e, l), target_ps.rsplit('-', 1)[0]) + ' ' + style
++        elif n == 6:
++            text = target_ps
++        raw = text.encode('utf-16-be' if p in (0, 3) else 'latin-1')
++        result.append(struct.pack('>6H', p, e, l, n, len(raw), len(storage)))
++        storage += raw
++    return struct.pack('>3H', 0, len(result), 6 + 12 * len(result)) + b''.join(result) + storage
++
++
++def alias_tables(base, source_ps, target_ps):
++    table = dict(base)
++    table[b'name'] = alias_names(base[b'name'], target_ps, source_ps)
++    weight = PINGFANG_WEIGHTS[target_ps.rsplit('-', 1)[1]][0]
++    os2 = bytearray(base[b'OS/2'])
++    struct.pack_into('>H', os2, 4, weight)
++    selection = struct.unpack_from('>H', os2, 62)[0] & ~((1 << 0) | (1 << 5) | (1 << 6) | (1 << 9))
++    struct.pack_into('>H', os2, 62, selection)  # not italic, bold, regular or oblique
++    table[b'OS/2'] = bytes(os2)
++    head = bytearray(base[b'head'])
++    head[8:12] = b'\0' * 4  # TTC uses table checksums, not per-sfnt checkSumAdjustment
++    struct.pack_into('>H', head, 44, struct.unpack_from('>H', head, 44)[0] & ~3)
++    table[b'head'] = bytes(head)
++    return table
++
++
++def legacy_regular_alias(table, regular):
++    """Recognize only a171ab4's malformed aliases, never replace a genuine existing face.
++
++    That command copied every non-name table from Regular and left unique/typographic style
++    names as Regular. Normalize those four old SC aliases in place, without duplicating names.
++    """
++    if set(table) != set(regular) or any(table[t] != regular[t] for t in table if t != b'name'):
++        return False
++    rows, originals = name_records(table[b'name']), name_records(regular[b'name'])
++    identity = {(p, e, l, n): text for p, e, l, n, text in originals if n in (3, 17)}
++    inherited = {(p, e, l, n): text for p, e, l, n, text in rows if n in (3, 17)}
++    return bool(identity) and inherited == identity
++
++
++def pingfang_aliases(src, dst, requested=None):
++    with open(src, 'rb') as stream:
++        data = stream.read()
++    faces, pool = [], {}
++    names = {}
++    for version, records in read_collection(data):
++        # Preserve object identity for tables already shared by input faces.
++        table = {tag: pool.setdefault((offset, length), data[offset:offset + length])
++                 for tag, offset, length in records}
++        ps = postscript_name(table[b'name'])
++        if ps in names:
++            raise SystemExit('font_trim.py: duplicate PostScript name ' + ps)
++        names[ps] = len(faces)
++        faces.append((version, table))
++    targets = requested or [(prefix + 'PingFang' + region + '-' + weight,
++                            prefix + 'PingFang' + region + '-' + source)
++                           for prefix in ('', '.') for region in ('SC', 'TC', 'HK')
++                           for weight, (_, source) in PINGFANG_WEIGHTS.items()]
++    added = repaired = 0
++    for target, source in targets:
++        if source not in names:
++            raise SystemExit('font_trim.py: no face named ' + source)
++        version, base = faces[names[source]]
++        if target in names:
++            existing = names[target]
++            # Recognize a171ab4 aliases against Regular, including its incorrectly light Medium.
++            regular_ps = target.rsplit('-', 1)[0] + '-Regular'
++            regular = faces[names[regular_ps]][1] if regular_ps in names else None
++            if regular is not None and legacy_regular_alias(faces[existing][1], regular):
++                faces[existing] = (version, alias_tables(base, source, target))
++                repaired += 1
++            continue
++        names[target] = len(faces)
++        faces.append((version, alias_tables(base, source, target)))
++        added += 1
++    if not added and not repaired:
++        if os.path.abspath(src) != os.path.abspath(dst):
++            save(dst, data)
++        print('font_trim.py: aliases already complete; preserved %d faces' % len(faces))
++        return
++    tables = {(i, tag): blob for i, (_, table) in enumerate(faces) for tag, blob in table.items()}
++    out = write_collection([(version, list(table)) for version, table in faces], tables)
++    save(dst, out)
++    print('font_trim.py: %d faces, %d added, %d legacy aliases repaired, %+d bytes' %
++          (len(faces), added, repaired, len(out) - len(data)))
+ 
+ 
+ def alias(src, dst, source_ps, target_ps):
+-    """A collection with one more face: the face whose PostScript name is `source_ps`, renamed to
+-    `target_ps` (and to that name's family, subfamily and full name). Its glyphs, metrics and hinting
+-    are the source face's, which is what a missing weight has to borrow; only its names differ, so
+-    the added bytes are the four strings and one more face's table directory.
+-
+-    The family and subfamily a weight is asked for are "PingFang SC" and "Medium" for
+-    PingFangSC-Medium, the two halves of the PostScript name.
+-    """
+-    d = open(src, 'rb').read()
+-    faces = read_collection(d)
+-    chosen, tables = [], {}
+-    source = None
+-    for version, records in faces:
+-        table = {tag: d[offset:offset + length] for tag, offset, length in records}
+-        name = postscript_name(table[b'name'])
+-        f = len(chosen)
+-        chosen.append((version, list(table)))
+-        for tag, blob in table.items():
+-            tables[(f, tag)] = blob
+-        if name == source_ps:
+-            source = f
+-    if source is None:
+-        raise SystemExit('font_trim.py: no face named %s' % source_ps)
+-
+-    family, _, subfamily = target_ps.partition('-')
+-    family = family.replace('PingFang', 'PingFang ').strip()
+-    full = '%s %s' % (family, subfamily)
+-    version, tags = chosen[source]
+-    f = len(chosen)
+-    chosen.append((version, list(tags)))
+-    for tag in tags:
+-        tables[(f, tag)] = tables[(source, tag)]
+-    tables[(f, b'name')] = rename_face(tables[(source, b'name')], family, subfamily, full, target_ps)
+-
+-    out = write_collection(chosen, tables)
+-    save(dst, out)
+-    print('font_trim.py: %s: %d faces, %.2f MB (was %.2f MB, +%d bytes)' %
+-          (dst, len(chosen), len(out) / 1048576, len(d) / 1048576, len(out) - len(d)))
++    """Backward-compatible single-alias command, restricted to the supported PingFang weights."""
++    match = re.fullmatch(r'(\.?PingFang(?:SC|TC|HK))-(Medium|Light|Thin|Ultralight)', target_ps)
++    if not match:
++        raise SystemExit('font_trim.py: unsupported alias target ' + target_ps)
++    # The weight determines its correct outline source, even for the old CLI's Regular/Medium pair.
++    expected = match[1] + '-' + PINGFANG_WEIGHTS[match[2]][1]
++    if source_ps.rsplit('-', 1)[0] != match[1]:
++        raise SystemExit('font_trim.py: alias source must have the same family and visibility')
++    pingfang_aliases(src, dst, [(target_ps, expected)])
+ 
+ 
+ if __name__ == '__main__':
+@@ -231,6 +305,8 @@
+         emoji(sys.argv[2], sys.argv[3], set(int(x) for x in (sys.argv[4] if len(sys.argv) > 4 else '40,64,96').split(',')))
+     elif len(sys.argv) == 5 and sys.argv[1] == 'faces':
+         faces_of(sys.argv[2], sys.argv[3], sys.argv[4])
++    elif len(sys.argv) == 4 and sys.argv[1] == 'pingfang-aliases':
++        pingfang_aliases(sys.argv[2], sys.argv[3])
+     elif len(sys.argv) == 5 and sys.argv[1] == 'alias':
+         alias(sys.argv[2], sys.argv[3], sys.argv[4].split(',')[0], sys.argv[4].split(',')[1])
+     else:
+diff --git a/sysimage/unpack.sh b/sysimage/unpack.sh
+--- a/sysimage/unpack.sh
++++ b/sysimage/unpack.sh
+@@ -80,19 +80,11 @@
+ 		rootfs/System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc 40,64,96
+ 	python3 ../tools/font_trim.py faces rootfs/System/Library/Fonts/LanguageSupport/PingFang.ttc \
+ 		rootfs/System/Library/Fonts/LanguageSupport/PingFang.ttc '^\.?PingFang(SC|TC|HK)-(Regular|Semibold)$'
+-	# The four weights the trim above leaves out, under the names applications ask for: Flutter
+-	# asks for PingFangSC-Medium, -Light, -Thin and -Ultralight, and CoreText answers each of
+-	# those with LastResort, which has no Han characters -- every Chinese character then draws as
+-	# a box. The faces are not restored (the 78 MB collection was 51 MB of glyphs the image cannot
+-	# hold, and the IPSW it came from is gone): each missing name is an alias of the Regular face,
+-	# so the glyphs are the Regular's and only the names differ. write_collection stores identical
+-	# table bytes once, so the four aliases add about 11 KB, not 51 MB.
+-	for weight in Medium Light Thin Ultralight; do
+-		python3 ../tools/font_trim.py alias \
+-			rootfs/System/Library/Fonts/LanguageSupport/PingFang.ttc \
+-			rootfs/System/Library/Fonts/LanguageSupport/PingFang.ttc \
+-			"PingFangSC-Regular,PingFangSC-$weight"
+-	done
++	# Complete public AND hidden SC/TC/HK weights. Medium borrows Semibold; lighter weights
++	# borrow Regular. Only names/weight metadata differ; the two large CFF tables stay shared.
++	python3 ../tools/font_trim.py pingfang-aliases \
++		rootfs/System/Library/Fonts/LanguageSupport/PingFang.ttc \
++		rootfs/System/Library/Fonts/LanguageSupport/PingFang.ttc
+ 	touch .done-rootfs
+ 	[ -n "$KEEP" ] || rm -f rootfs.dmg
+ fi
+diff --git a/userland/src/font_alias_check.c b/userland/src/font_alias_check.c
+new file mode 100644
+--- /dev/null
++++ b/userland/src/font_alias_check.c
+@@ -0,0 +1,54 @@
++/* Explicit-URL CoreText gate: no registration and no changes to installed fonts. */
++#include <CoreText/CoreText.h>
++#include <CoreGraphics/CoreGraphics.h>
++#include <stdio.h>
++#include <string.h>
++static void text(CFStringRef s, char out[256]) {
++    if (!s || !CFStringGetCString(s, out, 256, kCFStringEncodingUTF8)) strcpy(out, "<null>");
++}
++int main(int argc, char **argv) {
++    if (argc != 2) { fprintf(stderr, "usage: font_alias_check FONT.ttc\n"); return 2; }
++    setvbuf(stdout, NULL, _IONBF, 0);
++    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)argv[1], strlen(argv[1]), false);
++    CFArrayRef list = url ? CTFontManagerCreateFontDescriptorsFromURL(url) : NULL;
++    if (url) CFRelease(url);
++    if (!list) { fprintf(stderr, "CoreText could not read TTC\n"); return 1; }
++    CFMutableSetRef seen = CFSetCreateMutable(NULL, 0, &kCFTypeSetCallBacks);
++    if (!seen) { CFRelease(list); return 1; }
++    CFIndex count = CFArrayGetCount(list); unsigned good = 0, errors = count != 36;
++    const UniChar chars[] = {0x4e2d, 0x6587, 0x6d4b, 0x8bd5};
++    for (CFIndex i = 0; i < count; ++i) {
++        CTFontDescriptorRef d = (CTFontDescriptorRef)CFArrayGetValueAtIndex(list, i);
++        CFStringRef wanted = CTFontDescriptorCopyAttribute(d, kCTFontNameAttribute);
++        CTFontRef font = CTFontCreateWithFontDescriptor(d, 17, NULL);
++        CFStringRef actual = font ? CTFontCopyPostScriptName(font) : NULL;
++        CGFontRef cg = font ? CTFontCopyGraphicsFont(font, NULL) : NULL;
++        CFStringRef graphics = cg ? CGFontCopyPostScriptName(cg) : NULL;
++        CGGlyph glyphs[4] = {0}; char w[256], a[256], g[256];
++        text(wanted, w); text(actual, a); text(graphics, g);
++        bool ok = wanted && actual && graphics && CFEqual(wanted, actual) &&
++            strcmp(g, "LastResort") && strcmp(g, ".LastResort") &&
++            !CFSetContainsValue(seen, wanted) && font && CTFontGetGlyphsForCharacters(font, chars, glyphs, 4);
++        for (unsigned j = 0; j < 4; ++j) ok = ok && glyphs[j] != 0;
++        if (wanted) CFSetAddValue(seen, wanted);
++        printf("%s %s actual=%s CG=%s glyphs=%u,%u,%u,%u\n", ok ? "PASS" : "FAIL", w, a, g,
++               glyphs[0], glyphs[1], glyphs[2], glyphs[3]);
++        good += ok; errors += !ok;
++        if (graphics) CFRelease(graphics);
++        if (cg) CGFontRelease(cg);
++        if (actual) CFRelease(actual);
++        if (font) CFRelease(font);
++        if (wanted) CFRelease(wanted);
++    }
++    const char *regions[] = {"SC", "TC", "HK"};
++    const char *weights[] = {"Regular", "Semibold", "Medium", "Light", "Thin", "Ultralight"};
++    for (unsigned hidden = 0; hidden < 2; ++hidden) for (unsigned r = 0; r < 3; ++r)
++        for (unsigned w = 0; w < 6; ++w) {
++            char expected[64]; snprintf(expected, sizeof(expected), "%sPingFang%s-%s", hidden ? "." : "", regions[r], weights[w]);
++            CFStringRef name = CFStringCreateWithCString(NULL, expected, kCFStringEncodingUTF8);
++            if (!name || !CFSetContainsValue(seen, name)) { fprintf(stderr, "MISSING %s\n", expected); ++errors; }
++            if (name) CFRelease(name);
++        }
++    printf("CoreText: %u/%ld faces, 36 expected names, %u errors\n", good, (long)count, errors);
++    CFRelease(seen); CFRelease(list); return errors ? 1 : 0;
++}
+diff --git a/tools/tests/test_pingfang_aliases.py b/tools/tests/test_pingfang_aliases.py
+new file mode 100644
+--- /dev/null
++++ b/tools/tests/test_pingfang_aliases.py
+@@ -0,0 +1,184 @@
++#!/usr/bin/env python3
++"""Offline structural/FreeType gate; CoreText must also run font_alias_check on the phone.
++
++python3 tools/tests/test_pingfang_aliases.py --font /path/to/trimmed/PingFang.ttc
++Optional --legacy-module PATH checks migration from a171ab4's four malformed aliases.
++"""
++import argparse
++import ctypes
++import ctypes.util
++import hashlib
++import importlib.util
++from pathlib import Path
++import struct
++import tempfile
++import unittest
++
++
++def module(path, name):
++    spec = importlib.util.spec_from_file_location(name, path)
++    mod = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(mod)
++    return mod
++
++
++def parsed(data):
++    pool, fonts = {}, []
++    for version, records in mod.read_collection(data):
++        fonts.append((version, {t: pool.setdefault((p, n), data[p:p+n]) for t, p, n in records}))
++    return fonts
++
++
++def serialize(fonts):
++    return mod.write_collection([(v, list(t)) for v, t in fonts],
++                                {(i, tag): blob for i, (_, t) in enumerate(fonts) for tag, blob in t.items()})
++
++
++class Aliases(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.tmp = tempfile.TemporaryDirectory()
++        cls.src = Path(args.font)
++        cls.original = cls.src.read_bytes()
++        cls.source_hash = hashlib.sha256(cls.original).hexdigest()
++        cls.bases = parsed(cls.original)
++        if len(cls.bases) != 12:
++            raise ValueError('--font must be the trimmed 12-face PingFang collection')
++        cls.output = Path(cls.tmp.name) / 'complete.ttc'
++        mod.pingfang_aliases(str(cls.src), str(cls.output))
++        cls.data = cls.output.read_bytes()
++        cls.fonts = parsed(cls.data)
++        cls.names = {mod.postscript_name(t[b'name']): i for i, (_, t) in enumerate(cls.fonts)}
++
++    @classmethod
++    def tearDownClass(cls):
++        assert hashlib.sha256(cls.src.read_bytes()).hexdigest() == cls.source_hash
++        cls.tmp.cleanup()
++
++    def test_metadata_and_originals(self):
++        self.assertEqual(len(self.fonts), 36)
++        self.assertEqual(len(self.names), 36)
++        for i, base in enumerate(self.bases):
++            self.assertEqual(base, self.fonts[i])
++        for prefix in ('', '.'):
++            for region in ('SC', 'TC', 'HK'):
++                for style, (weight, source) in mod.PINGFANG_WEIGHTS.items():
++                    ps = prefix + 'PingFang' + region + '-' + style
++                    base_ps = prefix + 'PingFang' + region + '-' + source
++                    t = self.fonts[self.names[ps]][1]
++                    base = self.fonts[self.names[base_ps]][1]
++                    self.assertEqual(struct.unpack_from('>H', t[b'OS/2'], 4)[0], weight)
++                    self.assertEqual(struct.unpack_from('>H', t[b'OS/2'], 62)[0] & 0x261, 0)
++                    self.assertEqual(struct.unpack_from('>H', t[b'head'], 44)[0] & 3, 0)
++                    rows = mod.name_records(t[b'name'])
++                    before = {(p,e,l,n):v for p,e,l,n,v in mod.name_records(base[b'name'])}
++                    for p,e,l,n,text in rows:
++                        if n in (1,16): self.assertEqual(text, before[p,e,l,n])
++                        if n in (2,17): self.assertEqual(text, style)
++                        if n == 3: self.assertIn(ps, text); self.assertNotEqual(text, before[p,e,l,n])
++                        if n == 4: self.assertTrue(text.endswith(' ' + style))
++                        if n == 6: self.assertEqual(text, ps)
++        # Verify the large tables and every non-metadata table share actual file offsets.
++        directories = [{t:(p,n) for t,p,n in rr} for _,rr in mod.read_collection(self.data)]
++        self.assertEqual(len({r[b'CFF '] for r in directories}), 2)
++        for ps,i in self.names.items():
++            style = ps.rsplit('-',1)[1]
++            if style not in mod.PINGFANG_WEIGHTS: continue
++            base = self.names[ps.rsplit('-',1)[0] + '-' + mod.PINGFANG_WEIGHTS[style][1]]
++            for tag in directories[i]:
++                if tag not in (b'name',b'OS/2',b'head'):
++                    self.assertEqual(directories[i][tag], directories[base][tag])
++        checked = {}
++        for at in struct.unpack_from('>36I', self.data, 12):
++            count = struct.unpack_from('>H', self.data, at + 4)[0]
++            for j in range(count):
++                tag, declared, p, n = struct.unpack_from('>4sIII', self.data, at + 12 + 16*j)
++                if (p,n) not in checked:
++                    blob = self.data[p:p+n]
++                    if tag == b'head': blob = blob[:8] + b'\0'*4 + blob[12:]
++                    blob += b'\0' * (-len(blob) % 4)
++                    checked[p,n] = sum(word[0] for word in struct.iter_unpack('>I', blob)) & 0xffffffff
++                self.assertEqual(declared, checked[p,n])
++
++    def test_idempotence_and_existing_face(self):
++        mod.pingfang_aliases(str(self.output), str(self.output))
++        self.assertEqual(self.output.read_bytes(), self.data)
++        other = Path(self.tmp.name) / 'second.ttc'
++        mod.pingfang_aliases(str(self.output), str(other))
++        self.assertEqual(other.read_bytes(), self.data)
++        # A real, already-present Medium must remain byte-identical (do not rewrite its metadata).
++        fonts = list(self.bases)
++        native = dict(self.fonts[self.names['PingFangSC-Medium']][1])
++        os2 = bytearray(native[b'OS/2']); os2[8] ^= 1; native[b'OS/2'] = bytes(os2)
++        fonts.append((fonts[0][0], native))
++        partial = Path(self.tmp.name) / 'partial.ttc'; partial.write_bytes(serialize(fonts))
++        mod.pingfang_aliases(str(partial), str(partial))
++        self.assertEqual(parsed(partial.read_bytes())[12][1], native)
++
++    def test_duplicate_rejected_without_overwrite(self):
++        path = Path(self.tmp.name) / 'duplicate.ttc'; path.write_bytes(serialize(self.bases + [self.bases[0]]))
++        before = path.read_bytes()
++        with self.assertRaises(SystemExit): mod.pingfang_aliases(str(path), str(path))
++        self.assertEqual(path.read_bytes(), before)
++
++    def test_single_alias_cli(self):
++        path = Path(self.tmp.name) / 'single.ttc'
++        mod.alias(str(self.src), str(path), 'PingFangSC-Regular', 'PingFangSC-Medium')
++        fonts = parsed(path.read_bytes())
++        self.assertEqual(len(fonts), 13)
++        self.assertEqual(fonts[-1][1][b'CFF '], self.fonts[self.names['PingFangSC-Semibold']][1][b'CFF '])
++        before = path.read_bytes()
++        mod.alias(str(path), str(path), 'PingFangSC-Regular', 'PingFangSC-Medium')
++        self.assertEqual(path.read_bytes(), before)
++
++    def test_a171ab4_migration(self):
++        if not args.legacy_module:
++            self.skipTest('supply --legacy-module to validate a171ab4 migration')
++        old = module(args.legacy_module, 'old_font_trim')
++        fonts = list(self.bases)
++        base = self.fonts[self.names['PingFangSC-Regular']][1]
++        for style in mod.PINGFANG_WEIGHTS:
++            table = dict(base)
++            table[b'name'] = old.rename_face(base[b'name'], 'PingFang SC', style,
++                                             'PingFang SC ' + style, 'PingFangSC-' + style)
++            fonts.append((fonts[0][0], table))
++        path = Path(self.tmp.name) / 'legacy.ttc'; path.write_bytes(serialize(fonts))
++        mod.pingfang_aliases(str(path), str(path))
++        result = parsed(path.read_bytes())
++        self.assertEqual(len(result), 36)
++        names = {mod.postscript_name(t[b'name']):t for _,t in result}
++        for style in mod.PINGFANG_WEIGHTS:
++            self.assertEqual(names['PingFangSC-'+style], self.fonts[self.names['PingFangSC-'+style]][1])
++        before = path.read_bytes(); mod.pingfang_aliases(str(path), str(path))
++        self.assertEqual(path.read_bytes(), before)
++
++    def test_freetype_names_and_raster(self):
++        f = ctypes.CDLL(ctypes.util.find_library('freetype')); P = ctypes.c_void_p
++        f.FT_Init_FreeType.argtypes = [ctypes.POINTER(P)]
++        f.FT_New_Memory_Face.argtypes = [P,P,ctypes.c_long,ctypes.c_long,ctypes.POINTER(P)]
++        f.FT_Get_Postscript_Name.argtypes = [P]; f.FT_Get_Postscript_Name.restype = ctypes.c_char_p
++        f.FT_Get_Char_Index.argtypes = [P,ctypes.c_ulong]; f.FT_Get_Char_Index.restype = ctypes.c_uint
++        f.FT_Set_Pixel_Sizes.argtypes = [P,ctypes.c_uint,ctypes.c_uint]
++        f.FT_Load_Char.argtypes = [P,ctypes.c_ulong,ctypes.c_int32]
++        f.FT_Done_Face.argtypes = [P]; f.FT_Done_FreeType.argtypes = [P]
++        lib = P(); self.assertEqual(f.FT_Init_FreeType(ctypes.byref(lib)), 0)
++        blob = ctypes.create_string_buffer(self.data)
++        for i,(_,table) in enumerate(self.fonts):
++            face = P(); self.assertEqual(f.FT_New_Memory_Face(lib,blob,len(self.data),i,ctypes.byref(face)), 0)
++            self.assertEqual(f.FT_Get_Postscript_Name(face).decode(), mod.postscript_name(table[b'name']))
++            self.assertEqual(f.FT_Set_Pixel_Sizes(face,0,51), 0)
++            for c in '中文测试':
++                self.assertNotEqual(f.FT_Get_Char_Index(face,ord(c)), 0)
++                self.assertEqual(f.FT_Load_Char(face,ord(c),4), 0)
++            f.FT_Done_Face(face)
++        f.FT_Done_FreeType(lib)
++
++
++if __name__ == '__main__':
++    ap = argparse.ArgumentParser(description=__doc__)
++    ap.add_argument('--font', required=True)
++    ap.add_argument('--module', default=str(Path(__file__).resolve().parents[1] / 'font_trim.py'))
++    ap.add_argument('--legacy-module')
++    args, rest = ap.parse_known_args()
++    mod = module(args.module, 'font_trim_under_test')
++    unittest.main(argv=[__file__] + rest)

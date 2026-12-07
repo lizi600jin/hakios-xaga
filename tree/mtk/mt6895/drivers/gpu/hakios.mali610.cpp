@@ -21,6 +21,7 @@
 #include <machine/machine_routines.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
+#include <sys/proc.h>
 
 #include "MiniIOSurface.h"
 
@@ -30,7 +31,8 @@
  * OVL0/1, DSI0), and reading one of them is how the scanout layout gets worked
  * out without a kernel build per register.
  */
-extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+#include <vm/memory_types.h> /* VM_WIMG_IO */
+extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
 extern "C" void ml_io_unmap(vm_offset_t address, vm_size_t size);
 
 extern "C" {
@@ -104,6 +106,7 @@ bool hakios_mali610_query_csif_info(struct mali610_csif_info *out);
 bool hakios_mali610_query_timestamp_info(struct mali610_timestamp_info *inout);
 void hakios_mali610_flush_dcache(void *kva, size_t size);
 void hakios_mali610_report_fault(const char *why);
+void hakios_mali610_ledger(const char *, const void *, int, uint32_t, uint32_t, uint32_t, int);
 int hakios_mali610_vm_create(uint64_t *inout_user_va_range, uint32_t *out_vm_id);
 int hakios_mali610_vm_destroy(uint32_t vm_id);
 int hakios_mali610_vm_get_state(uint32_t vm_id, uint32_t *out_state);
@@ -120,8 +123,18 @@ int hakios_mali610_group_get_state(uint32_t hw_group, uint32_t *out_state,
     uint32_t *out_fatal_queues);
 int hakios_mali610_queue_submit(uint32_t hw_group, uint32_t queue_idx,
     uint64_t stream_addr, uint32_t stream_size, uint32_t latest_flush, uint64_t *out_seq);
+int hakios_mali610_queue_submit_tl(uint32_t hw_group, uint32_t queue_idx,
+    uint64_t stream_addr, uint32_t stream_size, uint32_t latest_flush,
+    uint64_t *out_seq, struct mali_fence_timeline **out_tl);
 int hakios_mali610_queue_poll(uint32_t hw_group, uint32_t queue_idx,
     uint64_t target_seq, bool *out_done);
+void hakios_mali610_timeline_retain(struct mali_fence_timeline *tl);
+void hakios_mali610_timeline_release(struct mali_fence_timeline *tl);
+uint64_t hakios_mali610_timeline_epoch(const struct mali_fence_timeline *tl);
+int hakios_mali610_timeline_poll_status(struct mali_fence_timeline *tl, uint64_t expected_epoch,
+    uint32_t queue_idx, uint64_t target_seq);
+int hakios_mali610_timeline_query_terminal_status(struct mali_fence_timeline *tl,
+    uint64_t expected_epoch, uint32_t queue_idx, uint64_t target_seq);
 void hakios_mali610_group_mark_timedout(uint32_t hw_group);
 
 void HakiosMali610Start(void);
@@ -178,6 +191,7 @@ enum {
 	 * returns.
 	 */
 	kHakiosMmio                    = 0x80,
+	kHakiosBoCreateHost            = 0x81,
 
 	kDrmSyncobjCreate               = 0xbf,
 	kDrmSyncobjDestroy              = 0xc0,
@@ -482,6 +496,14 @@ struct hakios_mmio {
 	uint32_t write;         /* 0: read; 1: write, and read back */
 };
 
+struct hakios_bo_create_host {
+	uint64_t addr;          /* user virtual address, 4 KiB aligned */
+	uint64_t size;          /* byte length, non-zero, 4 KiB aligned */
+	uint32_t handle;        /* out: BO handle (1..PANTHOR_MAX_BOS) */
+	uint32_t pad;           /* must be 0 */
+};
+static_assert(sizeof(struct hakios_bo_create_host) == 24, "hakios_bo_create_host size");
+
 static_assert(sizeof(struct mali610_gpu_info) == 112, "drm_panthor_gpu_info size");
 static_assert(sizeof(struct mali610_csif_info) == 24, "drm_panthor_csif_info size");
 static_assert(sizeof(struct mali610_timestamp_info) == 56, "drm_panthor_timestamp_info size");
@@ -511,8 +533,13 @@ static_assert(sizeof(struct drm_syncobj_timeline_wait) == 48, "drm_syncobj_timel
 #define PANTHOR_MAX_WAIT_HANDLES        64u
 #define PANTHOR_WAIT_CAP_NS             (5ull * NSEC_PER_SEC)
 
+struct panthor_bo_ref;
+struct panthor_binding;
+
 struct panthor_bo {
+	struct panthor_bo_ref *backing;
 	IOMemoryDescriptor *memory;
+	IOMemoryMap *cpuMap;
 	void *kva;
 	MiniIOSurface *surface;
 	uint64_t size;
@@ -521,15 +548,32 @@ struct panthor_bo {
 	uint32_t last_clean_seed;
 	bool seed_valid;
 	bool imported;
+	bool prepared;
+	bool host_import;
 };
 
+/* Stable backing ownership is separate from a reusable userspace handle slot.
+ * All refcounts/binding lists are under gPanthorLock; final IOKit releases are not. */
+struct panthor_bo_ref {
+ uint32_t refs;
+ struct panthor_bo value;
+ struct panthor_bo_ref *next;
+};
+struct panthor_binding {
+ uint64_t va, size;
+ struct panthor_bo_ref *backing;
+ struct panthor_binding *next;
+};
 struct panthor_client_vm {
 	bool active;
+	bool closing;
 	uint32_t vm_id;
 	uint64_t user_va_range;
+	struct panthor_binding *bindings;
 };
 
 struct panthor_heap_chunk {
+	uint32_t vm_id;
 	struct panthor_heap_chunk *next;
 	IOBufferMemoryDescriptor *mem;
 	uint64_t gpu_va;
@@ -607,20 +651,37 @@ panthor_now_ns(void)
 	return ns;
 }
 
+enum {
+	kMaliPollPending   = 0,
+	kMaliPollComplete  = 1,
+	kMaliPollCancelled = 2,
+	kMaliPollError     = 3,
+};
+
+void
+hakios_mali_surface_release_fences(MiniIOSurface *surface)
+{
+	if (surface == NULL) {
+		return;
+	}
+	/* Called from MiniIOSurface::free() when holders == 0 (unreachable): no lock needed. */
+	for (uint32_t s = 0; s < MINISURF_MALI_SLOTS; s++) {
+		for (uint32_t q = 0; q < MINISURF_MALI_QUEUES; q++) {
+			struct mali_fence_timeline *tl = surface->maliPending[s][q].timeline;
+			surface->maliPending[s][q].timeline = NULL;
+			surface->maliPending[s][q].epoch = 0ull;
+			surface->maliPending[s][q].target_seq = 0ull;
+			if (tl != NULL) {
+				hakios_mali610_timeline_release(tl);
+			}
+		}
+	}
+}
+
 bool
 hakios_mali_surface_drawn(MiniIOSurface *surface, uint64_t milliseconds)
 {
-	if (surface == NULL) {
-		return true;
-	}
-	uint64_t packed = __atomic_load_n(&surface->maliSeq, __ATOMIC_ACQUIRE);
-	if (packed == 0ull || !hakios_mali610_ready()) {
-		return true;
-	}
-	uint32_t hw_group = (uint32_t)(packed >> 56);
-	uint32_t queue_idx = (uint32_t)((packed >> 48) & 0xffu);
-	uint64_t target_seq = packed & 0x0000ffffffffffffull;
-	if (hw_group == 0u || target_seq == 0ull) {
+	if (surface == NULL || gPanthorLock == NULL) {
 		return true;
 	}
 
@@ -632,34 +693,166 @@ hakios_mali_surface_drawn(MiniIOSurface *surface, uint64_t milliseconds)
 	uint64_t deadline_ns = start_ns + budget_ns;
 
 	for (;;) {
-		bool done = false;
-		int perr = hakios_mali610_queue_poll(hw_group, queue_idx, target_seq, &done);
-		if (perr == EINVAL) {
-			done = true;
-		} else if (perr != 0) {
+		struct {
+			struct mali_fence_timeline *tl;
+			uint64_t epoch;
+			uint64_t target_seq;
+			uint32_t slot;
+			uint32_t queue;
+			bool done;
+		} snap[MINISURF_MALI_SLOTS * MINISURF_MALI_QUEUES];
+		uint32_t snap_count = 0u;
+		uint64_t snap_ver = 0ull;
+		bool content_err = false;
+
+		IOLockLock(gPanthorLock);
+		content_err = surface->maliContentError;
+		snap_ver = surface->maliFenceVersion;
+		if (!content_err) {
+			for (uint32_t s = 0; s < MINISURF_MALI_SLOTS; s++) {
+				for (uint32_t q = 0; q < MINISURF_MALI_QUEUES; q++) {
+					struct minisurf_mali_pending *p = &surface->maliPending[s][q];
+					if (p->timeline != NULL && p->target_seq != 0ull) {
+						hakios_mali610_timeline_retain(p->timeline);
+						snap[snap_count].tl = p->timeline;
+						snap[snap_count].epoch = p->epoch;
+						snap[snap_count].target_seq = p->target_seq;
+						snap[snap_count].slot = s;
+						snap[snap_count].queue = q;
+						snap[snap_count].done = false;
+						snap_count++;
+					}
+				}
+			}
+		}
+		IOLockUnlock(gPanthorLock);
+
+		if (content_err) {
 			return false;
 		}
-		if (done) {
+		if (snap_count == 0u) {
+			return true;
+		}
+
+		bool failed = false;
+		bool timed_out = false;
+		for (;;) {
+			bool any_pending = false;
+			for (uint32_t i = 0; i < snap_count; i++) {
+				if (snap[i].done) {
+					continue;
+				}
+				int st = hakios_mali610_timeline_poll_status(
+				    snap[i].tl, snap[i].epoch, snap[i].queue, snap[i].target_seq);
+				if (st == kMaliPollComplete) {
+					snap[i].done = true;
+				} else if (st == kMaliPollPending) {
+					any_pending = true;
+				} else {
+					failed = true;
+					break;
+				}
+			}
+			if (failed || !any_pending) {
+				break;
+			}
+			if (panthor_now_ns() >= deadline_ns) {
+				timed_out = true;
+				break;
+			}
+			delay(25);
+		}
+
+		if (failed || timed_out) {
+			struct mali_fence_timeline *drop[MINISURF_MALI_SLOTS * MINISURF_MALI_QUEUES];
+			uint32_t drop_count = 0u;
+			if (failed) {
+				IOLockLock(gPanthorLock);
+				surface->maliContentError = true;
+				for (uint32_t i = 0; i < snap_count; i++) {
+					if (snap[i].done) {
+						struct minisurf_mali_pending *p =
+						    &surface->maliPending[snap[i].slot][snap[i].queue];
+						if (p->timeline == snap[i].tl &&
+						    p->epoch == snap[i].epoch &&
+						    p->target_seq == snap[i].target_seq) {
+							drop[drop_count++] = p->timeline;
+							p->timeline = NULL;
+							p->epoch = 0ull;
+							p->target_seq = 0ull;
+						}
+					}
+				}
+				IOLockUnlock(gPanthorLock);
+			}
+			for (uint32_t i = 0; i < drop_count; i++) {
+				hakios_mali610_timeline_release(drop[i]);
+			}
+			for (uint32_t i = 0; i < snap_count; i++) {
+				hakios_mali610_timeline_release(snap[i].tl);
+			}
+			return false;
+		}
+
+		struct mali_fence_timeline *retired[MINISURF_MALI_SLOTS * MINISURF_MALI_QUEUES];
+		uint32_t retired_count = 0u;
+		bool stable_ok = false;
+
+		IOLockLock(gPanthorLock);
+		for (uint32_t i = 0; i < snap_count; i++) {
+			struct minisurf_mali_pending *p =
+			    &surface->maliPending[snap[i].slot][snap[i].queue];
+			if (p->timeline == snap[i].tl &&
+			    p->epoch == snap[i].epoch &&
+			    p->target_seq == snap[i].target_seq) {
+				retired[retired_count++] = p->timeline;
+				p->timeline = NULL;
+				p->epoch = 0ull;
+				p->target_seq = 0ull;
+			}
+		}
+		if (!surface->maliContentError && surface->maliFenceVersion == snap_ver) {
 			if (surface->kpixels != NULL && surface->info.allocSize != 0u) {
 				hakios_mali610_flush_dcache(surface->kpixels,
 				    (size_t)round_page_64(surface->info.allocSize));
 			}
-			uint64_t expected = packed;
-			(void)__atomic_compare_exchange_n(&surface->maliSeq, &expected, 0ull,
-			    false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+			stable_ok = true;
+		}
+		bool retry_err = surface->maliContentError;
+		IOLockUnlock(gPanthorLock);
+
+		for (uint32_t i = 0; i < retired_count; i++) {
+			hakios_mali610_timeline_release(retired[i]);
+		}
+		for (uint32_t i = 0; i < snap_count; i++) {
+			hakios_mali610_timeline_release(snap[i].tl);
+		}
+		if (stable_ok) {
 			return true;
 		}
-		if (!hakios_mali610_ready()) {
-			return true;
-		}
-		if (panthor_now_ns() >= deadline_ns) {
+		if (retry_err || panthor_now_ns() >= deadline_ns) {
 			return false;
 		}
-		delay(25);
 	}
 }
 
 /* Must be called with gPanthorLock held; internally calls VM helpers (gMaliApiLock). */
+
+static struct panthor_heap_chunk *gOrphanChunks;
+static void
+panthor_failed_chunk_locked(uint32_t vm_id, struct panthor_heap_chunk *chunk, uint64_t size)
+{
+ if (hakios_mali610_vm_unmap(vm_id, chunk->gpu_va, size) != 0) {
+  chunk->vm_id = vm_id;
+  chunk->next = gOrphanChunks;
+  gOrphanChunks = chunk;
+  return;
+ }
+ hakios_mali610_vm_free_kernel_va(vm_id, chunk->gpu_va, size);
+ chunk->mem->release();
+ IODelete(chunk, struct panthor_heap_chunk, 1);
+}
+
 static bool
 panthor_alloc_heap_chunk_locked(uint32_t vm_id, uint32_t chunk_size,
     struct panthor_heap_chunk **out_chunk)
@@ -699,25 +892,13 @@ panthor_alloc_heap_chunk_locked(uint32_t vm_id, uint32_t chunk_size,
 			pas[p] = (uint64_t)cmem->getPhysicalSegment(
 			    (IOByteCount)((done_4k + p) << 12), &slen, kIOMemoryMapperNone);
 			if (pas[p] == 0ull) {
-				if (done_4k > 0u) {
-					(void)hakios_mali610_vm_unmap(vm_id, cva,
-					    (uint64_t)done_4k << 12);
-				}
-				hakios_mali610_vm_free_kernel_va(vm_id, cva, chunk_size);
-				cmem->release();
-				IODelete(chunk, struct panthor_heap_chunk, 1);
+				panthor_failed_chunk_locked(vm_id, chunk, chunk_size);
 				return false;
 			}
 		}
 		if (hakios_mali610_vm_map_pas(vm_id, cva + ((uint64_t)done_4k << 12),
 		    pas, batch, DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC) != 0) {
-			if (done_4k > 0u) {
-				(void)hakios_mali610_vm_unmap(vm_id, cva,
-				    (uint64_t)done_4k << 12);
-			}
-			hakios_mali610_vm_free_kernel_va(vm_id, cva, chunk_size);
-			cmem->release();
-			IODelete(chunk, struct panthor_heap_chunk, 1);
+			panthor_failed_chunk_locked(vm_id, chunk, chunk_size);
 			return false;
 		}
 		done_4k += batch;
@@ -893,6 +1074,11 @@ class HakiosMali610UserClient : public IOUserClient
 {
 	OSDeclareDefaultStructors(HakiosMali610UserClient);
 
+	task_t                          fTask;
+ int fPid;
+ bool fClosing, fOnQuarantine;
+ HakiosMali610UserClient *fQuarantineNext;
+ struct panthor_bo_ref *fRetiredBos;
 	struct panthor_bo *             fBos;
 	uint32_t                        fNextBo;
 	struct panthor_client_vm        fVms[PANTHOR_MAX_CLIENT_VMS];
@@ -908,11 +1094,20 @@ class HakiosMali610UserClient : public IOUserClient
 	uint64_t                        fUserMmioOffset;
 
 	struct panthor_bo *bo(uint32_t handle);
-	void freeBoLocked(struct panthor_bo *b);
-	void flushImportedSurfacesPreSubmitLocked(void);
-	void tagImportedSurfacesPostSubmitLocked(uint32_t hw_group, uint32_t queue_idx,
-	    uint64_t gpu_seq);
-	void completeSurfacesForFenceLocked(struct panthor_sync_fence fence);
+	void detachBoLocked(struct panthor_bo *b, struct panthor_bo *retired);
+ struct panthor_bo_ref *backingLocked(struct panthor_bo *b);
+ void putBackingLocked(struct panthor_bo_ref *b);
+ IOReturn mapBindingLocked(struct panthor_client_vm *vm, struct panthor_bo *b,
+     uint64_t va, uint64_t size, uint64_t offset, uint32_t flags);
+ IOReturn unmapBindingsLocked(struct panthor_client_vm *vm, uint64_t va, uint64_t size);
+ bool teardownLocked(void);
+ void ledger(const char *event, uint32_t vm, uint32_t group, uint32_t hw, int error);
+	void flushImportedSurfacesPreSubmitLocked(struct panthor_client_vm *vm);
+	void tagImportedSurfacesPostSubmitLocked(struct panthor_client_vm *vm,
+	    uint32_t hw_group, uint32_t queue_idx, uint64_t gpu_seq,
+	    struct mali_fence_timeline *tl,
+	    struct mali_fence_timeline **deferred_tls, uint32_t *deferred_count,
+	    uint32_t deferred_cap);
 	struct panthor_client_vm *findClientVmLocked(uint32_t vm_id);
 	struct panthor_syncobj *syncobjLocked(uint32_t handle);
 	void recordTimelineFenceLocked(struct panthor_syncobj *so, uint64_t point,
@@ -930,6 +1125,7 @@ class HakiosMali610UserClient : public IOUserClient
 	IOReturn vmBind(struct drm_panthor_vm_bind *req);
 	IOReturn vmGetState(struct drm_panthor_vm_get_state *req);
 	IOReturn boCreate(struct drm_panthor_bo_create *req);
+	IOReturn boCreateHost(struct hakios_bo_create_host *req);
 	IOReturn boMmapOffset(struct drm_panthor_bo_mmap_offset *req);
 	IOReturn boSync(struct drm_panthor_bo_sync *req);
 	IOReturn boQueryInfo(struct drm_panthor_bo_query_info *req);
@@ -939,7 +1135,7 @@ class HakiosMali610UserClient : public IOUserClient
 	IOReturn groupGetState(struct drm_panthor_group_get_state *req);
 	IOReturn tilerHeapCreate(struct drm_panthor_tiler_heap_create *req);
 	IOReturn tilerHeapDestroy(struct drm_panthor_tiler_heap_destroy *req);
-	void freeHeapLocked(struct panthor_tiler_heap *h);
+	bool freeHeapLocked(struct panthor_tiler_heap *h, bool vm_retired = false);
 	IOReturn surfaceBuffer(struct hakios_surface *req);
 
 	IOReturn syncobjCreate(struct drm_syncobj_create *req);
@@ -951,6 +1147,12 @@ class HakiosMali610UserClient : public IOUserClient
 	IOReturn syncobjTransfer(struct drm_syncobj_transfer *req);
 
 public:
+ void drainRetiredBos(void);
+ void drainClosedHandles(void);
+ static void reapQuarantine(void);
+ static HakiosMali610UserClient *quarantinedClients;
+ virtual bool initWithTask(task_t owningTask, void *securityToken, UInt32 type,
+	    OSDictionary *properties) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
@@ -962,10 +1164,24 @@ public:
 };
 
 OSDefineMetaClassAndStructors(HakiosMali610UserClient, IOUserClient);
+HakiosMali610UserClient *HakiosMali610UserClient::quarantinedClients;
+
+bool
+HakiosMali610UserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type,
+    OSDictionary *properties)
+{
+	if (!IOUserClient::initWithTask(owningTask, securityToken, type, properties)) {
+		return false;
+	}
+	fTask = owningTask;
+	fPid = proc_selfpid();
+	return true;
+}
 
 bool
 HakiosMali610UserClient::start(IOService *provider)
 {
+	reapQuarantine();
 	if (!hakios_mali610_ready() || !IOUserClient::start(provider)) {
 		return false;
 	}
@@ -1008,7 +1224,7 @@ HakiosMali610UserClient::bo(uint32_t handle)
 }
 
 void
-HakiosMali610UserClient::freeBoLocked(struct panthor_bo *b)
+HakiosMali610UserClient::detachBoLocked(struct panthor_bo *b, struct panthor_bo *retired)
 {
 	if (b->imported && fBos != NULL) {
 		uint32_t handle = (uint32_t)(b - fBos) + 1u;
@@ -1019,7 +1235,26 @@ HakiosMali610UserClient::freeBoLocked(struct panthor_bo *b)
 			}
 		}
 	}
+	/* Transfer ownership before making the handle reusable. Never release through
+	 * b after unlocking: another thread can already have filled that slot. */
+	if (b->backing) putBackingLocked(b->backing);
+	else *retired = *b;
+	memset(b, 0, sizeof(*b));
+}
+
+/* No gPanthorLock: complete() may fault, acquire VM locks and unwind a UPL;
+ * descriptor/surface destruction can enter IOKit and IOSurface locks as well. */
+static void
+releaseRetiredBo(struct panthor_bo *b)
+{
+	if (b->cpuMap != NULL) {
+		b->cpuMap->release();
+		b->cpuMap = NULL;
+	}
 	if (b->memory != NULL) {
+		if (b->prepared) {
+			(void)b->memory->complete(kIODirectionInOut);
+		}
 		b->memory->release();
 	}
 	if (b->surface != NULL) {
@@ -1028,96 +1263,350 @@ HakiosMali610UserClient::freeBoLocked(struct panthor_bo *b)
 	memset(b, 0, sizeof(*b));
 }
 
-void
-HakiosMali610UserClient::flushImportedSurfacesPreSubmitLocked(void)
+
+struct panthor_bo_ref *
+HakiosMali610UserClient::backingLocked(struct panthor_bo *b)
 {
-	if (!fSurfaceBoOverflow) {
-		for (uint32_t i = 0; i < fSurfaceBoCount; i++) {
-			struct panthor_bo *b = bo(fSurfaceBoHandles[i]);
-			if (b != NULL && b->imported && b->surface != NULL && b->kva != NULL) {
-				if (b->seed_valid && b->surface->kbase != NULL &&
-				    b->surface->shared()->seed == b->last_clean_seed) {
-					continue;
-				}
-				hakios_mali610_flush_dcache(b->kva, (size_t)b->size);
-				if (b->surface->kbase != NULL) {
-					b->last_clean_seed = b->surface->shared()->seed;
-					b->seed_valid = true;
-				}
-			}
-		}
+ if (!b->backing) {
+  struct panthor_bo_ref *r = IONewZero(struct panthor_bo_ref, 1);
+  if (!r) return NULL;
+  r->refs = 1; /* The current handle transfers its ownership, no second prepare. */
+  r->value = *b;
+  r->value.backing = NULL;
+  b->backing = r;
+ }
+ return b->backing;
+}
+
+void
+HakiosMali610UserClient::putBackingLocked(struct panthor_bo_ref *b)
+{
+ assert(b->refs != 0);
+ if (--b->refs == 0) {
+  b->next = fRetiredBos;
+  fRetiredBos = b;
+ }
+}
+
+void
+HakiosMali610UserClient::drainRetiredBos(void)
+{
+ for (;;) {
+  IOLockLock(gPanthorLock);
+  struct panthor_bo_ref *b = fRetiredBos;
+  if (b) fRetiredBos = b->next;
+  IOLockUnlock(gPanthorLock);
+  if (!b) break;
+  releaseRetiredBo(&b->value);
+  IODelete(b, struct panthor_bo_ref, 1);
+ }
+}
+
+void
+HakiosMali610UserClient::drainClosedHandles(void)
+{
+ for (uint32_t i = 0; fBos && i < PANTHOR_MAX_BOS; ++i) {
+  struct panthor_bo retired = {};
+  IOLockLock(gPanthorLock);
+  if (fBos[i].memory) detachBoLocked(&fBos[i], &retired);
+  IOLockUnlock(gPanthorLock);
+  releaseRetiredBo(&retired);
+ }
+ drainRetiredBos();
+}
+
+void
+HakiosMali610UserClient::ledger(const char *event, uint32_t vm, uint32_t group,
+    uint32_t hw, int error)
+{
+ hakios_mali610_ledger(event, this, fPid, vm, group, hw, error);
+}
+
+IOReturn
+HakiosMali610UserClient::mapBindingLocked(struct panthor_client_vm *vm,
+    struct panthor_bo *b, uint64_t va, uint64_t size, uint64_t offset, uint32_t flags)
+{
+ if (vm->closing) return kIOReturnNotReady;
+ for (struct panthor_binding *n = vm->bindings; n; n = n->next) {
+  if (va < n->va + n->size && n->va < va + size) return kIOReturnBusy;
+ }
+ struct panthor_binding *n = IONewZero(struct panthor_binding, 1);
+ if (!n) return kIOReturnNoMemory;
+ struct panthor_bo_ref *owner = backingLocked(b);
+ if (!owner) { IODelete(n, struct panthor_binding, 1); return kIOReturnNoMemory; }
+ n->va = va; n->size = size; n->backing = owner;
+ owner->refs++; /* Pin before the very first PTE can become visible. */
+ n->next = vm->bindings; vm->bindings = n;
+ uint64_t done = 0;
+ int err = 0;
+ while (done < size) {
+  uint64_t pas[64];
+  uint32_t count = (uint32_t)(((size - done) >> 12) > 64 ? 64 : ((size - done) >> 12));
+  for (uint32_t i = 0; i < count; ++i) {
+   IOByteCount bytes = 0;
+   pas[i] = owner->value.memory->getPhysicalSegment(offset + done + ((uint64_t)i << 12),
+       &bytes, kIOMemoryMapperNone);
+   if (!pas[i] || (pas[i] & 0xfff) || bytes < 0x1000) { err = EFAULT; break; }
+  }
+  if (err) break;
+  err = hakios_mali610_vm_map_pas(vm->vm_id, va + done, pas, count, flags);
+  if (err) break;
+  done += (uint64_t)count << 12;
+ }
+ if (err) {
+  /* A failing map may already have installed some entries of its last batch. */
+  if (hakios_mali610_vm_unmap(vm->vm_id, va, size) == 0) {
+   vm->bindings = n->next;
+   putBackingLocked(owner);
+   IODelete(n, struct panthor_binding, 1);
+  } else {
+   vm->closing = true; /* Keep the entire attempted range pinned until AS teardown. */
+  }
+  return panthor_errno_to_ior(err);
+ }
+ return kIOReturnSuccess;
+}
+
+IOReturn
+HakiosMali610UserClient::unmapBindingsLocked(struct panthor_client_vm *vm,
+    uint64_t va, uint64_t size)
+{
+ if (vm->closing) return kIOReturnNotReady;
+ uint64_t end = va + size;
+ struct panthor_binding *split = NULL;
+ /* At most one interval can contain both ends; allocate before touching PTEs. */
+ for (struct panthor_binding *n = vm->bindings; n; n = n->next) {
+  if (n->va < va && end < n->va + n->size) {
+   split = IONewZero(struct panthor_binding, 1);
+   if (!split) return kIOReturnNoMemory;
+   break;
+  }
+ }
+ int err = hakios_mali610_vm_unmap(vm->vm_id, va, size);
+ if (err) {
+  if (split) IODelete(split, struct panthor_binding, 1);
+  vm->closing = true;
+  return panthor_errno_to_ior(err); /* No release before confirmed TLB/cache flush. */
+ }
+ struct panthor_binding **link = &vm->bindings;
+ while (*link) {
+  struct panthor_binding *n = *link;
+  uint64_t hi = n->va + n->size;
+  if (end <= n->va || hi <= va) { link = &n->next; continue; }
+  if (va <= n->va && hi <= end) {
+   *link = n->next;
+   putBackingLocked(n->backing);
+   IODelete(n, struct panthor_binding, 1);
+   continue;
+  }
+  if (n->va < va && end < hi) {
+   assert(split != NULL);
+   split->va = end; split->size = hi - end; split->backing = n->backing;
+   split->backing->refs++; split->next = n->next;
+   n->size = va - n->va; n->next = split; split = NULL;
+   break;
+  }
+  if (va <= n->va) { n->va = end; n->size = hi - end; }
+  else n->size = va - n->va;
+  link = &n->next;
+ }
+ if (split) IODelete(split, struct panthor_binding, 1);
+ return kIOReturnSuccess;
+}
+
+static void
+flushOneSurfaceBackingLocked(struct panthor_bo *meta)
+{
+	if (meta == NULL || !meta->imported || meta->surface == NULL || meta->kva == NULL) {
 		return;
 	}
-	for (uint32_t i = 0; fBos != NULL && i < PANTHOR_MAX_BOS; i++) {
-		struct panthor_bo *b = &fBos[i];
-		if (b->memory != NULL && b->imported && b->surface != NULL && b->kva != NULL) {
-			if (b->seed_valid && b->surface->kbase != NULL &&
-			    b->surface->shared()->seed == b->last_clean_seed) {
+	if (meta->seed_valid && meta->surface->kbase != NULL &&
+	    meta->surface->shared()->seed == meta->last_clean_seed) {
+		return;
+	}
+	hakios_mali610_flush_dcache(meta->kva, (size_t)meta->size);
+	if (meta->surface->kbase != NULL) {
+		meta->last_clean_seed = meta->surface->shared()->seed;
+		meta->seed_valid = true;
+	}
+}
+
+void
+HakiosMali610UserClient::flushImportedSurfacesPreSubmitLocked(struct panthor_client_vm *vm)
+{
+	MiniIOSurface *seen[64];
+	uint32_t seen_count = 0u;
+
+	if (vm != NULL) {
+		for (struct panthor_binding *n = vm->bindings; n != NULL; n = n->next) {
+			if (n->backing == NULL) {
 				continue;
 			}
-			hakios_mali610_flush_dcache(b->kva, (size_t)b->size);
-			if (b->surface->kbase != NULL) {
-				b->last_clean_seed = b->surface->shared()->seed;
-				b->seed_valid = true;
+			struct panthor_bo *meta = &n->backing->value;
+			if (!meta->imported || meta->surface == NULL) {
+				continue;
 			}
-		}
-	}
-}
-
-void
-HakiosMali610UserClient::tagImportedSurfacesPostSubmitLocked(uint32_t hw_group,
-    uint32_t queue_idx, uint64_t gpu_seq)
-{
-	uint64_t packed = panthor_pack_surface_seq(hw_group, queue_idx, gpu_seq);
-	if (packed == 0ull) {
-		return;
-	}
-	if (!fSurfaceBoOverflow) {
-		for (uint32_t i = 0; i < fSurfaceBoCount; i++) {
-			struct panthor_bo *b = bo(fSurfaceBoHandles[i]);
-			if (b != NULL && b->imported && b->surface != NULL) {
-				__atomic_store_n(&b->surface->maliSeq, packed, __ATOMIC_RELEASE);
+			bool dup = false;
+			for (uint32_t i = 0; i < seen_count; i++) {
+				if (seen[i] == meta->surface) {
+					dup = true;
+					break;
+				}
 			}
+			if (dup) {
+				continue;
+			}
+			if (seen_count < 64u) {
+				seen[seen_count++] = meta->surface;
+			}
+			flushOneSurfaceBackingLocked(meta);
 		}
-		return;
 	}
-	for (uint32_t i = 0; fBos != NULL && i < PANTHOR_MAX_BOS; i++) {
-		struct panthor_bo *b = &fBos[i];
-		if (b->memory != NULL && b->imported && b->surface != NULL) {
-			__atomic_store_n(&b->surface->maliSeq, packed, __ATOMIC_RELEASE);
-		}
-	}
-}
 
-void
-HakiosMali610UserClient::completeSurfacesForFenceLocked(struct panthor_sync_fence fence)
-{
-	if (fence.hw_group == 0u || fence.target_seq == 0ull) {
-		return;
-	}
 	uint32_t limit = fSurfaceBoOverflow ? PANTHOR_MAX_BOS : fSurfaceBoCount;
 	for (uint32_t i = 0; i < limit; i++) {
 		struct panthor_bo *b = fSurfaceBoOverflow
 		    ? (fBos != NULL && fBos[i].memory != NULL ? &fBos[i] : NULL)
 		    : bo(fSurfaceBoHandles[i]);
-		if (b == NULL || !b->imported || b->surface == NULL) {
+		if (b == NULL) {
 			continue;
 		}
-		uint64_t cur = __atomic_load_n(&b->surface->maliSeq, __ATOMIC_ACQUIRE);
-		if (cur == 0ull) {
+		struct panthor_bo *meta = b->backing != NULL ? &b->backing->value : b;
+		if (!meta->imported || meta->surface == NULL) {
 			continue;
 		}
-		uint32_t s_grp = (uint32_t)(cur >> 56);
-		uint32_t s_q = (uint32_t)((cur >> 48) & 0xffu);
-		uint64_t s_seq = cur & 0x0000ffffffffffffull;
-		if (s_grp == fence.hw_group && s_q == fence.queue_idx &&
-		    s_seq <= fence.target_seq) {
-			if (b->kva != NULL) {
-				hakios_mali610_flush_dcache(b->kva, (size_t)b->size);
+		bool dup = false;
+		for (uint32_t k = 0; k < seen_count; k++) {
+			if (seen[k] == meta->surface) {
+				dup = true;
+				break;
 			}
-			(void)__atomic_compare_exchange_n(&b->surface->maliSeq, &cur, 0ull,
-			    false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 		}
+		if (dup) {
+			continue;
+		}
+		if (seen_count < 64u) {
+			seen[seen_count++] = meta->surface;
+		}
+		flushOneSurfaceBackingLocked(meta);
+	}
+}
+
+static void
+tagOneSurfaceLocked(MiniIOSurface *s, uint32_t slot, uint32_t queue_idx,
+    uint64_t gpu_seq, struct mali_fence_timeline *tl, uint64_t epoch,
+    struct mali_fence_timeline **deferred_tls, uint32_t *deferred_count,
+    uint32_t deferred_cap)
+{
+	if (s == NULL || tl == NULL || gpu_seq == 0ull ||
+	    slot >= MINISURF_MALI_SLOTS || queue_idx >= MINISURF_MALI_QUEUES) {
+		return;
+	}
+	struct minisurf_mali_pending *p = &s->maliPending[slot][queue_idx];
+	if (p->timeline == tl && p->epoch == epoch) {
+		if (gpu_seq > p->target_seq) {
+			p->target_seq = gpu_seq;
+		}
+		s->maliFenceVersion++;
+		return;
+	}
+	if (p->timeline != NULL) {
+		int old_st = hakios_mali610_timeline_query_terminal_status(
+		    p->timeline, p->epoch, queue_idx, p->target_seq);
+		if (old_st == kMaliPollError || old_st == kMaliPollPending) {
+			s->maliContentError = true;
+			s->maliFenceVersion++;
+			return;
+		}
+		if (old_st == kMaliPollCancelled) {
+			s->maliContentError = true;
+		}
+		if (*deferred_count < deferred_cap) {
+			deferred_tls[(*deferred_count)++] = p->timeline;
+		} else {
+			hakios_mali610_timeline_release(p->timeline);
+		}
+		p->timeline = NULL;
+		p->epoch = 0ull;
+		p->target_seq = 0ull;
+	}
+	hakios_mali610_timeline_retain(tl);
+	p->timeline = tl;
+	p->epoch = epoch;
+	p->target_seq = gpu_seq;
+	s->maliFenceVersion++;
+}
+
+void
+HakiosMali610UserClient::tagImportedSurfacesPostSubmitLocked(struct panthor_client_vm *vm,
+    uint32_t hw_group, uint32_t queue_idx, uint64_t gpu_seq,
+    struct mali_fence_timeline *tl,
+    struct mali_fence_timeline **deferred_tls, uint32_t *deferred_count,
+    uint32_t deferred_cap)
+{
+	if (hw_group < 1u || hw_group > MINISURF_MALI_SLOTS ||
+	    queue_idx >= MINISURF_MALI_QUEUES || gpu_seq == 0ull || tl == NULL) {
+		return;
+	}
+	uint32_t slot = hw_group - 1u;
+	uint64_t epoch = hakios_mali610_timeline_epoch(tl);
+	MiniIOSurface *seen[64];
+	uint32_t seen_count = 0u;
+
+	if (vm != NULL) {
+		for (struct panthor_binding *n = vm->bindings; n != NULL; n = n->next) {
+			if (n->backing == NULL) {
+				continue;
+			}
+			struct panthor_bo *meta = &n->backing->value;
+			if (!meta->imported || meta->surface == NULL) {
+				continue;
+			}
+			bool dup = false;
+			for (uint32_t i = 0; i < seen_count; i++) {
+				if (seen[i] == meta->surface) {
+					dup = true;
+					break;
+				}
+			}
+			if (dup) {
+				continue;
+			}
+			if (seen_count < 64u) {
+				seen[seen_count++] = meta->surface;
+			}
+			tagOneSurfaceLocked(meta->surface, slot, queue_idx, gpu_seq, tl, epoch,
+			    deferred_tls, deferred_count, deferred_cap);
+		}
+	}
+
+	uint32_t limit = fSurfaceBoOverflow ? PANTHOR_MAX_BOS : fSurfaceBoCount;
+	for (uint32_t i = 0; i < limit; i++) {
+		struct panthor_bo *b = fSurfaceBoOverflow
+		    ? (fBos != NULL && fBos[i].memory != NULL ? &fBos[i] : NULL)
+		    : bo(fSurfaceBoHandles[i]);
+		if (b == NULL) {
+			continue;
+		}
+		struct panthor_bo *meta = b->backing != NULL ? &b->backing->value : b;
+		if (!meta->imported || meta->surface == NULL) {
+			continue;
+		}
+		bool dup = false;
+		for (uint32_t k = 0; k < seen_count; k++) {
+			if (seen[k] == meta->surface) {
+				dup = true;
+				break;
+			}
+		}
+		if (dup) {
+			continue;
+		}
+		if (seen_count < 64u) {
+			seen[seen_count++] = meta->surface;
+		}
+		tagOneSurfaceLocked(meta->surface, slot, queue_idx, gpu_seq, tl, epoch,
+		    deferred_tls, deferred_count, deferred_cap);
 	}
 }
 
@@ -1496,87 +1985,84 @@ HakiosMali610UserClient::vmCreate(struct drm_panthor_vm_create *req)
 		}
 	}
 	if (slot == NULL) {
+		ledger("vm-create", 0, 0, 0, ENOSPC);
 		return kIOReturnNoResources;
 	}
 	uint64_t uva = req->user_va_range;
 	uint32_t vm_id = 0u;
 	int err = hakios_mali610_vm_create(&uva, &vm_id);
-	if (err != 0) {
-		return panthor_errno_to_ior(err);
-	}
+	ledger("vm-create", vm_id, 0, 0, err);
+	if (err != 0 && vm_id == 0) return panthor_errno_to_ior(err);
+	slot->closing = err != 0;
 	slot->active = true;
 	slot->vm_id = vm_id;
 	slot->user_va_range = uva;
 	req->id = vm_id;
 	req->user_va_range = uva;
-	return kIOReturnSuccess;
+	return panthor_errno_to_ior(err);
 }
 
-void
-HakiosMali610UserClient::freeHeapLocked(struct panthor_tiler_heap *h)
+bool
+HakiosMali610UserClient::freeHeapLocked(struct panthor_tiler_heap *h, bool vm_retired)
 {
-	if (h == NULL || !h->active) {
-		return;
-	}
-	struct panthor_tiler_heap **pp = &gActiveHeapList;
-	while (*pp != NULL) {
-		if (*pp == h) {
-			*pp = h->global_next;
-			break;
-		}
-		pp = &(*pp)->global_next;
-	}
-	h->global_next = NULL;
-
-	struct panthor_heap_chunk *c = h->chunk_head;
-	while (c != NULL) {
-		struct panthor_heap_chunk *next = c->next;
-		if (c->gpu_va != 0ull) {
-			(void)hakios_mali610_vm_unmap(h->vm_id, c->gpu_va, h->chunk_size);
-			hakios_mali610_vm_free_kernel_va(h->vm_id, c->gpu_va, h->chunk_size);
-		}
-		OSSafeReleaseNULL(c->mem);
-		IODelete(c, struct panthor_heap_chunk, 1);
-		c = next;
-	}
-	h->chunk_head = NULL;
-	h->chunk_tail = NULL;
-
-	if (h->ctx_gpu_va != 0ull) {
-		(void)hakios_mali610_vm_unmap(h->vm_id, h->ctx_gpu_va, 0x1000ull);
-		hakios_mali610_vm_free_kernel_va(h->vm_id, h->ctx_gpu_va, 0x1000ull);
-	}
-	OSSafeReleaseNULL(h->ctx_mem);
-	memset(h, 0, sizeof(*h));
+ if (!h || !h->active) return true;
+ while (h->chunk_head) {
+  struct panthor_heap_chunk *c = h->chunk_head;
+  if (!vm_retired && c->gpu_va) {
+   if (hakios_mali610_vm_unmap(h->vm_id, c->gpu_va, h->chunk_size) != 0) return false;
+   hakios_mali610_vm_free_kernel_va(h->vm_id, c->gpu_va, h->chunk_size);
+  }
+  h->chunk_head = c->next;
+  OSSafeReleaseNULL(c->mem);
+  IODelete(c, struct panthor_heap_chunk, 1);
+ }
+ h->chunk_tail = NULL;
+ if (!vm_retired && h->ctx_gpu_va) {
+  if (hakios_mali610_vm_unmap(h->vm_id, h->ctx_gpu_va, 0x1000) != 0) return false;
+  hakios_mali610_vm_free_kernel_va(h->vm_id, h->ctx_gpu_va, 0x1000);
+ }
+ struct panthor_tiler_heap **pp = &gActiveHeapList;
+ while (*pp && *pp != h) pp = &(*pp)->global_next;
+ if (*pp) *pp = h->global_next;
+ OSSafeReleaseNULL(h->ctx_mem);
+ memset(h, 0, sizeof(*h));
+ return true;
 }
 
 IOReturn
 HakiosMali610UserClient::vmDestroy(struct drm_panthor_vm_destroy *req)
 {
-	if (req->pad != 0u) {
-		return kIOReturnBadArgument;
-	}
-	struct panthor_client_vm *cvm = findClientVmLocked(req->id);
-	if (cvm == NULL) {
-		return kIOReturnBadArgument;
-	}
-	for (uint32_t g = 0; g < PANTHOR_MAX_CLIENT_GROUPS; g++) {
-		if (fGroups[g] != 0u && fGroupVms[g] == req->id) {
-			uint32_t hw_grp = fGroups[g];
-			fGroups[g] = 0u;
-			fGroupVms[g] = 0u;
-			(void)hakios_mali610_group_destroy(hw_grp);
-		}
-	}
-	for (uint32_t i = 0; fHeaps != NULL && i < PANTHOR_MAX_HEAPS; i++) {
-		if (fHeaps[i].active && fHeaps[i].vm_id == req->id) {
-			freeHeapLocked(&fHeaps[i]);
-		}
-	}
-	int err = hakios_mali610_vm_destroy(req->id);
-	memset(cvm, 0, sizeof(*cvm));
-	panthor_publish_flush_id();
-	return panthor_errno_to_ior(err);
+ if (req->pad) return kIOReturnBadArgument;
+ struct panthor_client_vm *vm = findClientVmLocked(req->id);
+ if (!vm) return kIOReturnBadArgument;
+ vm->closing = true;
+ /* C owns physical group identities from here; do not keep stale local handles. */
+ for (uint32_t g = 0; g < PANTHOR_MAX_CLIENT_GROUPS; ++g) {
+  if (fGroupVms[g] == req->id) { fGroups[g] = 0; fGroupVms[g] = 0; }
+ }
+ int err = hakios_mali610_vm_destroy(req->id);
+ ledger("vm-destroy", req->id, 0, 0, err);
+ if (err) return panthor_errno_to_ior(err); /* Retain mappings/heaps if AS is not parked. */
+ struct panthor_heap_chunk **orphan = &gOrphanChunks;
+ while (*orphan) {
+  struct panthor_heap_chunk *c = *orphan;
+  if (c->vm_id != req->id) { orphan = &c->next; continue; }
+  *orphan = c->next;
+  c->mem->release();
+  IODelete(c, struct panthor_heap_chunk, 1);
+ }
+ for (uint32_t h = 0; fHeaps && h < PANTHOR_MAX_HEAPS; ++h) {
+  if (fHeaps[h].active && fHeaps[h].vm_id == req->id) (void)freeHeapLocked(&fHeaps[h], true);
+ }
+ while (vm->bindings) {
+  struct panthor_binding *n = vm->bindings;
+  vm->bindings = n->next;
+  putBackingLocked(n->backing);
+  IODelete(n, struct panthor_binding, 1);
+ }
+ memset(vm, 0, sizeof(*vm));
+ panthor_publish_flush_id();
+ return kIOReturnSuccess;
 }
 
 IOReturn
@@ -1658,7 +2144,7 @@ HakiosMali610UserClient::vmBind(struct drm_panthor_vm_bind *req)
 
 		IOLockLock(gPanthorLock);
 		struct panthor_client_vm *cvm = findClientVmLocked(req->vm_id);
-		if (cvm == NULL) {
+		if (cvm == NULL || cvm->closing || fClosing) {
 			IOLockUnlock(gPanthorLock);
 			return kIOReturnBadArgument;
 		}
@@ -1684,34 +2170,7 @@ HakiosMali610UserClient::vmBind(struct drm_panthor_vm_bind *req)
 			if (!b->imported && (b->create_flags & DRM_PANTHOR_BO_WB_MMAP) == 0u) {
 				mflags |= DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED;
 			}
-			uint64_t pas[64];
-			uint64_t total_4k = op.size >> 12;
-			uint64_t done_4k = 0ull;
-			while (done_4k < total_4k) {
-				uint32_t batch = (total_4k - done_4k) > 64ull
-				    ? 64u : (uint32_t)(total_4k - done_4k);
-				for (uint32_t p = 0; p < batch; p++) {
-					IOByteCount seg_len = 0;
-					uint64_t bo_off = op.bo_offset + ((done_4k + p) << 12);
-					addr64_t phys = b->memory->getPhysicalSegment(
-					    (IOByteCount)bo_off, &seg_len, kIOMemoryMapperNone);
-					if (phys == 0ull) {
-						op_ret = kIOReturnVMError;
-						break;
-					}
-					pas[p] = (uint64_t)phys;
-				}
-				if (op_ret != kIOReturnSuccess) {
-					break;
-				}
-				int merr = hakios_mali610_vm_map_pas(req->vm_id,
-				    op.va + (done_4k << 12), pas, batch, mflags);
-				if (merr != 0) {
-					op_ret = panthor_errno_to_ior(merr);
-					break;
-				}
-				done_4k += batch;
-			}
+			op_ret = mapBindingLocked(cvm, b, op.va, op.size, op.bo_offset, mflags);
 			panthor_publish_flush_id();
 		} else if (op_type == DRM_PANTHOR_VM_BIND_OP_TYPE_UNMAP) {
 			if (low_flags != 0u || op.bo_handle != 0u || op.bo_offset != 0ull ||
@@ -1721,8 +2180,7 @@ HakiosMali610UserClient::vmBind(struct drm_panthor_vm_bind *req)
 				IOLockUnlock(gPanthorLock);
 				return kIOReturnBadArgument;
 			}
-			int uerr = hakios_mali610_vm_unmap(req->vm_id, op.va, op.size);
-			op_ret = panthor_errno_to_ior(uerr);
+			op_ret = unmapBindingsLocked(cvm, op.va, op.size);
 			panthor_publish_flush_id();
 		} else if (op_type == DRM_PANTHOR_VM_BIND_OP_TYPE_SYNC_ONLY) {
 			if (!is_async || op.syncs.count == 0u || low_flags != 0u ||
@@ -1779,7 +2237,7 @@ HakiosMali610UserClient::boCreate(struct drm_panthor_bo_create *req)
 	    (req->flags & DRM_PANTHOR_BO_WB_MMAP) != 0u)) {
 		return kIOReturnBadArgument;
 	}
-	if (req->exclusive_vm_id != 0u && findClientVmLocked(req->exclusive_vm_id) == NULL) {
+	if (req->exclusive_vm_id != 0u && (findClientVmLocked(req->exclusive_vm_id) == NULL || findClientVmLocked(req->exclusive_vm_id)->closing)) {
 		return kIOReturnBadArgument;
 	}
 	if (req->size == 0ull || req->size > PANTHOR_MAX_BO_SIZE) {
@@ -1836,6 +2294,151 @@ HakiosMali610UserClient::boCreate(struct drm_panthor_bo_create *req)
 }
 
 IOReturn
+HakiosMali610UserClient::boCreateHost(struct hakios_bo_create_host *req)
+{
+	if (req->pad != 0u || req->addr == 0ull || req->size == 0ull ||
+	    req->size > PANTHOR_MAX_BO_SIZE ||
+	    ((req->addr | req->size) & 0xfffull) != 0ull ||
+	    req->addr > UINT64_MAX - req->size) {
+		return kIOReturnBadArgument;
+	}
+	/* Strictly use owning fTask (Sol R17-3 §A2); never fall back to unrelated current_task(). */
+	task_t task = fTask;
+	if (task == TASK_NULL) {
+		return kIOReturnBadArgument;
+	}
+
+	/*
+	 * Wire caller pages, match unique native MiniIOSurface (if any), and map kernel VA
+	 * for ordinary host BOs strictly OUTSIDE gPanthorLock & gSurfaceLock (Sol R17-3 §A2/§A4).
+	 */
+	IOMemoryDescriptor *mem = IOMemoryDescriptor::withAddressRange(
+	    (mach_vm_address_t)req->addr, (mach_vm_size_t)req->size,
+	    kIODirectionInOut, task);
+	if (mem == NULL) {
+		return kIOReturnVMError;
+	}
+	IOReturn prep = mem->prepare(kIODirectionInOut);
+	if (prep != kIOReturnSuccess) {
+		mem->release();
+		return prep;
+	}
+
+	uint64_t surf_off = 0ull;
+	int match_reason = kMiniSurfMatchNone;
+	MiniIOSurface *surf = MiniIOSurfaceCopyUniqueNativeForPreparedMemory(
+	    mem, req->size, &surf_off, &match_reason);
+
+	IOMemoryMap *cpuMap = NULL;
+	void *kva = NULL;
+	if (surf != NULL) {
+		kva = surf->kpixels + surf_off;
+	} else {
+		/* Ordinary non-IOSurface host BO: persistent kernel map for real boSync() maintenance. */
+		cpuMap = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere, 0, (IOByteCount)req->size);
+		if (cpuMap == NULL) {
+			(void)mem->complete(kIODirectionInOut);
+			mem->release();
+			return kIOReturnNoMemory;
+		}
+		kva = (void *)cpuMap->getVirtualAddress();
+		if (kva == NULL) {
+			cpuMap->release();
+			(void)mem->complete(kIODirectionInOut);
+			mem->release();
+			return kIOReturnNoMemory;
+		}
+	}
+
+	struct panthor_bo_ref *backing = IONewZero(struct panthor_bo_ref, 1);
+	if (backing == NULL) {
+		if (cpuMap != NULL) {
+			cpuMap->release();
+		}
+		(void)mem->complete(kIODirectionInOut);
+		mem->release();
+		if (surf != NULL) {
+			MiniIOSurfaceDrop(surf);
+		}
+		return kIOReturnNoMemory;
+	}
+	backing->refs = 1u;
+	backing->value.memory = mem;
+	backing->value.cpuMap = cpuMap;
+	backing->value.kva = kva;
+	backing->value.surface = surf;
+	backing->value.size = req->size;
+	backing->value.create_flags = DRM_PANTHOR_BO_WB_MMAP;
+	backing->value.imported = true;
+	backing->value.prepared = true;
+	backing->value.host_import = true;
+
+	/*
+	 * Flush CPU cache and snapshot matched SID while backing is still thread-private
+	 * (outside gPanthorLock, before publishing into fBos so concurrent GEM_CLOSE cannot race).
+	 */
+	uint32_t matched_sid = surf != NULL ? surf->sid : 0u;
+	if (kva != NULL) {
+		hakios_mali610_flush_dcache(kva, (size_t)req->size);
+	}
+	if (surf != NULL && surf->kbase != NULL) {
+		backing->value.last_clean_seed = surf->shared()->seed;
+		backing->value.seed_valid = true;
+	}
+
+	IOLockLock(gPanthorLock);
+	if (__atomic_load_n(&fClosing, __ATOMIC_ACQUIRE)) {
+		IOLockUnlock(gPanthorLock);
+		releaseRetiredBo(&backing->value);
+		IODelete(backing, struct panthor_bo_ref, 1);
+		return kIOReturnNotOpen;
+	}
+	struct panthor_bo *slot = NULL;
+	uint32_t handle = 0u;
+	for (uint32_t n = 0; n < PANTHOR_MAX_BOS; n++) {
+		uint32_t i = (fNextBo + n) % PANTHOR_MAX_BOS;
+		if (fBos[i].memory == NULL) {
+			slot = &fBos[i];
+			handle = i + 1u;
+			fNextBo = i + 1u;
+			break;
+		}
+	}
+	if (slot == NULL) {
+		IOLockUnlock(gPanthorLock);
+		releaseRetiredBo(&backing->value);
+		IODelete(backing, struct panthor_bo_ref, 1);
+		return kIOReturnNoResources;
+	}
+
+	*slot = backing->value;
+	slot->backing = backing;
+	if (surf != NULL) {
+		if (fSurfaceBoCount < PANTHOR_MAX_SURFACE_TRACK) {
+			fSurfaceBoHandles[fSurfaceBoCount++] = handle;
+		} else {
+			fSurfaceBoOverflow = true;
+		}
+	}
+	IOLockUnlock(gPanthorLock);
+
+	static uint32_t gHostMatchLogged = 0u;
+	if (matched_sid != 0u) {
+		uint32_t n = __atomic_fetch_add(&gHostMatchLogged, 1u, __ATOMIC_RELAXED);
+		if (n < 32u) {
+			IOLog("mali: boCreateHost pid=%d handle=%u matched native sid=%u size=%llu\n",
+			    fPid, handle, matched_sid, (unsigned long long)req->size);
+		}
+	} else if (match_reason == kMiniSurfMatchAmbiguous || match_reason == kMiniSurfMatchOverflow) {
+		IOLog("mali: boCreateHost pid=%d handle=%u surface match rejected reason=%d size=%llu\n",
+		    fPid, handle, match_reason, (unsigned long long)req->size);
+	}
+
+	req->handle = handle;
+	return kIOReturnSuccess;
+}
+
+IOReturn
 HakiosMali610UserClient::boMmapOffset(struct drm_panthor_bo_mmap_offset *req)
 {
 	if (req->pad != 0u) {
@@ -1862,25 +2465,75 @@ HakiosMali610UserClient::boSync(struct drm_panthor_bo_sync *req)
 	    req->ops.count > PANTHOR_MAX_BIND_OPS) {
 		return kIOReturnBadArgument;
 	}
+
+	/* Copy in bounded sync ops unlocked, retain stable backing under gPanthorLock, flush unlocked. */
+	struct drm_panthor_bo_sync_op ops[PANTHOR_MAX_BIND_OPS];
 	for (uint32_t i = 0; i < req->ops.count; i++) {
-		struct drm_panthor_bo_sync_op op;
 		int cerr = panthor_copyin_stride(req->ops.array, req->ops.stride, i,
-		    &op, sizeof(op));
+		    &ops[i], sizeof(ops[i]));
 		if (cerr != 0) {
 			return cerr == EFAULT ? kIOReturnVMError : kIOReturnBadArgument;
 		}
-		if (op.type > 1u) {
+		if (ops[i].type > 1u) {
 			return kIOReturnBadArgument;
-		}
-		struct panthor_bo *b = bo(op.handle);
-		if (b == NULL || op.offset > b->size || op.size > b->size - op.offset) {
-			return kIOReturnBadArgument;
-		}
-		if (b->kva != NULL && op.size != 0ull) {
-			hakios_mali610_flush_dcache((uint8_t *)b->kva + op.offset,
-			    (size_t)op.size);
 		}
 	}
+
+	struct panthor_bo_ref *held[PANTHOR_MAX_BIND_OPS];
+	uint32_t held_count = 0u;
+	IOReturn ret = kIOReturnSuccess;
+
+	IOLockLock(gPanthorLock);
+	for (uint32_t i = 0; i < req->ops.count; i++) {
+		struct panthor_bo *b = bo(ops[i].handle);
+		if (b == NULL || ops[i].offset > b->size || ops[i].size > b->size - ops[i].offset) {
+			ret = kIOReturnBadArgument;
+			break;
+		}
+		if (ops[i].size == 0ull) {
+			held[held_count++] = NULL;
+			continue;
+		}
+		struct panthor_bo_ref *owner = backingLocked(b);
+		if (owner == NULL) {
+			ret = kIOReturnNoMemory;
+			break;
+		}
+		if (owner->value.kva == NULL) {
+			ret = kIOReturnUnsupported;
+			break;
+		}
+		owner->refs++;
+		held[held_count++] = owner;
+	}
+	if (ret != kIOReturnSuccess) {
+		for (uint32_t i = 0; i < held_count; i++) {
+			if (held[i] != NULL) {
+				putBackingLocked(held[i]);
+			}
+		}
+		IOLockUnlock(gPanthorLock);
+		drainRetiredBos();
+		return ret;
+	}
+	IOLockUnlock(gPanthorLock);
+
+	for (uint32_t i = 0; i < held_count; i++) {
+		if (held[i] != NULL && ops[i].size != 0ull) {
+			hakios_mali610_flush_dcache(
+			    (uint8_t *)held[i]->value.kva + ops[i].offset,
+			    (size_t)ops[i].size);
+		}
+	}
+
+	IOLockLock(gPanthorLock);
+	for (uint32_t i = 0; i < held_count; i++) {
+		if (held[i] != NULL) {
+			putBackingLocked(held[i]);
+		}
+	}
+	IOLockUnlock(gPanthorLock);
+	drainRetiredBos();
 	return kIOReturnSuccess;
 }
 
@@ -1905,7 +2558,7 @@ HakiosMali610UserClient::groupCreate(struct drm_panthor_group_create *req)
 	    req->queues.stride < sizeof(struct mali610_queue_spec)) {
 		return kIOReturnBadArgument;
 	}
-	if (findClientVmLocked(req->vm_id) == NULL) {
+	if ((findClientVmLocked(req->vm_id) == NULL || findClientVmLocked(req->vm_id)->closing)) {
 		return kIOReturnBadArgument;
 	}
 	uint32_t gslot = 0xffffffffu;
@@ -1916,6 +2569,7 @@ HakiosMali610UserClient::groupCreate(struct drm_panthor_group_create *req)
 		}
 	}
 	if (gslot == 0xffffffffu) {
+		ledger("group-create", req->vm_id, 0, 0, ENOSPC);
 		return kIOReturnNoResources;
 	}
 
@@ -1943,6 +2597,7 @@ HakiosMali610UserClient::groupCreate(struct drm_panthor_group_create *req)
 
 	uint32_t hw_group = 0u;
 	int err = hakios_mali610_group_create(&cargs, &hw_group);
+	ledger("group-create", req->vm_id, gslot + 1, hw_group, err);
 	if (err != 0) {
 		return panthor_errno_to_ior(err);
 	}
@@ -1964,9 +2619,13 @@ HakiosMali610UserClient::groupDestroy(struct drm_panthor_group_destroy *req)
 	if (hw_group == 0u) {
 		return kIOReturnNotFound;
 	}
-	fGroups[req->group_handle - 1u] = 0u;
-	fGroupVms[req->group_handle - 1u] = 0u;
+	uint32_t vm = fGroupVms[req->group_handle - 1u];
 	int err = hakios_mali610_group_destroy(hw_group);
+	ledger("group-destroy", vm, req->group_handle, hw_group, err);
+	if (!err) {
+		fGroups[req->group_handle - 1u] = 0;
+		fGroupVms[req->group_handle - 1u] = 0;
+	}
 	panthor_publish_flush_id();
 	return panthor_errno_to_ior(err);
 }
@@ -2098,18 +2757,26 @@ HakiosMali610UserClient::groupSubmit(struct drm_panthor_group_submit *req)
 			}
 		}
 
-		/* 3. Flush CPU-cached MiniIOSurface pixels before enqueuing GPU job. */
-		flushImportedSurfacesPreSubmitLocked();
+		/* 3. Flush CPU-cached MiniIOSurface pixels (VM bindings + handles) before enqueuing GPU job. */
+		struct panthor_client_vm *submit_vm = findClientVmLocked(fGroupVms[req->group_handle - 1u]);
+		flushImportedSurfacesPreSubmitLocked(submit_vm);
 
 		uint64_t gpu_seq = 0ull;
-		int serr = hakios_mali610_queue_submit(hw_group, qs.queue_index,
-		    qs.stream_addr, qs.stream_size, qs.latest_flush, &gpu_seq);
+		struct mali_fence_timeline *submit_tl = NULL;
+		int serr = hakios_mali610_queue_submit_tl(hw_group, qs.queue_index,
+		    qs.stream_addr, qs.stream_size, qs.latest_flush, &gpu_seq, &submit_tl);
 		if (serr != 0) {
 			IOLockUnlock(gPanthorLock);
+			if (submit_tl != NULL) {
+				hakios_mali610_timeline_release(submit_tl);
+			}
 			return panthor_errno_to_ior(serr);
 		}
-		if (gpu_seq != 0ull) {
-			tagImportedSurfacesPostSubmitLocked(hw_group, qs.queue_index, gpu_seq);
+		struct mali_fence_timeline *deferred_tls[64];
+		uint32_t deferred_tl_count = 0u;
+		if (gpu_seq != 0ull && submit_tl != NULL) {
+			tagImportedSurfacesPostSubmitLocked(submit_vm, hw_group, qs.queue_index,
+			    gpu_seq, submit_tl, deferred_tls, &deferred_tl_count, 64u);
 		}
 		if (gFlushIdPtr != NULL) {
 			uint32_t fid = hakios_mali610_bump_flush_id();
@@ -2148,6 +2815,12 @@ HakiosMali610UserClient::groupSubmit(struct drm_panthor_group_submit *req)
 			}
 		}
 		IOLockUnlock(gPanthorLock);
+		if (submit_tl != NULL) {
+			hakios_mali610_timeline_release(submit_tl);
+		}
+		for (uint32_t d = 0; d < deferred_tl_count; d++) {
+			hakios_mali610_timeline_release(deferred_tls[d]);
+		}
 	}
 	return kIOReturnSuccess;
 }
@@ -2160,7 +2833,7 @@ HakiosMali610UserClient::tilerHeapCreate(struct drm_panthor_tiler_heap_create *r
 	    req->chunk_size < (128u << 10) || req->chunk_size > (8u << 20)) {
 		return kIOReturnBadArgument;
 	}
-	if (findClientVmLocked(req->vm_id) == NULL) {
+	if ((findClientVmLocked(req->vm_id) == NULL || findClientVmLocked(req->vm_id)->closing)) {
 		return kIOReturnBadArgument;
 	}
 	struct panthor_tiler_heap *h = NULL;
@@ -2244,7 +2917,7 @@ HakiosMali610UserClient::tilerHeapDestroy(struct drm_panthor_tiler_heap_destroy 
 	    fHeaps == NULL || !fHeaps[req->handle - 1u].active) {
 		return kIOReturnBadArgument;
 	}
-	freeHeapLocked(&fHeaps[req->handle - 1u]);
+	if (!freeHeapLocked(&fHeaps[req->handle - 1u])) return kIOReturnIOError;
 	panthor_publish_flush_id();
 	return kIOReturnSuccess;
 }
@@ -2252,6 +2925,7 @@ HakiosMali610UserClient::tilerHeapDestroy(struct drm_panthor_tiler_heap_destroy 
 IOReturn
 HakiosMali610UserClient::surfaceBuffer(struct hakios_surface *req)
 {
+	/* Prepare IOSurface holder + sub-descriptor + backing OUTSIDE gPanthorLock (Sol R17-3 §A2). */
 	MiniIOSurface *s = MiniIOSurfaceCopy(req->surface);
 	if (s == NULL) {
 		return kIOReturnNotFound;
@@ -2282,11 +2956,41 @@ HakiosMali610UserClient::surfaceBuffer(struct hakios_surface *req)
 		MiniIOSurfaceDrop(s);
 		return kIOReturnSuccess;
 	}
+
+	struct panthor_bo_ref *backing = IONewZero(struct panthor_bo_ref, 1);
+	if (backing == NULL) {
+		sub->release();
+		MiniIOSurfaceDrop(s);
+		return kIOReturnNoMemory;
+	}
+	backing->refs = 1u;
+	backing->value.memory = sub;
+	backing->value.kva = s->kpixels;
+	backing->value.surface = s;
+	backing->value.size = size;
+	backing->value.create_flags = DRM_PANTHOR_BO_WB_MMAP;
+	backing->value.imported = true;
+	if (s->kpixels != NULL) {
+		hakios_mali610_flush_dcache(s->kpixels, (size_t)size);
+	}
+	if (s->kbase != NULL) {
+		backing->value.last_clean_seed = s->shared()->seed;
+		backing->value.seed_valid = true;
+	}
+
+	IOLockLock(gPanthorLock);
+	if (__atomic_load_n(&fClosing, __ATOMIC_ACQUIRE)) {
+		IOLockUnlock(gPanthorLock);
+		releaseRetiredBo(&backing->value);
+		IODelete(backing, struct panthor_bo_ref, 1);
+		return kIOReturnNotOpen;
+	}
 	for (uint32_t i = 0; i < PANTHOR_MAX_BOS; i++) {
 		if (fBos[i].memory != NULL && fBos[i].surface == s) {
 			req->handle = i + 1u;
-			sub->release();
-			MiniIOSurfaceDrop(s);
+			IOLockUnlock(gPanthorLock);
+			releaseRetiredBo(&backing->value);
+			IODelete(backing, struct panthor_bo_ref, 1);
 			return kIOReturnSuccess;
 		}
 	}
@@ -2302,29 +3006,19 @@ HakiosMali610UserClient::surfaceBuffer(struct hakios_surface *req)
 		}
 	}
 	if (slot == NULL) {
-		sub->release();
-		MiniIOSurfaceDrop(s);
+		IOLockUnlock(gPanthorLock);
+		releaseRetiredBo(&backing->value);
+		IODelete(backing, struct panthor_bo_ref, 1);
 		return kIOReturnNoResources;
 	}
-	memset(slot, 0, sizeof(*slot));
-	slot->memory = sub;
-	slot->kva = s->kpixels;
-	slot->surface = s;
-	slot->size = size;
-	slot->create_flags = DRM_PANTHOR_BO_WB_MMAP;
-	slot->imported = true;
-	if (slot->kva != NULL) {
-		hakios_mali610_flush_dcache(slot->kva, (size_t)slot->size);
-	}
-	if (s->kbase != NULL) {
-		slot->last_clean_seed = s->shared()->seed;
-		slot->seed_valid = true;
-	}
+	*slot = backing->value;
+	slot->backing = backing;
 	if (fSurfaceBoCount < PANTHOR_MAX_SURFACE_TRACK) {
 		fSurfaceBoHandles[fSurfaceBoCount++] = handle;
 	} else {
 		fSurfaceBoOverflow = true;
 	}
+	IOLockUnlock(gPanthorLock);
 	req->handle = handle;
 	return kIOReturnSuccess;
 }
@@ -2595,46 +3289,58 @@ HakiosMali610UserClient::syncobjTransfer(struct drm_syncobj_transfer *req)
 	return kIOReturnSuccess;
 }
 
+bool
+HakiosMali610UserClient::teardownLocked(void)
+{
+ bool safe = true;
+ for (uint32_t v = 0; v < PANTHOR_MAX_CLIENT_VMS; ++v) {
+  if (!fVms[v].active) continue;
+  struct drm_panthor_vm_destroy req = {};
+  req.id = fVms[v].vm_id;
+  if (vmDestroy(&req) != kIOReturnSuccess) safe = false;
+ }
+ return safe; /* Closed handles drain without allocating, after every AS is retired. */
+}
+
+void
+HakiosMali610UserClient::reapQuarantine(void)
+{
+ if (!gPanthorLock) return;
+ IOLockLock(gPanthorLock);
+ HakiosMali610UserClient **link = &quarantinedClients;
+ while (*link) {
+  HakiosMali610UserClient *c = *link;
+  if (!c->teardownLocked()) { link = &c->fQuarantineNext; continue; }
+  *link = c->fQuarantineNext;
+  c->fOnQuarantine = false;
+  /* Retired descriptors can enter VM/IOKit; never release them under the lock. */
+  IOLockUnlock(gPanthorLock);
+  c->drainClosedHandles();
+  c->release();
+  IOLockLock(gPanthorLock);
+  link = &quarantinedClients; /* Another reaper may have changed the list. */
+ }
+ IOLockUnlock(gPanthorLock);
+}
+
 IOReturn
 HakiosMali610UserClient::clientClose(void)
 {
-	if (gPanthorLock != NULL) {
-		IOLockLock(gPanthorLock);
-		for (uint32_t g = 0; g < PANTHOR_MAX_CLIENT_GROUPS; g++) {
-			if (fGroups[g] != 0u) {
-				uint32_t hw_grp = fGroups[g];
-				fGroups[g] = 0u;
-				fGroupVms[g] = 0u;
-				(void)hakios_mali610_group_destroy(hw_grp);
-			}
-		}
-		for (uint32_t h = 0; fHeaps != NULL && h < PANTHOR_MAX_HEAPS; h++) {
-			if (fHeaps[h].active) {
-				freeHeapLocked(&fHeaps[h]);
-			}
-		}
-		for (uint32_t v = 0; v < PANTHOR_MAX_CLIENT_VMS; v++) {
-			if (fVms[v].active) {
-				uint32_t vm_id = fVms[v].vm_id;
-				memset(&fVms[v], 0, sizeof(fVms[v]));
-				(void)hakios_mali610_vm_destroy(vm_id);
-			}
-		}
-		for (uint32_t i = 0; fBos != NULL && i < PANTHOR_MAX_BOS; i++) {
-			if (fBos[i].memory != NULL) {
-				freeBoLocked(&fBos[i]);
-			}
-		}
-		if (fSyncobjs != NULL) {
-			memset(fSyncobjs, 0, sizeof(struct panthor_syncobj) * PANTHOR_MAX_SYNCOBJS);
-		}
-		memset(fSyncFiles, 0, sizeof(fSyncFiles));
-		fSurfaceBoCount = 0u;
-		fSurfaceBoOverflow = false;
-		IOLockUnlock(gPanthorLock);
-	}
-	terminate();
-	return kIOReturnSuccess;
+ if (gPanthorLock) {
+  IOLockLock(gPanthorLock);
+  __atomic_store_n(&fClosing, true, __ATOMIC_RELEASE);
+  bool safe = teardownLocked();
+  if (!safe && !fOnQuarantine) {
+   retain(); /* Keep resources reachable until physical ownership is confirmed retired. */
+   fOnQuarantine = true;
+   fQuarantineNext = quarantinedClients;
+   quarantinedClients = this;
+  }
+  IOLockUnlock(gPanthorLock);
+  if (safe) drainClosedHandles(); else drainRetiredBos();
+ }
+ terminate();
+ return kIOReturnSuccess;
 }
 
 IOReturn
@@ -2678,6 +3384,8 @@ HakiosMali610UserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
     __unused void *reference)
 {
+ struct Drain { HakiosMali610UserClient *client; ~Drain() { if (gPanthorLock) client->drainRetiredBos(); } } drain{this};
+
 	union {
 		struct drm_gem_close gem_close;
 		struct drm_panthor_dev_query dev_query;
@@ -2708,6 +3416,7 @@ HakiosMali610UserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		struct hakios_surface surface;
 		struct hakios_show show;
 		struct hakios_mmio mmio;
+		struct hakios_bo_create_host bo_host;
 		uint8_t raw[256];
 	} r;
 	size_t size = args->structureInputSize;
@@ -2722,10 +3431,41 @@ HakiosMali610UserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	memset(&r, 0, sizeof(r));
 	memcpy(&r, args->structureInput, size);
 
+	if (__atomic_load_n(&fClosing, __ATOMIC_ACQUIRE)) return kIOReturnNotOpen;
 	IOReturn ret = kIOReturnSuccess;
 
 	/* Dispatch sleeping/copyin operations without holding gPanthorLock across waits. */
 	switch (selector) {
+	case kDrmGemClose: {
+		if (r.gem_close.pad != 0u) {
+			ret = kIOReturnBadArgument;
+			goto out;
+		}
+		struct panthor_bo retired = {};
+		IOLockLock(gPanthorLock);
+		struct panthor_bo *b = bo(r.gem_close.handle);
+		if (b == NULL) {
+			ret = kIOReturnNotFound;
+		} else {
+			detachBoLocked(b, &retired);
+		}
+		IOLockUnlock(gPanthorLock);
+		releaseRetiredBo(&retired);
+		goto out;
+	}
+	case kHakiosBoCreateHost:
+		if (size < sizeof(struct hakios_bo_create_host)) {
+			ret = kIOReturnBadArgument;
+		} else {
+			ret = boCreateHost(&r.bo_host);
+		}
+		goto out;
+	case kPanthorBoSync:
+		ret = boSync(&r.bo_sync);
+		goto out;
+	case kHakiosSurface:
+		ret = surfaceBuffer(&r.surface);
+		goto out;
 	case kPanthorDevQuery:
 		ret = devQuery(&r.dev_query);
 		goto out;
@@ -2801,13 +3541,88 @@ HakiosMali610UserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		static const struct {
 			uint64_t lo, hi;
 			const char *name;
+			bool ro;
 		} kPowered[] = {
-			{ 0x14000000ull, 0x14001000ull, "mmsys" },
-			{ 0x14004000ull, 0x14005000ull, "ovl4" },
-			{ 0x14017000ull, 0x14018000ull, "dsi0" },
-			{ 0x14404000ull, 0x14405000ull, "ovl6" },
+			{ 0x10000000ull, 0x10001000ull, "topckgen", true  },
+			{ 0x14000000ull, 0x14001000ull, "mmsys",    false },
+			{ 0x14001000ull, 0x14002000ull, "mutex0",   true  },
+			{ 0x14002000ull, 0x14003000ull, "ovl0",     true  },
+			{ 0x14004000ull, 0x14005000ull, "ovl4",     false },
+			{ 0x14006000ull, 0x14007000ull, "rdma0",    true  },
+			{ 0x14016000ull, 0x14017000ull, "merge0",   true  },
+			{ 0x14017000ull, 0x14018000ull, "dsi0",     false },
+			{ 0x14402000ull, 0x14403000ull, "ovl1",     true  },
+			{ 0x14404000ull, 0x14405000ull, "ovl6",     false },
+			/* Graded read-only SMI / SPM / MMINFRA whitelist per Sol R16-2/R16-3 audits (NO 0x380+ NON_SEC_CON, NO 0x14400f08). */
+			{ 0x144000f0ull, 0x14400104ull, "mmsys1_sodi", true },
+			{ 0x14400110ull, 0x14400114ull, "mmsys1_cg1", true },
+			{ 0x14400400ull, 0x14400404ull, "mmsys1_s400", true },
+			{ 0x14401000ull, 0x14402000ull, "mutex1", true },
+			{ 0x14406000ull, 0x14407000ull, "rdma2", true },
+			{ 0x14015000ull, 0x14015004ull, "dsc0_con", true },
+			{ 0x14015018ull, 0x14015024ull, "dsc0_pic", true },
+			{ 0x14415000ull, 0x14415004ull, "dsc1_con", true },
+			{ 0x14415018ull, 0x14415024ull, "dsc1_pic", true },
+			{ 0x14416000ull, 0x14416018ull, "merge1", true },
+			{ 0x1c001e34ull, 0x1c001e3cull, "spm_vde_pwr", true },
+			{ 0x1c001e64ull, 0x1c001e74ull, "spm_mm_pwr", true },
+			{ 0x1c001f34ull, 0x1c001f3cull, "spm_pwr_sta", true },
+			{ 0x1e800100ull, 0x1e800104ull, "mminfra_cg0", true },
+			/* SMI_DISP_COMM (0x1e801000) & SMI_MDP_COMM (0x1e80f000) */
+			{ 0x1e801100ull, 0x1e801124ull, "smi_disp_l1", true },
+			{ 0x1e801220ull, 0x1e801224ull, "smi_disp_bus", true },
+			{ 0x1e801234ull, 0x1e801240ull, "smi_disp_th", true },
+			{ 0x1e801300ull, 0x1e801304ull, "smi_disp_dcm", true },
+			{ 0x1e801400ull, 0x1e801448ull, "smi_disp_dbg", true },
+			{ 0x1e80f100ull, 0x1e80f124ull, "smi_mdp_l1", true },
+			{ 0x1e80f220ull, 0x1e80f224ull, "smi_mdp_bus", true },
+			{ 0x1e80f234ull, 0x1e80f240ull, "smi_mdp_th", true },
+			{ 0x1e80f300ull, 0x1e80f304ull, "smi_mdp_dcm", true },
+			{ 0x1e80f400ull, 0x1e80f448ull, "smi_mdp_dbg", true },
+			/* SMI_SUB_COMM0 (0x14023000) & SMI_SUB_COMM1 (0x14423000) */
+			{ 0x14023100ull, 0x14023124ull, "smi_sub0_l1", true },
+			{ 0x14023220ull, 0x14023224ull, "smi_sub0_bus", true },
+			{ 0x14023244ull, 0x14023248ull, "smi_sub0_pu", true },
+			{ 0x14023300ull, 0x14023304ull, "smi_sub0_dcm", true },
+			{ 0x14023444ull, 0x14023448ull, "smi_sub0_dum", true },
+			{ 0x14423100ull, 0x14423124ull, "smi_sub1_l1", true },
+			{ 0x14423220ull, 0x14423224ull, "smi_sub1_bus", true },
+			{ 0x14423244ull, 0x14423248ull, "smi_sub1_pu", true },
+			{ 0x14423300ull, 0x14423304ull, "smi_sub1_dcm", true },
+			{ 0x14423444ull, 0x14423448ull, "smi_sub1_dum", true },
+			/* SMI_LARB0 (0x14021000) & SMI_LARB20 (0x14421000) non-NON_SEC_CON QoS + Sol R16-6 RO debug regs only */
+			{ 0x14021000ull, 0x14021004ull, "larb0_stat", true },
+			{ 0x14021024ull, 0x14021028ull, "larb0_thrt", true },
+			{ 0x14021040ull, 0x14021044ull, "larb0_flag", true },
+			{ 0x14021060ull, 0x14021064ull, "larb0_ostd", true },
+			{ 0x14021070ull, 0x14021078ull, "larb0_ultra", true },
+			{ 0x140210b0ull, 0x140210b8ull, "larb0_dbg", true },
+			{ 0x140210c8ull, 0x140210d0ull, "larb0_ong", true },
+			{ 0x1402121cull, 0x14021228ull, "larb0_p79", true },
+			{ 0x1402129cull, 0x140212a8ull, "larb0_omon", true },
+			{ 0x14021524ull, 0x14021528ull, "larb0_thrt2", true },
+			{ 0x14421000ull, 0x14421004ull, "larb20_stat", true },
+			{ 0x14421024ull, 0x14421028ull, "larb20_thrt", true },
+			{ 0x14421040ull, 0x14421044ull, "larb20_flag", true },
+			{ 0x14421060ull, 0x14421064ull, "larb20_ostd", true },
+			{ 0x14421070ull, 0x14421078ull, "larb20_ultra", true },
+			{ 0x144210b0ull, 0x144210b8ull, "larb20_dbg", true },
+			{ 0x144210c8ull, 0x144210d0ull, "larb20_ong", true },
+			{ 0x1442121cull, 0x14421228ull, "larb20_p79", true },
+			{ 0x1442129cull, 0x144212a8ull, "larb20_omon", true },
+			{ 0x14421524ull, 0x14421528ull, "larb20_thrt2", true },
+			/* Exact single-word read-only DVFSRC whitelist per Sol R16 audit (no 4 KiB sweep). */
+			{ 0x1c00f000ull, 0x1c00f004ull, "dvfsrc_basic", true },
+			{ 0x1c00f018ull, 0x1c00f01cull, "dvfsrc_sw_req", true },
+			{ 0x1c00f080ull, 0x1c00f084ull, "dvfsrc_vcore_req", true },
+			{ 0x1c00f1e8ull, 0x1c00f1ecull, "dvfsrc_sw_bw", true },
+			{ 0x1c00f1f4ull, 0x1c00f1f8ull, "dvfsrc_sw_peak", true },
+			{ 0x1c00f20cull, 0x1c00f210ull, "dvfsrc_sw_hrt", true },
+			{ 0x1c00f5dcull, 0x1c00f5e4ull, "dvfsrc_force", true },
+			{ 0x1c00f5ecull, 0x1c00f5f4ull, "dvfsrc_lvl", true },
 		};
 		bool powered = false;
+		bool read_only = false;
 
 		if (r.mmio.addr == 0ull || (r.mmio.addr & 3ull) != 0ull ||
 		    r.mmio.addr > 0xffffffffull || r.mmio.write > 1u) {
@@ -2816,11 +3631,15 @@ HakiosMali610UserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		for (size_t i = 0; i < sizeof(kPowered) / sizeof(kPowered[0]); i++) {
 			if (r.mmio.addr >= kPowered[i].lo && r.mmio.addr < kPowered[i].hi) {
 				powered = true;
+				read_only = kPowered[i].ro;
 				break;
 			}
 		}
 		if (!powered) {
 			return kIOReturnUnsupported;
+		}
+		if (r.mmio.write != 0u && read_only) {
+			return kIOReturnNotWritable;
 		}
 		/*
 		 * ml_io_map takes a page-aligned physical address and maps one page, and
@@ -2832,7 +3651,12 @@ HakiosMali610UserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		 */
 		const uint64_t page = r.mmio.addr & ~(uint64_t)(PAGE_SIZE - 1);
 		const uint64_t within = r.mmio.addr - page;
-		vm_offset_t window = ml_io_map((vm_offset_t)page, PAGE_SIZE);
+		/*
+		 * ml_io_map() allocates from io_submap with KMA_PERMANENT, so pairing it with
+		 * ml_io_unmap() -> kmem_free(kernel_map, ...) panics immediately. Use
+		 * ml_io_map_unmappable(..., VM_WIMG_IO) so the temporary mapping lives in kernel_map.
+		 */
+		vm_offset_t window = ml_io_map_unmappable((vm_offset_t)page, PAGE_SIZE, VM_WIMG_IO);
 
 		if (window == 0) {
 			return kIOReturnNoMemory;
@@ -2871,20 +3695,8 @@ HakiosMali610UserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	}
 
 	IOLockLock(gPanthorLock);
+	if (__atomic_load_n(&fClosing, __ATOMIC_ACQUIRE)) { IOLockUnlock(gPanthorLock); ret = kIOReturnNotOpen; goto out; }
 	switch (selector) {
-	case kDrmGemClose: {
-		if (r.gem_close.pad != 0u) {
-			ret = kIOReturnBadArgument;
-			break;
-		}
-		struct panthor_bo *b = bo(r.gem_close.handle);
-		if (b == NULL) {
-			ret = kIOReturnNotFound;
-		} else {
-			freeBoLocked(b);
-		}
-		break;
-	}
 	case kPanthorVmCreate:
 		ret = vmCreate(&r.vm_create);
 		break;
@@ -2930,14 +3742,8 @@ HakiosMali610UserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			fUserMmioOffset = r.mmio_off.offset;
 		}
 		break;
-	case kPanthorBoSync:
-		ret = boSync(&r.bo_sync);
-		break;
 	case kPanthorBoQueryInfo:
 		ret = boQueryInfo(&r.bo_info);
-		break;
-	case kHakiosSurface:
-		ret = surfaceBuffer(&r.surface);
 		break;
 	case kDrmSyncobjCreate:
 		ret = syncobjCreate(&r.sync_create);
