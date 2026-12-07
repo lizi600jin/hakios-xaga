@@ -297,8 +297,8 @@ runner2       环境变量包装器
 ## 八、编译
 
 ```sh
-cd /home/lizi/IOS/hakios-mtk
-src=logs/ufs-apfs-fstree-root-736/kernel-src
+cd /path/to/hakios-xnu-kernel
+src=xnu-src
 
 # 注意：真正编译的是 iokit/Kernel/，不是 bsd/dev/
 cmp -s "$src/iokit/Kernel/hakios.mali610.cpp" \

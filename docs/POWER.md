@@ -274,8 +274,8 @@ MT6375 的 `PWR_RDY` 提供输入在位；充电时还要看电量计的净电�
 ## 十、编译与验收
 
 ```sh
-cd /home/lizi/IOS/hakios-mtk
-src=logs/ufs-apfs-fstree-root-736/kernel-src
+cd /path/to/hakios-xnu-kernel
+src=xnu-src
 cmp -s "$src/bsd/dev/hakios.power.c"      mtk/mt6895/drivers/net/hakios.power.c &&
 cmp -s "$src/bsd/dev/hakios.battery.cpp"  mtk/mt6895/drivers/net/hakios.battery.cpp &&
 XNU_SRC="$src" bash tools/make-kernel.sh -j6

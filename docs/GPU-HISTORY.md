@@ -4,8 +4,7 @@
 （「M7 收到了启动请求，但一个指令都没执行」）已经被推翻了。搬出来是因为排查过程
 本身有参考价值——尤其是那几个「看着像 A、实际是 B」的判据。
 
-**今天的结论在 [README 的 GPU 段落](../../README.md#mali-g610csf-固件与-mcu) 和
-[gpu-m2c-992](gpu-m2c-992/README.md) 起的那几篇里程碑笔记里。**
+**今天的结论在 [GPU.md](GPU.md)、[GPU-PORT-GUIDE.md](GPU-PORT-GUIDE.md) 与 [RECENT-MILESTONES.md](RECENT-MILESTONES.md) 中。**
 
 读这篇时请记住两件事：
 
@@ -321,7 +320,7 @@ mali: pwr status 0x1fc / 0x1fc (F34/F38), gpufreq 0x4 (F3C); want 0x3ffc
 
 ## Codex round-1：冷启动写操作对账，先纠正证据错位
 
-完整分析与逐条差分见 [GPU round-1](docs/GPU-ROUND-1.md)。缺失的 2460 条冷轨迹从手机已有
+完整分析与逐条差分见 [GPU round-1](GPU-ROUND-1.md)。缺失的 2460 条冷轨迹从手机已有
 `/data/local/tmp/hist_before.txt` 恢复，rec136 的 AUTO 与 rec163 的 GLOBAL_IF 均对上。前文
 “启动前已经逐条对齐、只可能是 SoC 侧”的结论需要收回：rec0..135 有 67 次写，所给 logbook
 对应源码路径重建出 94 次写，其中 61 次同值、6 次值不同、27 次附加写。
@@ -342,7 +341,7 @@ reset 轨迹的 0 都在启动前；本机 reset 后也读 0。启动失败后�
 
 ## Codex round-2：五次真机对照均回 Android，MCU 仍未启动
 
-完整日志、镜像 MD5 与差分见 [GPU round-2](docs/GPU-ROUND-2.md)。五次分别是 mali=3 基线、
+完整日志、镜像 MD5 与差分见 [GPU round-2](GPU-ROUND-2.md)。五次分别是 mali=3 基线、
 完整 cold=1、仅 free-run、仅 AS2/AS3 MEMATTR、两项组合，全部确认回到 Android。
 完整启动四轮均无 GLOBAL_IF、哨兵未改、debug_top 保持 0x1b。free-run 目标
 `GLOBAL_CON=0x030e7701` 已回读；属性实验的实录恰好只改四字，两项单开/组合均不足以修复。
@@ -366,7 +365,7 @@ trial246低干扰trace=0已于round-3刷入并返回Android，仍未启动MCU。
 实录82 stores，相对236精确只有13条AS0块位置变化，offset/value多重集不变。GPU_STATUS为
 AUTO前0、后1；四个spin节点均top=0x1b，哨兵0xff5aa5f0未改，仍无GLOBAL_IF。
 用户额度限制取消本轮as0first=0重刷。206仅作历史参考，内核及free-run/MEMATTR配置不同；
-不称同内核单变量对照。详见 [round-4报告及完整文本证据](docs/GPU-ROUND-4.md)。本轮结束，等待指令。
+不称同内核单变量对照。详见 [round-4报告及完整文本证据](GPU-ROUND-4.md)。本轮结束，等待指令。
 
 ## 卡顿：软件渲染压在 4 个 999 MHz 核上
 

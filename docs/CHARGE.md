@@ -372,8 +372,8 @@ chg_ctrl=0       省略即 0（只读，除 vbus_mon 的 RMW 外不写任何寄�
 ### 编译
 
 ```sh
-cd /home/lizi/IOS/hakios-mtk
-src=logs/ufs-apfs-fstree-root-736/kernel-src
+cd /path/to/hakios-xnu-kernel
+src=xnu-src
 cmp -s "$src/bsd/dev/hakios.power.c"          mtk/mt6895/drivers/net/hakios.power.c &&
 cmp -s "$src/bsd/dev/hakios.battery.cpp"      mtk/mt6895/drivers/net/hakios.battery.cpp &&
 cmp -s "$src/bsd/dev/hakios.mt6895_i2c.c"     mtk/mt6895/drivers/i2c/hakios.mt6895_i2c.c &&

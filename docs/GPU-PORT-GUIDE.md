@@ -9,7 +9,9 @@
 tree/mtk/mt6895/drivers/gpu/
   hakios.mali610.c                内核驱动：GPUEB 上电、CSF 固件、MMU、CSG/CS、submit、syncobj
   hakios.mali610.cpp              UserClient：Panthor UAPI 的 ioctl 分发
+tree/xnu/files/iokit/Kernel/
   MiniIOMobileFramebuffer.cpp     显示：swap 队列、图层合成、scanout
+  MiniIOSurface.h / .cpp          IOSurface 内存管理与跨进程 Mali fence 时间线
 tree/userland/gpu/darwin-drm/
   drm_darwin.c                    libdrm 的 Darwin 垫片：把 drmIoctl 变成 IOConnectCallStructMethod
 tree/userland/gpu/vulkan/

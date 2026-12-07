@@ -89,18 +89,21 @@ MiniIOSurfaceClearKept  清掉「保留」标记
 
 ```
 tree/mtk/mt6895/drivers/gpu/
-  hakios.mali610.c       398,640 B   内核驱动
-  hakios.mali610.cpp      85,141 B   UserClient
-  MiniIOMobileFramebuffer.cpp 105,223 B   显示（含 MiniIOSurface 实现）
-  conf                       995 B   编译清单
+  hakios.mali610.c                内核驱动
+  hakios.mali610.cpp              UserClient
+  conf                            编译清单
+
+tree/xnu/files/iokit/Kernel/
+  MiniIOMobileFramebuffer.cpp     显示（含 swap 队列与 scanout）
+  MiniIOSurface.h / .cpp          MiniIOSurface 声明与实现
 
 tree/userland/gpu/
-  darwin-drm/drm_darwin.c            25,462 B
-  vulkan/vk_test.c                   17,882 B
-  metal/*.m / *.mm / build-bundle.sh    9 个文件
-  kernel-headers/MiniIOSurface.h      7,768 B   ← 新增
-  vendor/metal2vulkan-720ef1ce.tar.gz   17 MB   ← 新增
-  vendor/MaliMetal-ed4d5496.tar.gz     271 KB   ← 新增
+  darwin-drm/drm_darwin.c
+  vulkan/vk_test.c
+  metal/*.m / *.mm / build-bundle.sh
+  kernel-headers/MiniIOSurface.h
+  vendor/metal2vulkan-720ef1ce.tar.gz   17 MB
+  vendor/MaliMetal-ed4d5496.tar.gz     271 KB
 ```
 
 **`docs/GPU-PORT-GUIDE.md` 有完整的移植说明：接口清单、六个必踩的坑、验证标准。**
