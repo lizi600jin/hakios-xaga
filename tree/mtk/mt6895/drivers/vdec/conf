@@ -1,0 +1,10 @@
+# mtk/mt6895/drivers/vdec/conf: MT6895 VCP / MDP-IOMMU P1a driver.
+
+driver MT6895_VCP
+	file    bsd/dev/hakios.mt6895_vcp_core.c
+	file    bsd/dev/hakios.mt6895_vcp.c
+	requires MALI610
+	default n
+	help    MT6895 VCP/VDEC P1a control driver (/dev/hakios-vcp). Zero boot MMIO writes;
+	help    supports on-demand ro, hyp (0xbb00ffa4), p1a1 (MDP IOMMU 0x1e810000 selftest),
+	help    and p1a2 (READY-only + clean halt/stop + loader_return quarantine barrier).

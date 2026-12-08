@@ -658,6 +658,40 @@ enum {
 	kMaliPollError     = 3,
 };
 
+struct mali_xwait_snap {
+	struct mali_fence_timeline *tl;
+	uint64_t epoch;
+	uint64_t target_seq;
+	uint32_t slot;
+	uint32_t queue;
+	bool done;
+};
+
+static uint32_t gMaliSurfXwait = 1u;
+static uint32_t gMaliXwaitStrict = 1u; /* Sol R17-8 §5.4: fail-closed on timeout/error (mali_xwait_strict=0 to bypass) */
+static uint64_t gMaliXwaitHits = 0ull;
+static uint64_t gMaliXwaitTotalUs = 0ull;
+static uint64_t gMaliXwaitMaxUs = 0ull;
+static uint64_t gMaliXwaitHist[5] = { 0ull, 0ull, 0ull, 0ull, 0ull }; /* <1ms, <4ms, <16ms, <100ms, >=100ms */
+static uint64_t gMaliXwaitCancelled = 0ull;
+static uint64_t gMaliXwaitErrors = 0ull;
+static uint64_t gMaliXwaitTimeouts = 0ull;
+
+static void
+mali_xwait_record_latency(uint64_t waited_us)
+{
+	uint32_t b = (waited_us < 1000ull) ? 0u
+	    : (waited_us < 4000ull) ? 1u
+	    : (waited_us < 16000ull) ? 2u
+	    : (waited_us < 100000ull) ? 3u : 4u;
+	__atomic_add_fetch(&gMaliXwaitHist[b], 1ull, __ATOMIC_RELAXED);
+	uint64_t cur = __atomic_load_n(&gMaliXwaitMaxUs, __ATOMIC_RELAXED);
+	while (waited_us > cur &&
+	    !__atomic_compare_exchange_n(&gMaliXwaitMaxUs, &cur, waited_us,
+	        true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+	}
+}
+
 void
 hakios_mali_surface_release_fences(MiniIOSurface *surface)
 {
@@ -963,8 +997,9 @@ panthor_errno_to_ior(int err)
 	case ENOMEM:
 		return kIOReturnNoMemory;
 	case ENOSPC:
+		return kIOReturnNoSpace;
 	case EBUSY:
-		return kIOReturnNoResources;
+		return kIOReturnBusy;
 	case ENOENT:
 		return kIOReturnNotFound;
 	case ENXIO:
@@ -1028,6 +1063,8 @@ HakiosMali610::start(IOService *provider)
 	}
 	setProperty(kIOUserClientClassKey, "HakiosMali610UserClient");
 	setName("HakiosGPU");
+	(void)PE_parse_boot_argn("mali_surf_xwait", &gMaliSurfXwait, sizeof(gMaliSurfXwait));
+	(void)PE_parse_boot_argn("mali_xwait_strict", &gMaliXwaitStrict, sizeof(gMaliXwaitStrict));
 	registerService();
 	return true;
 }
@@ -1103,6 +1140,8 @@ class HakiosMali610UserClient : public IOUserClient
  bool teardownLocked(void);
  void ledger(const char *event, uint32_t vm, uint32_t group, uint32_t hw, int error);
 	void flushImportedSurfacesPreSubmitLocked(struct panthor_client_vm *vm);
+	uint32_t collectCrossSlotSurfaceFencesLocked(struct panthor_client_vm *vm,
+	    uint32_t my_slot, struct mali_xwait_snap *snap, uint32_t cap);
 	void tagImportedSurfacesPostSubmitLocked(struct panthor_client_vm *vm,
 	    uint32_t hw_group, uint32_t queue_idx, uint64_t gpu_seq,
 	    struct mali_fence_timeline *tl,
@@ -1490,6 +1529,124 @@ HakiosMali610UserClient::flushImportedSurfacesPreSubmitLocked(struct panthor_cli
 		}
 		flushOneSurfaceBackingLocked(meta);
 	}
+}
+
+static void
+addOneCrossSlotSurfaceLocked(MiniIOSurface *surf, uint32_t my_slot,
+    struct mali_xwait_snap *snap, uint32_t *snap_count, uint32_t cap)
+{
+	if (surf == NULL || snap == NULL || snap_count == NULL) {
+		return;
+	}
+	for (uint32_t s = 0u; s < MINISURF_MALI_SLOTS; s++) {
+		/*
+		 * Never wait on subqueues (q=0/1/2/3) of our OWN CSG slot: PanVK splits
+		 * interdependent vertex/tiler, fragment, and compute streams across queues
+		 * within one group using GPU hardware SYNC_WAIT barriers (boot-1158 proved
+		 * waiting on s == my_slot && q != my_queue self-deadlocks q=1/q=2 on q=0).
+		 */
+		if (s == my_slot) {
+			continue;
+		}
+		for (uint32_t q = 0u; q < MINISURF_MALI_QUEUES; q++) {
+			struct minisurf_mali_pending *p = &surf->maliPending[s][q];
+			if (p->timeline == NULL || p->target_seq == 0ull) {
+				continue;
+			}
+			bool merged = false;
+			for (uint32_t j = 0u; j < *snap_count; j++) {
+				if (snap[j].tl == p->timeline && snap[j].epoch == p->epoch &&
+				    snap[j].queue == q) {
+					if (p->target_seq > snap[j].target_seq) {
+						snap[j].target_seq = p->target_seq;
+					}
+					merged = true;
+					break;
+				}
+			}
+			if (merged) {
+				continue;
+			}
+			int st = hakios_mali610_timeline_query_terminal_status(
+			    p->timeline, p->epoch, q, p->target_seq);
+			if (st == kMaliPollPending && *snap_count < cap) {
+				hakios_mali610_timeline_retain(p->timeline);
+				uint32_t idx = (*snap_count)++;
+				snap[idx].tl = p->timeline;
+				snap[idx].epoch = p->epoch;
+				snap[idx].target_seq = p->target_seq;
+				snap[idx].slot = s;
+				snap[idx].queue = q;
+				snap[idx].done = false;
+			}
+		}
+	}
+}
+
+uint32_t
+HakiosMali610UserClient::collectCrossSlotSurfaceFencesLocked(struct panthor_client_vm *vm,
+    uint32_t my_slot, struct mali_xwait_snap *snap, uint32_t cap)
+{
+	MiniIOSurface *seen[64];
+	uint32_t seen_count = 0u;
+	uint32_t snap_count = 0u;
+
+	if (vm != NULL) {
+		for (struct panthor_binding *n = vm->bindings; n != NULL; n = n->next) {
+			if (n->backing == NULL) {
+				continue;
+			}
+			struct panthor_bo *meta = &n->backing->value;
+			if (!meta->imported || meta->surface == NULL) {
+				continue;
+			}
+			bool dup = false;
+			for (uint32_t i = 0u; i < seen_count; i++) {
+				if (seen[i] == meta->surface) {
+					dup = true;
+					break;
+				}
+			}
+			if (dup) {
+				continue;
+			}
+			if (seen_count < 64u) {
+				seen[seen_count++] = meta->surface;
+			}
+			addOneCrossSlotSurfaceLocked(meta->surface, my_slot,
+			    snap, &snap_count, cap);
+		}
+	}
+
+	uint32_t limit = fSurfaceBoOverflow ? PANTHOR_MAX_BOS : fSurfaceBoCount;
+	for (uint32_t i = 0u; i < limit; i++) {
+		struct panthor_bo *b = fSurfaceBoOverflow
+		    ? (fBos != NULL && fBos[i].memory != NULL ? &fBos[i] : NULL)
+		    : bo(fSurfaceBoHandles[i]);
+		if (b == NULL) {
+			continue;
+		}
+		struct panthor_bo *meta = b->backing != NULL ? &b->backing->value : b;
+		if (!meta->imported || meta->surface == NULL) {
+			continue;
+		}
+		bool dup = false;
+		for (uint32_t k = 0u; k < seen_count; k++) {
+			if (seen[k] == meta->surface) {
+				dup = true;
+				break;
+			}
+		}
+		if (dup) {
+			continue;
+		}
+		if (seen_count < 64u) {
+			seen[seen_count++] = meta->surface;
+		}
+		addOneCrossSlotSurfaceLocked(meta->surface, my_slot,
+		    snap, &snap_count, cap);
+	}
+	return snap_count;
 }
 
 static void
@@ -2682,6 +2839,7 @@ HakiosMali610UserClient::groupSubmit(struct drm_panthor_group_submit *req)
 		return kIOReturnNotFound;
 	}
 
+	bool batch_xwaited = false;
 	for (uint32_t i = 0; i < req->queue_submits.count; i++) {
 		struct drm_panthor_queue_submit qs;
 		int cerr = panthor_copyin_stride(req->queue_submits.array,
@@ -2737,12 +2895,161 @@ HakiosMali610UserClient::groupSubmit(struct drm_panthor_group_submit *req)
 			}
 		}
 
-		/* 2. Validate signal sync_ops before enqueuing hardware job. */
-		IOLockLock(gPanthorLock);
-		if (fGroups[req->group_handle - 1u] != hw_group) {
+		/*
+		 * 1b. Implicit cross-slot/cross-queue GPU-to-GPU IOSurface fence wait
+		 * (dma_resv semantics): CoreAnimation passes IOSurface IDs between apps
+		 * (e.g. Metal/PanVK Runner on CSG slot 2) and backboardd (GLES on CSG slot 0)
+		 * without DRM syncobjs. Wait on already-submitted hardware fences from other
+		 * (slot, queue) pairs sharing any imported surface so compositor never samples
+		 * mid-draw and producer never clears mid-composite. Do NOT clear maliPending
+		 * here so MiniIOSurfaceDrawn() still invalidates CPU dcache when needed.
+		 * Exits with gPanthorLock HELD so the fast path (zero pending cross-slot work)
+		 * adds no extra lock round-trip and no TOCTOU window.
+		 */
+		const uint32_t kMaxXwaitPasses = 2u;
+		const uint64_t kXwaitBudgetNs = 500ull * NSEC_PER_MSEC;
+		uint64_t xwait_deadline_ns = 0ull;
+		struct panthor_client_vm *submit_vm = NULL;
+		for (uint32_t xpass = 0u; ; xpass++) {
+			IOLockLock(gPanthorLock);
+			if (__atomic_load_n(&fClosing, __ATOMIC_ACQUIRE) ||
+			    fGroups[req->group_handle - 1u] != hw_group) {
+				IOLockUnlock(gPanthorLock);
+				return kIOReturnNotFound;
+			}
+			submit_vm = findClientVmLocked(fGroupVms[req->group_handle - 1u]);
+			struct mali_xwait_snap xsnap[32];
+			uint32_t xcount = 0u;
+			if (!batch_xwaited && gMaliSurfXwait != 0u && qs.stream_size != 0u &&
+			    hw_group >= 1u && hw_group <= MINISURF_MALI_SLOTS &&
+			    xpass < kMaxXwaitPasses) {
+				xcount = collectCrossSlotSurfaceFencesLocked(submit_vm,
+				    hw_group - 1u, xsnap, 32u);
+			}
+			if (xcount == 0u) {
+				if (qs.stream_size != 0u) {
+					batch_xwaited = true;
+				}
+				break;
+			}
 			IOLockUnlock(gPanthorLock);
-			return kIOReturnNotFound;
+
+			uint64_t t0_ns = panthor_now_ns();
+			if (xwait_deadline_ns == 0ull) {
+				xwait_deadline_ns = t0_ns + kXwaitBudgetNs;
+			}
+			bool x_timed_out = false;
+			bool x_error = false;
+			bool x_cancelled = false;
+			uint32_t src_slots = 0u;
+			for (uint32_t xi = 0u; xi < xcount; xi++) {
+				src_slots |= (1u << xsnap[xi].slot);
+			}
+			for (uint32_t spin = 0u; ; spin++) {
+				bool any_pending = false;
+				for (uint32_t xi = 0u; xi < xcount; xi++) {
+					if (xsnap[xi].done) {
+						continue;
+					}
+					int st = hakios_mali610_timeline_poll_status(
+					    xsnap[xi].tl, xsnap[xi].epoch,
+					    xsnap[xi].queue, xsnap[xi].target_seq);
+					if (st == kMaliPollComplete) {
+						xsnap[xi].done = true;
+					} else if (st == kMaliPollPending) {
+						any_pending = true;
+					} else if (st == kMaliPollCancelled) {
+						/* Cleanly exited/quiesced producer: DMA stopped, do not wedge compositor. */
+						xsnap[xi].done = true;
+						x_cancelled = true;
+					} else {
+						/* kMaliPollError (quarantined/faulted producer): unsafe surface state. */
+						xsnap[xi].done = true;
+						x_error = true;
+					}
+				}
+				if (!any_pending || (x_error && gMaliXwaitStrict != 0u)) {
+					break;
+				}
+				if (panthor_now_ns() >= xwait_deadline_ns) {
+					x_timed_out = true;
+					break;
+				}
+				if (spin < 8u) {
+					delay(25);
+				} else {
+					IOSleep(1);
+				}
+			}
+			uint64_t waited_us = (panthor_now_ns() - t0_ns) / 1000ull;
+			for (uint32_t xi = 0u; xi < xcount; xi++) {
+				hakios_mali610_timeline_release(xsnap[xi].tl);
+			}
+			uint64_t hits = __atomic_add_fetch(&gMaliXwaitHits, 1ull, __ATOMIC_RELAXED);
+			uint64_t tot_us = __atomic_add_fetch(&gMaliXwaitTotalUs, waited_us, __ATOMIC_RELAXED);
+			mali_xwait_record_latency(waited_us);
+			if (x_cancelled) {
+				uint64_t cn = __atomic_add_fetch(&gMaliXwaitCancelled, 1ull, __ATOMIC_RELAXED);
+				if (cn <= 8ull) {
+					IOLog("mali: xwait cancelled (quiesced) pid=%d grp=%u q=%u src=0x%x waited=%lluus\n",
+					    fPid, hw_group, qs.queue_index, src_slots,
+					    (unsigned long long)waited_us);
+				}
+			}
+			if (x_error) {
+				uint64_t errs = __atomic_add_fetch(&gMaliXwaitErrors, 1ull, __ATOMIC_RELAXED);
+				if (errs <= 16ull) {
+					IOLog("mali: xwait error pid=%d grp=%u q=%u src=0x%x count=%u waited=%lluus strict=%u\n",
+					    fPid, hw_group, qs.queue_index, src_slots, xcount,
+					    (unsigned long long)waited_us, gMaliXwaitStrict);
+				}
+				if (gMaliXwaitStrict != 0u) {
+					/* Fail-closed (Sol R17-8 §5.4): abort submit before enqueuing hardware job. */
+					return kIOReturnAborted;
+				}
+			}
+			if (x_timed_out) {
+				uint64_t to = __atomic_add_fetch(&gMaliXwaitTimeouts, 1ull, __ATOMIC_RELAXED);
+				if (to <= 16ull) {
+					IOLog("mali: xwait timeout pid=%d grp=%u q=%u src=0x%x count=%u waited=%lluus strict=%u\n",
+					    fPid, hw_group, qs.queue_index, src_slots, xcount,
+					    (unsigned long long)waited_us, gMaliXwaitStrict);
+				}
+				if (gMaliXwaitStrict != 0u) {
+					/* Fail-closed (Sol R17-8 §5.4): refuse to sample/clear mid-draw surface. */
+					return kIOReturnTimeout;
+				}
+				batch_xwaited = true;
+				IOLockLock(gPanthorLock);
+				if (__atomic_load_n(&fClosing, __ATOMIC_ACQUIRE) ||
+				    fGroups[req->group_handle - 1u] != hw_group) {
+					IOLockUnlock(gPanthorLock);
+					return kIOReturnNotFound;
+				}
+				submit_vm = findClientVmLocked(fGroupVms[req->group_handle - 1u]);
+				break;
+			}
+			if (hits == 1ull || (hits % 256ull) == 0ull) {
+				IOLog("mali: xwait hits=%llu last=%lluus avg=%lluus max=%lluus "
+				    "hist=[%llu,%llu,%llu,%llu,%llu] can=%llu err=%llu to=%llu "
+				    "pid=%d grp=%u src=0x%x\n",
+				    (unsigned long long)hits,
+				    (unsigned long long)waited_us,
+				    (unsigned long long)(tot_us / hits),
+				    (unsigned long long)__atomic_load_n(&gMaliXwaitMaxUs, __ATOMIC_RELAXED),
+				    (unsigned long long)__atomic_load_n(&gMaliXwaitHist[0], __ATOMIC_RELAXED),
+				    (unsigned long long)__atomic_load_n(&gMaliXwaitHist[1], __ATOMIC_RELAXED),
+				    (unsigned long long)__atomic_load_n(&gMaliXwaitHist[2], __ATOMIC_RELAXED),
+				    (unsigned long long)__atomic_load_n(&gMaliXwaitHist[3], __ATOMIC_RELAXED),
+				    (unsigned long long)__atomic_load_n(&gMaliXwaitHist[4], __ATOMIC_RELAXED),
+				    (unsigned long long)__atomic_load_n(&gMaliXwaitCancelled, __ATOMIC_RELAXED),
+				    (unsigned long long)__atomic_load_n(&gMaliXwaitErrors, __ATOMIC_RELAXED),
+				    (unsigned long long)__atomic_load_n(&gMaliXwaitTimeouts, __ATOMIC_RELAXED),
+				    fPid, hw_group, src_slots);
+			}
 		}
+
+		/* 2. Validate signal sync_ops before enqueuing hardware job (gPanthorLock held). */
 		for (uint32_t s = 0; s < qs.syncs.count; s++) {
 			struct drm_panthor_sync_op sop;
 			if (panthor_copyin_stride(qs.syncs.array, qs.syncs.stride, s,
@@ -2758,7 +3065,6 @@ HakiosMali610UserClient::groupSubmit(struct drm_panthor_group_submit *req)
 		}
 
 		/* 3. Flush CPU-cached MiniIOSurface pixels (VM bindings + handles) before enqueuing GPU job. */
-		struct panthor_client_vm *submit_vm = findClientVmLocked(fGroupVms[req->group_handle - 1u]);
 		flushImportedSurfacesPreSubmitLocked(submit_vm);
 
 		uint64_t gpu_seq = 0ull;
@@ -3566,8 +3872,17 @@ HakiosMali610UserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			{ 0x14416000ull, 0x14416018ull, "merge1", true },
 			{ 0x1c001e34ull, 0x1c001e3cull, "spm_vde_pwr", true },
 			{ 0x1c001e64ull, 0x1c001e74ull, "spm_mm_pwr", true },
+			{ 0x1c001f08ull, 0x1c001f0cull, "spm_f08", true },
 			{ 0x1c001f34ull, 0x1c001f3cull, "spm_pwr_sta", true },
+			{ 0x10000030ull, 0x10000034ull, "topckgen_cfg2", true },
 			{ 0x1e800100ull, 0x1e800104ull, "mminfra_cg0", true },
+			/* Sol R17-4 guarded RO normal bank0 MDP IOMMU (0x1e810000) single-reg candidates only (NO bank1..4, NO DISP 0x1e802000). */
+			{ 0x1e810000ull, 0x1e810004ull, "mdp_mmu_pt", true },
+			{ 0x1e810048ull, 0x1e81004cull, "mdp_mmu_misc", true },
+			{ 0x1e810050ull, 0x1e810058ull, "mdp_mmu_dcm", true },
+			{ 0x1e810110ull, 0x1e810118ull, "mdp_mmu_ctrl", true },
+			{ 0x1e810120ull, 0x1e810128ull, "mdp_mmu_int", true },
+			{ 0x1e81012cull, 0x1e810130ull, "mdp_mmu_cpe", true },
 			/* SMI_DISP_COMM (0x1e801000) & SMI_MDP_COMM (0x1e80f000) */
 			{ 0x1e801100ull, 0x1e801124ull, "smi_disp_l1", true },
 			{ 0x1e801220ull, 0x1e801224ull, "smi_disp_bus", true },

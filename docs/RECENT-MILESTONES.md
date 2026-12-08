@@ -1,4 +1,4 @@
-# 近期实机里程碑（2026-12-01 ～ 2026-12-07）
+# 近期实机里程碑（2026-12-01 ～ 2026-12-08）
 
 本文汇总 `xaga`（Redmi Note 11T Pro / POCO X4 GT，MT6895）在 2026 年 12 月上旬完成并经真机验收的核心工程进展，作为主页 [README.md](../README.md) 与专题文档的补充索引。
 
@@ -65,8 +65,38 @@ dvfsrc=2 dvfsrc_dram=7 dvfsrc_hrt=113 smi_qos=1 fb_dirty=1 ovl_l1_off=2
 
 ---
 
-## 五、当前进行中工作（Round 17+）
+## 五、2026-12-08 真机突破：干净 `RETURN` 修复与 VCP/VDEC P1a → P2a 全阶段闭环（Round 17）
 
-1. **系统级 Metal 渐进放行**：当前 `backboardd` 走 Panfrost OpenGL ES、第三方 App 走 PanVK / `HakiosMetal`（`metal=1` 白名单模式）；在完成跨进程 IOSurface fence 与 `boSync` 验收后，计划按 `Preferences → 单个 UIKit App → SpringBoard → backboardd` 分阶段推进。
-2. **MT6895 硬件视频解码（VCP/VDEC → VideoToolbox）**：已完成 P0 只读 MMIO 勘测，确认 LK 移交后 VCP 电源域与 SRAM 保持上电，且 20F66 dyld cache 具备 `VTRegisterVideoDecoderWithInfo`；当前正在准备 VCP/VDEC 驱动原型与安全退出路径（不含任何专有固件二进制）。
+### 1. 彻底解决 `hakid RETURN` 花屏、卡死与 Android 黑屏（3/3 真机 PASS）
+
+针对 `RETURN` 回退偶发花屏、`ufs-read guard` 挂死及退回 Android 无画面问题，定位并一次修复三处根因：
+
+- **保留 BL31 DVFSRC 引导锁**：在 [hakios.mt6895_i2c.c](../tree/mtk/mt6895/drivers/i2c/hakios.mt6895_i2c.c) 中当 `mode==2 && target_dram>=7` 时跳过一次性 BL31 `MTK_SIP_DVFSRC_START`，保持 `SW_BW_6=0x3ff`（6400 MHz / 750 mV）跨越 `mtkloader` 与 Android 早期引导，交由 Android `mtk_dvfsrc_start.ko` 在 `late_initcall` 正常释放并动态降频。
+- **停核前 RDMA 帧尾恢复 OVL0/1 L1**：新增 `hakios_mt6895_ovl_prepare_return()` 在双路 RDMA 帧尾窗口（`2400 < out_y < 2460`）且停核前成对恢复 OVL L1，消除 `BYPASS_SHADOW=1` 中途改写引发的撕裂花屏。
+- **停核前无锁排空 UFS `twoblock` 活动租约**：在 [hakios.mt6895_ufs_twoblock.c](../tree/xnu/files/bsd/dev/ufs_twoblock/hakios.mt6895_ufs_twoblock.c)、[hakios.mt6895_usb.c](../tree/mtk/mt6895/drivers/usb/hakios.mt6895_usb.c) 与 [loader_return.c](../tree/xnu/files/osfmk/arm64/loader_return.c) 中接入 `__ATOMIC_SEQ_CST` 准入拦截与 `hakios_mt6895_ufs_twoblock_stop()`，避免停核打断活动 UFS I/O 触发 `UR_POISONED`。
+- **真机验收**（`boot-1169` / `boot-1170` / `boot-1171`）：连续 **3/3 次 `RETURN`（29 s / 28 s / 29 s）零花屏、Android 正常亮屏显示、动态调频恢复正常**。
+
+### 2. Mali-G610 跨进程同步加固（`mali_surf_xwait`）
+
+- 在 [hakios.mali610.cpp](../tree/mtk/mt6895/drivers/gpu/hakios.mali610.cpp) 中实现严格 fail-closed `mali_surf_xwait`（附加微秒分桶直方图遥测，映射 `ENOSPC`/`EBUSY` 避免槽位耗尽误报），宿主机 [test_r17_spec_a.cpp](../tree/tools/tests/test_r17_spec_a.cpp) **9/9 PASS**，真机 `metal_smoke` / `metal_render_smoke` 与长稳运行零回归。
+
+### 3. MT6895 VCP/VDEC 硬件解码驱动 Bring-up（P1a → P1b → P2a 真机验证）
+
+新增纯 C99 核内驱动 [hakios.mt6895_vcp_core.h](../tree/mtk/mt6895/drivers/vdec/hakios.mt6895_vcp_core.h)、[hakios.mt6895_vcp_core.c](../tree/mtk/mt6895/drivers/vdec/hakios.mt6895_vcp_core.c)、[hakios.mt6895_vcp.c](../tree/mtk/mt6895/drivers/vdec/hakios.mt6895_vcp.c)、用户态控制工具 [vcpctl.c](../tree/userland/src/vcpctl.c) 与 **10 套宿主机 ASan+UBSan 故障注入测试** [test_r17_vcp_p1a.c](../tree/tools/tests/test_r17_vcp_p1a.c)（10/10 PASS），在不触碰 `DISP IOMMU (0x1e802000)` 与 `LARB NON_SEC_CON` 红线的前提下完成以下真机里程碑（均采用冷复位隔离，未发 `RETURN`）：
+
+| 阶段 | 真机镜像 | 实测结果（零 MDP IOMMU 故障） |
+| :--- | :---: | :--- |
+| **P1a-1 EL2 hyp MDP IOMMU** | `boot-1160` | 探测 `0xbb00ffa4=1`（GenieZone hyp 模式），注册 6 条 `type=1` 域规则（`0xbb00ffa5`），完成 8 区 `domain 7` 页表 + `0xbb00ffa7` 同步 + TLBI + 清理恢复 |
+| **P1a-2 VCP 启动 `READY1`** | `boot-1165..1167` | 通过 `0xc2000514` 初始化 bank1..4 并关中断，`DAPC_ON` → `mmup_sel 0→5` → `RESET_RELEASE`，稳定在 **~13–16 ms** 收到 `READY1 0x40000` |
+| **P1b `QUERY8` / `QUERY9`** | `boot-1170` | 经 `mbox0` 完成 `A006→C005/t6→D005→B006`：`QUERY8`（1536 B / 30 项，含 `NV12/MM21` 等 19 种输出与 `H264/H265/HEIF/VP90/AV10` 等 10 种编码）与 `QUERY9`（4608 B / 9 项，H.264 4K `4096×2176`）均 `rc=0` PASS |
+| **P2a 协议生命周期** | `boot-1175` | `A000 INIT → C005/t6 → C009/D008 (×4 命中 H.264) → C005/t0 (×2 / 10 页 MDP d8) → B000 VSI → A003 DEINIT → C006/D006 (仅逻辑释放) → B003`，全链路 11 条 RX **`rc=0`（`4149 us`）** |
+| **P2a-power `VDE0/VDE1` 上下电** | `boot-1176` | 严格按 `mtk-scpsys-mt6895` PD21/PD22 表执行 `VDE0→VDE1` 上电（`0x1112 → 0xc000000d`，LARB subsys CG=1，四级 `infracfg` bus-protect 逆序解除）→ 只读校验 → 逆序 `VDE1→VDE0` 下电（回落 `0x1112`，四级 STA 全 ACK），**`396 us` PASS**，共享父域 `MM_INFRA` 无影响 |
+| **P2a-header-parse 探针** | `boot-1177` | `A005 SET_PARAM type=1`（`B005 status=0` PASS）+ `MDP d0 (0x04000000)` 1 页 64×64 H.264 `SPS+PPS` 直接 `0xbb00ffa7`（无 `ffa5`，`r0=0` PASS）+ `A001` 续分 4 个 `d8` 工作槽（`c5t0=6/14p`）并采集只读 `vcp_bus_tracker (0x1ec52000)` |
+
+---
+
+## 六、当前进行中工作（Round 17+）
+
+1. **MT6895 硬件视频解码 P2b（单帧像素解码 → VideoToolbox）**：已完成 P1a/P1b/P2a 全部基础门控；下一步需将 `VDE0/VDE1` 上下电与 `A001` 首头解析联调，并收口 `UBE_LAT`（`LARB5 / DISP IOMMU 0x1e802000`）隔离证明与 `hart0`（`pc0=0xb790`）完整停机路径。
+2. **系统级 Metal 渐进放行**：结合真机多客户端交互采样 `mali: xwait` 延迟直方图，按 `Preferences → MobileSafari / 单个 UIKit App → SpringBoard → backboardd` 分阶段推进。
 3. **音频 PCM 输出路由与快充控制**：蓝牙 A2DP 已可用（见 [AUDIO.md](AUDIO.md)），双扬声器 HAL 绑定与 MIPPS 协议快充（见 [CHARGE.md](CHARGE.md)）仍在持续推进中。

@@ -51,18 +51,19 @@
 
 This project ports **XNU 22.5.0** and **iOS 16.5 (`20F66`) userland** to the **Redmi Note 11T Pro / POCO X4 GT** (`xaga`, **MediaTek Dimensity 8100 / MT6895 + Mali-G610 MC6**), built on top of upstream [HakiOS (`hakios-xnu-kernel`)](https://github.com/oosexgang/hackios-xnu-kernel). Instead of relying on UEFI, a bare-metal **`mtkloader`** boots directly from stock LK, loads XNU and the system volume over UFS, and supports safely chain-returning to stock Android via `hakid RETURN`.
 
-### Verified On-Device Status (as of 2026-12-07)
+### Verified On-Device Status (as of 2026-12-08)
 
 - **8-Core SMP + 4.42 GiB Usable RAM**: Full 8-core ARM64 bring-up (up to 2.85 GHz). Based on live `/proc/iomem` boundaries, `XNU_MEM_SIZE` is expanded to `0x11b000000` (`hw.memsize = 4,747,952,128`, +432 MiB headroom) together with `mtkloader`'s `watcher_l1` page table (`i < 9`), yielding ~1.15 GiB free at boot.
 - **UFS HS-G4 Storage & Persistent `/private/var`**: Bare-metal, MMU-off UFS host driver reads the 2.32 GiB `system.apfs` image; XNU storage drivers mount persistent read/write `/private/var` (64 GiB), preserving app data, Dock layout, and settings across reboots.
 - **Mali-G610 MC6 CSF GPU Acceleration**: Full hardware stack through GPUEB power-on, all 12 MFG power domains, CSF firmware loading, MMU/CSG/CS scheduling, and native Panthor UAPI:
   - `backboardd` renders via Mesa **Panfrost OpenGL ES**;
-  - Third-party apps run on Mesa **PanVK + `HakiosMetal`** (with 4× MSAA resolve, Round 14 P0 safety ledger, D1 **1-queue single-CSG sharing**, and Round 17 cross-process `MiniIOSurface` Mali fence timelines).
-- **1080×2460 Display Bandwidth Optimization (Zero-Flicker Baseline)**: Frozen Round 16 baseline `dvfsrc=2 dvfsrc_dram=7 dvfsrc_hrt=113 smi_qos=1 fb_dirty=1 ovl_l1_off=2` — enabling DVFSRC 6400 MHz / 750 mV and 26 stock SMI QoS registers, skipping 87–95% of CPU WC framebuffer writes via `fb_dirty=1`, and cleanly disabling redundant LK OVL0/1 L1 scanout inside the dual-RDMA frame-end window. Result: **zero flicker on SpringBoard and translucent Settings scrolling** (144 Hz panel also verified at 126 fps double-buffered).
+  - Third-party apps run on Mesa **PanVK + `HakiosMetal`** (with 4× MSAA resolve, Round 14 P0 safety ledger, D1 **1-queue single-CSG sharing**, and Round 17 fail-closed cross-process `MiniIOSurface` Mali fence timelines with `ENOSPC`/`EBUSY` attribution).
+- **1080×2460 Display Bandwidth Optimization & Clean Zero-Garble `RETURN`**: Frozen Round 16 baseline `dvfsrc=2 dvfsrc_dram=7 dvfsrc_hrt=113 smi_qos=1 fb_dirty=1 ovl_l1_off=2` — enabling DVFSRC 6400 MHz / 750 mV and 26 stock SMI QoS registers, skipping 87–95% of CPU WC framebuffer writes via `fb_dirty=1`, and cleanly disabling redundant LK OVL0/1 L1 scanout inside the dual-RDMA frame-end window. On 2026-12-08, all three `hakid RETURN` regression root causes were fixed (preserving BL31 `SW_BW_6=0x3ff` 6400 MHz boot lock, restoring OVL0/1 L1 inside the dual-RDMA tail window before SMP stop, and lock-free draining active UFS `twoblock` leases pre-stop), achieving **3/3 clean 28–29 s zero-garble returns to Android with working display output**.
+- **MT6895 VCP/VDEC Hardware Video Decode Bring-Up (P1a → P1b → P2a Silicon Verified)**: Pure C99 kernel core ([hakios.mt6895_vcp_core.c](tree/mtk/mt6895/drivers/vdec/hakios.mt6895_vcp_core.c), zero proprietary firmware distributed) verified on real MT6895 silicon through GenieZone EL2 hyp MDP IOMMU (`0xbb00ffa4/ffa5/ffa7` + TLBI), VCP `READY1 0x40000` boot, `mbox0` VDEC `QUERY8/QUERY9` capability enumeration (10 codecs incl. 4K `H264/H265/VP90/AV10` + 19 capture formats incl. `NV12/MM21`), full H.264 instance lifecycle `A000 INIT → C005/t6 → C009/D008 → C005/t0 (MDP d8) → B000 VSI → A003 DEINIT → C006/D006 → B003` (4.1 ms, zero IOMMU faults), isolated `VDE0/VDE1` power-domain ON/OFF cycle (`396 us`), and `A005/type=1` + `MDP d0 (0x04000000)` `0xbb00ffa7` header-parse probe (**10/10** VCP + **9/9** Spec-A host ASan+UBSan suites passing).
 - **Wi-Fi, Bluetooth, USB & Peripherals**: MT6637 CONNSYS **Wi-Fi (`en1`)** connects to the real internet with 2.4 GHz ↔ 5 GHz roaming; **Bluetooth A2DP** pairs headsets with working audio playback and volume control; **USB CDC-ECM** networking and the `hakid` maintenance daemon work reliably; Novatek NT36672E multitouch (with watchdog firmware auto-recovery), power/volume keys, backlight dimming, and `AppleSmartBattery` / VBUS telemetry are verified on hardware.
 - **Third-Party iOS Apps & Chinese Typography**: Local app installation/registration tooling plus full **36-weight PingFang** (SC/TC/HK, +53 KiB total, 36/36 verified via CoreText) support enable real third-party iOS/Flutter apps (e.g., **PiliPlus**, complete with Chinese text rendering and `TextureSW` video playback).
 
-> Detailed Dec 1–7 engineering notes and test metrics are documented in [`docs/RECENT-MILESTONES.md`](docs/RECENT-MILESTONES.md).
+> Detailed Dec 1–8 engineering notes and test metrics are documented in [`docs/RECENT-MILESTONES.md`](docs/RECENT-MILESTONES.md).
 
 ---
 
@@ -70,7 +71,7 @@ This project ports **XNU 22.5.0** and **iOS 16.5 (`20F66`) userland** to the **R
 
 | Area | Current Status & Details |
 | :--- | :--- |
-| **Hardware Video Decode (VCP/VDEC → VideoToolbox)** | 🚧 **In Development**: On-device protocol analysis is complete and P0 MMIO reads confirm LK keeps the VCP power domain and SRAM powered; `20F66` dyld cache exports `VTRegisterVideoDecoderWithInfo`. Prototyping VCP/VDEC bring-up and clean quiesce; apps currently use software decode. |
+| **Hardware Video Decode (VCP/VDEC → VideoToolbox)** | 🚧 **P2a Silicon Verified, P2b Pixel Decode Gated**: On-device verified through P1a (EL2 hyp MDP IOMMU + `READY1 0x40000`), P1b (`QUERY8/9` capability tables), P2a protocol lifecycle (`A000→B000→A003→B003` with MDP `d8` work buffers), P2a-power (`VDE0/VDE1` safe ON/OFF in `396 us`), and `A005/t1` + `MDP d0` mapping. P2b single-frame pixel decode (`UBE_LAT`/DISP isolation, `VDE0/1` active decode, and full `hart0` halt) remains gated; apps currently use software decode. |
 | **System-Wide Metal Rollout** | 🚧 **Staged Rollout**: Currently running in `metal=1` whitelist mode (third-party apps on Metal/PanVK, `backboardd` on Panfrost GLES). Cross-process host IOSurface fencing and `boSync` coherency are being finalized ahead of staged rollout (`Preferences → UIKit App → SpringBoard → backboardd`). |
 | **Onboard Dual Speakers** | 🟡 **Bluetooth A2DP Works**: Hardware path (AFE I2S3 → dual TFA9873 amps) has produced audio, while iOS userland `Audio/Plug-Ins/HAL` binding is still being resolved (see [`docs/AUDIO.md`](docs/AUDIO.md)). |
 | **Fast-Charge Control** | 🟡 **Telemetry Working, Control Pending**: Charging currently stays at stock MT6375 5 V / 500 mA; TCPC PD negotiation, SC8561 charge pump, and MIPPS 67 W control are planned (see [`docs/CHARGE.md`](docs/CHARGE.md)). |
@@ -94,7 +95,8 @@ This project ports **XNU 22.5.0** and **iOS 16.5 (`20F66`) userland** to the **R
 | **USB Gadget & Daemon** | MTU3 USB CDC-ECM (`en0`) + `hakid` (TCP `:2222`) | ✅ | [`hakios.mt6895_usb.c`](tree/mtk/mt6895/drivers/usb/hakios.mt6895_usb.c) · [`hakid.c`](tree/userland/src/hakid.c) · [`net_test.m`](tree/userland/src/net_test.m) |
 | **Battery & Power** | NFG1000B fuel gauge (I²C-7) + MT6375 (I²C-5) + `AppleSmartBattery` | 🟡 | [`hakios.power.c`](tree/mtk/mt6895/drivers/net/hakios.power.c) · [`hakios.battery.cpp`](tree/mtk/mt6895/drivers/net/hakios.battery.cpp) · [`hakios.mt6895_chg_arbiter.c`](tree/mtk/mt6895/drivers/net/hakios.mt6895_chg_arbiter.c) · [`hakios.mt6895_i2c.c`](tree/mtk/mt6895/drivers/i2c/hakios.mt6895_i2c.c) |
 | **Headset / Speaker Audio** | MT6368 ACCDET + AFE I2S3 / dual TFA9873 (HAL bind pending) | 🚧 | [`hakios.mt6895_headset.c`](tree/mtk/mt6895/drivers/audio/hakios.mt6895_headset.c) · [`test-headset.py`](tree/mtk/tools/test-headset.py) |
-| **HW Video Decode / Modem / Camera** | MT6895 VCP/VDEC (WIP) / DPMAIF cellular / Camera | 🚧 / ⬜ | [`hakios.mt6895_cell.c`](tree/mtk/mt6895/drivers/net/hakios.mt6895_cell.c) |
+| **HW Video Decode (VCP/VDEC)** | MT6895 VCP + MDP IOMMU hyp + VDE0/1 PD (P1a/P1b/P2a silicon PASS; P2b pixel decode WIP) | 🚧 | [`hakios.mt6895_vcp_core.c`](tree/mtk/mt6895/drivers/vdec/hakios.mt6895_vcp_core.c) · [`hakios.mt6895_vcp.c`](tree/mtk/mt6895/drivers/vdec/hakios.mt6895_vcp.c) · [`vcpctl.c`](tree/userland/src/vcpctl.c) · [`test_r17_vcp_p1a.c`](tree/tools/tests/test_r17_vcp_p1a.c) |
+| **Modem / Camera** | DPMAIF cellular / Camera | ⬜ | [`hakios.mt6895_cell.c`](tree/mtk/mt6895/drivers/net/hakios.mt6895_cell.c) |
 
 > Legend: ✅ Verified on device · 🟡 Core working, advanced features in progress · 🚧 Work in progress · ⬜ Not started
 
@@ -138,7 +140,7 @@ hakios-xaga/
 │   │   ├── loader/                 # Bare-metal mtkloader (4.42 GiB, UFS HS-G4, lease guard, logbook)
 │   │   ├── mt6895/
 │   │   │   ├── configs/ & loader/  # mt6895.config, soc.conf, board.h
-│   │   │   └── drivers/            # gpu, display, input, net(+wlan), usb, i2c, core, audio
+│   │   │   └── drivers/            # gpu, vdec, display, input, net(+wlan), usb, i2c, core, audio
 │   │   └── tools/                  # pack_xaga.py, chainboot.py, gpt-carve.py, mk*fw.py, host tests
 │   ├── drivers/                    # Shared HakiOS driver changes (apple80211, input, stubs, gpueb-ipi)
 │   ├── xnu/                        # XNU patch & kernel overlays (MiniIOSurface, MiniIOMobileFramebuffer, loader_return)
@@ -199,7 +201,7 @@ See **[`INSTALL.md`](INSTALL.md)** and **[`docs/GPU-PORT-GUIDE.md`](docs/GPU-POR
 
 | Topic | Documentation | Summary |
 | :--- | :--- | :--- |
-| **Recent Milestones** | [`docs/RECENT-MILESTONES.md`](docs/RECENT-MILESTONES.md) | Dec 1–7, 2026: 4.42 GiB RAM, 36 PingFang faces, R14–17 GPU safety, R16 zero-flicker display baseline |
+| **Recent Milestones** | [`docs/RECENT-MILESTONES.md`](docs/RECENT-MILESTONES.md) | Dec 1–8, 2026: 4.42 GiB RAM, 36 PingFang faces, clean `RETURN`, R14–17 GPU & VCP/VDEC P1a–P2a silicon milestones |
 | **GPU Acceleration** | [`docs/GPU.md`](docs/GPU.md) · [`docs/GPU-PORT-GUIDE.md`](docs/GPU-PORT-GUIDE.md) · [`docs/GPU-REFERENCE-MATERIALS.md`](docs/GPU-REFERENCE-MATERIALS.md) | Mali-G610 MC6 Vulkan & Metal bring-up, Panthor UAPI contract, cross-SoC porting guide |
 | **Display & Refresh Rate** | [`docs/DISPLAY.md`](docs/DISPLAY.md) · [`docs/display/XAGA-SCANOUT-PLAN.md`](docs/display/XAGA-SCANOUT-PLAN.md) · [`docs/display/STATUSBAR-PROVIDER.md`](docs/display/STATUSBAR-PROVIDER.md) | 144 Hz / 126 fps double buffering, color wallpaper, scanout architecture plan |
 | **Wireless & Bluetooth** | [`docs/WIRELESS.md`](docs/WIRELESS.md) | MT6895 CONNSYS power domain, POS Part 3, and MT6637 A-die bring-up |

@@ -47,6 +47,8 @@ void loader_return(void);
 extern void hakios_adreno_quiesce(void);
 extern void hakios_adreno_stop(void);
 extern void hakios_adreno_minute(void);
+extern void hakios_mali610_quiesce(void);
+extern bool hakios_mali610_stop(void);
 extern void hakios_wifi_stop(void);
 extern void hakios_wifi_quiesce(void);
 extern void hakios_adsp_stop(void);
@@ -60,7 +62,14 @@ extern void hakios_camera_quiesce(void);
 extern void hakios_mic_quiesce(void);
 extern void hakios_mt6895_headset_quiesce(void);
 extern void hakios_mt6895_headset_stop(void);
+extern void hakios_mt6895_ovl_prepare_return(void);
+extern void hakios_mt6895_cpufreq_quiesce(void);
+extern void hakios_mt6895_ufs_capacity_quiesce(void);
+extern void hakios_mt6895_ufs_varread_quiesce(void);
+extern void hakios_mt6895_ufs_twoblock_stop(void);
+extern void hakios_mt6895_ufs_twoblock_quiesce(void);
 extern void hakios_ufs_quiesce(void);
+__attribute__((weak)) bool hakios_vcp_quiesce(void) { return true; }
 extern void hakios_var_save_on_return(void);   /* drivers/storage/hakios.ufs.c: the data volume into the flash */
 void loader_checkpoint(uint64_t n);
 
@@ -371,11 +380,27 @@ loader_return(void)
 	 * this is done by the boot processor, the one the loader gave us. This call comes back
 	 * on that processor only (on another one it has it call loader_return() in its turn).
 	 */
+	loader_log_puts("return: stage A, about to stop the other processors\n");
 	psci_smp_stop_others();
+	loader_log_puts("return: stage B, the others are off and this is the boot processor\n");
 	hakios_mt6895_headset_quiesce(); /* software stop only: other CPUs may not all have stopped */
 #endif
+	hakios_mt6895_cpufreq_quiesce();
+	hakios_mt6895_ufs_capacity_quiesce();
+	hakios_mt6895_ufs_varread_quiesce();
+	hakios_mt6895_ufs_twoblock_quiesce();
 	hakios_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
+	if (!hakios_vcp_quiesce()) {
+		/* Sol R17-3 §6 & R17-4 §7: NEVER jump to Android with unconfirmed VCP/MDP-IOMMU DMA! */
+		loader_log_puts("\n--- VCP QUARANTINED: blocking unsafe RETURN (cold reboot required) ---\n");
+		for (;;) {
+			__asm__ volatile ("wfe" ::: "memory");
+		}
+	}
 	hakios_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
+	loader_log_puts("return: stage C, before the Mali hook\n");
+	hakios_mali610_quiesce();
+	loader_log_puts("return: stage D, the Mali hook returned\n");
 	hakios_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
 	hakios_adsp_quiesce();         /* nor the audio DSP */
 	hakios_mpss_quiesce();         /* nor the modem */
@@ -445,6 +470,9 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 		hakios_mt6895_headset_stop();  /* analog shutdown in its worker, before CPU stop */
 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
 		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
+		hakios_mali610_stop();
+		hakios_mt6895_ovl_prepare_return(); /* restore OVL0/1 L1 in RDMA tail window while IRQs & high OPP are live */
+		hakios_mt6895_ufs_twoblock_stop();  /* drain in-flight UFS lease IO before psci_smp_stop_others() */
 		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
 		hakios_adsp_stop();            /* and the audio DSP */
 		hakios_mpss_stop();            /* and the modem */
@@ -493,6 +521,9 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		hakios_mt6895_headset_stop();
 		hakios_var_save_on_return();
 		hakios_adreno_stop();
+		hakios_mali610_stop();
+		hakios_mt6895_ovl_prepare_return();
+		hakios_mt6895_ufs_twoblock_stop();
 		hakios_wifi_stop();
 		hakios_adsp_stop();
 		loader_return();

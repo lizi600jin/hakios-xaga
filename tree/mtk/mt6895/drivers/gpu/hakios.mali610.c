@@ -9946,6 +9946,8 @@ hakios_mali610_init(void)
 		printf("mali: mali_nopdc and mali_pdcauto conflict; GPU test not started\n");
 		return;
 	}
+	extern void hakios_mt6895_vcp_init(void);
+	hakios_mt6895_vcp_init();
 	if (kernel_thread_start(mali_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	} else {

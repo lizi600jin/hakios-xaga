@@ -79,6 +79,22 @@ void hakios_mt6895_headset_stop(void) {}
 
 #ifndef HAKIOS_MALI610
 void hakios_mali610_init(void) {}
+void hakios_mt6895_backlight_start(void) {}
+void hakios_mt6895_i2c_start(void) {}
+void hakios_mt6895_ovl_prepare_return(void);
+void hakios_mt6895_ovl_prepare_return(void) {}
+void hakios_mt6895_cpufreq_quiesce(void);
+void hakios_mt6895_cpufreq_quiesce(void) {}
+int hakios_mt6895_backlight_set_raw(unsigned req_raw);
+int hakios_mt6895_backlight_get_raw(unsigned *raw_out, unsigned *min_out, unsigned *max_out);
+int hakios_mt6895_backlight_set_raw(unsigned req_raw) { (void)req_raw; return ENXIO; }
+int hakios_mt6895_backlight_get_raw(unsigned *raw_out, unsigned *min_out, unsigned *max_out)
+{
+	(void)raw_out;
+	(void)min_out;
+	(void)max_out;
+	return ENXIO;
+}
 #endif
 
 #ifndef HAKIOS_MALI
@@ -111,6 +127,16 @@ void hakios_mtk_emmc_devfs(void) {}
 int hakios_mtk_emmc_root(__unused dev_t *root) { return ENXIO; }      /* IOFindBSDRoot then says emmc_root=1 cannot be */
 #endif
 
+/*
+ * Trial775 said "the real driver is in the kernel, so these must not be", and put them behind
+ * #if 0. That was true for the configuration it was written for and false for every other one:
+ * a configuration without CONFIG_HAKIOS_UFS gets no hakios.ufs.c, and then nothing at all
+ * defines the symbols the rest of the kernel links against -- the mount code, the check thread
+ * and loader_return all name them.
+ *
+ * The guard every other stub in this file uses is #ifndef on the driver's own symbol, so this
+ * one uses it too. With UFS built in, none of these is defined; without it, all five are.
+ */
 #ifndef HAKIOS_UFS
 void hakios_ufs_init(void) {}
 void hakios_ufs_report(__unused const char *when) {}
@@ -146,8 +172,18 @@ void hakios_adreno_minute(void) {}
 void hakios_wifi_init(void) {}
 void hakios_wifi_stop(void) {}
 void hakios_wifi_quiesce(void) {}
-errno_t hakios_apple80211_ioctl(__unused u_long command, __unused void *data) { return EOPNOTSUPP; }
-void HakiosWLANStart(__unused const char *interface, __unused const uint8_t *address) {}
+int
+hakios_wifi_tell(const char *format, ...)
+{
+	char line[320];
+	va_list ap;
+
+	va_start(ap, format);
+	vsnprintf(line, sizeof(line), format, ap);
+	va_end(ap);
+	printf("%s", line);
+	return 0;
+}
 #endif
 
 #ifndef HAKIOS_ADSP

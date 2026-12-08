@@ -125,6 +125,7 @@ static void hakios_mt6895_ovl_208_setup(int mode);
 static void hakios_mt6895_ovl_208_quiesce(void);
 static void hakios_mt6895_ovl_l1_off_setup(int mode);
 static void hakios_mt6895_ovl_l1_off_quiesce(void);
+extern void hakios_mt6895_ovl_prepare_return(void);
 extern void hakios_mt6895_cpufreq_quiesce(void);
 static bool i2c_battery_started;
 static uint64_t i2c_battery_reads, i2c_battery_failures;
@@ -3091,9 +3092,19 @@ hakios_mt6895_dvfsrc_setup(int mode, unsigned target_dram, unsigned target_hrt)
 			}
 		}
 
-		/* Release TF-A boot lock into normal free-run (mtk-dvfsrc-start.c:25). */
-		if (mode == 2) {
+		/*
+		 * BL31 INIT (0x4822541c) sets SW_BW_6 (0x1c00f200) = 0x3ff as a boot lock
+		 * pinning OPP 26 (6400 MHz / 750 mV), and skips re-locking when BASIC_CONTROL.bit0
+		 * is already 1 on Android warm handoff. BL31 START (0x48225a74) permanently clears
+		 * 0x1c00f200 = 0 (one-shot until cold reset), which would make dvfsrc_quiesce()
+		 * drop DRAM to 800 MHz / 550 mV while 144 Hz dual-layer OVL + mtkloader + early
+		 * Android boot are still running. Keep the boot lock armed when target_dram >= 7
+		 * (already 6400 MHz) so stock Android's mtk_dvfsrc_start releases it at late_initcall.
+		 */
+		if ((mode == 2 && target_dram < 7u) || mode >= 3) {
 			dvfsrc_smc(MTK_SIP_DVFSRC_START, 0, 0, &start_r0, &start_r1);
+		} else {
+			start_r0 = 0;
 		}
 
 		/* Bounded wait per stock + Sol audit: >=2T -> idle (bit16=0) -> >=2T -> actual dram_opp >= target. */
@@ -3128,8 +3139,11 @@ hakios_mt6895_dvfsrc_setup(int mode, unsigned target_dram, unsigned target_hrt)
 			a_d = dvfsrc_opp_mt6895[a_opp].dram_opp;
 		}
 
-		printf("dvfsrc: AFTER mode=%d start_r0=%lld target_d=%u(%ukHz) hrt=%u reached=%u idle=%uus opp=%uus | basic=%08x req=%08x hrt_reg=%u lvl=%08x (opp=%d v=%u[%uuV] d=%u[%ukHz] busy=%u)\n",
-		    mode, (long long)start_r0, target_dram, dram_khz[target_dram], target_hrt,
+		printf("dvfsrc: AFTER mode=%d start_r0=%lld boot_lock=%u bw6=%u target_d=%u(%ukHz) hrt=%u reached=%u idle=%uus opp=%uus | basic=%08x req=%08x hrt_reg=%u lvl=%08x (opp=%d v=%u[%uuV] d=%u[%ukHz] busy=%u)\n",
+		    mode, (long long)start_r0,
+		    ((mode == 2 && target_dram >= 7u) ? 1u : 0u),
+		    cpufreq_rd32(dvfsrc_base_va, 0x200u),
+		    target_dram, dram_khz[target_dram], target_hrt,
 		    reached ? 1u : 0u, idle_us, opp_us,
 		    a_basic, a_req, cpufreq_rd32(dvfsrc_base_va, DVFSRC_REG_SW_HRT_BW),
 		    a_lvl, a_opp, a_v, vcore_uv[a_v], a_d, dram_khz[a_d],
@@ -3754,6 +3768,7 @@ hakios_mt6895_ovl_208_setup(int mode)
  * and restores via stock mtk_ovl_layer_on (e0=1 -> DSB -> SRC|=2) before SMI/DVFS quiesce on return.
  */
 static vm_offset_t ovl_l1_va0, ovl_l1_va1;
+static vm_offset_t ovl_l1_rdma0, ovl_l1_rdma2;
 static uint32_t    ovl_l1_saved_src0, ovl_l1_saved_src1;
 static bool        ovl_l1_dirty;
 
@@ -3861,6 +3876,8 @@ hakios_mt6895_ovl_l1_off_setup(int mode)
 		printf("ovl_l1_off: failed to map display blocks; aborting\n");
 		return;
 	}
+	ovl_l1_rdma0 = rdma0;
+	ovl_l1_rdma2 = rdma2;
 
 	cg0_0 = cpufreq_rd32(mm0, 0x100u);
 	cg0_1 = cpufreq_rd32(mm1, 0x100u);
@@ -3917,7 +3934,12 @@ hakios_mt6895_ovl_l1_off_setup(int mode)
 		i2c_spin_us(15000u);
 		ok = ovl_proto_check_rdma_progress(rdma0, rdma2, &y0s, &y0e, &y2s, &y2e);
 	}
-	hakios_mt6895_ovl_l1_off_quiesce();
+	(void)ovl_l1_wait_tail_window(rdma0, rdma2, NULL, NULL);
+	{
+		boolean_t irq_state = ml_set_interrupts_enabled(FALSE);
+		hakios_mt6895_ovl_l1_off_quiesce();
+		(void)ml_set_interrupts_enabled(irq_state);
+	}
 	s0 = cpufreq_rd32(ovl_l1_va0, 0x02cu);
 	s1 = cpufreq_rd32(ovl_l1_va1, 0x02cu);
 	e0 = cpufreq_rd32(ovl_l1_va0, 0x0e0u);
@@ -3956,6 +3978,32 @@ hakios_mt6895_ovl_l1_off_setup(int mode)
 	}
 	printf("ovl_l1_off: mode=%d HOLD OFF active (win=%u/%u->%u/%u src=%x/%x e0=%08x/%08x prog=%x->%x/%x->%x)\n",
 	    mode, wy0, wy2, ay0, ay2, s0, s1, e0, e1, y0s, y0e, y2s, y2e);
+}
+
+void
+hakios_mt6895_ovl_prepare_return(void)
+{
+	uint32_t wy0 = 0u, wy2 = 0u, ay0 = 0u, ay2 = 0u;
+	boolean_t irq_state;
+	bool got_win = false;
+
+	if (!ovl_l1_dirty || ovl_l1_va0 == 0 || ovl_l1_va1 == 0) {
+		return;
+	}
+	if (ovl_l1_rdma0 != 0 && ovl_l1_rdma2 != 0) {
+		got_win = ovl_l1_wait_tail_window(ovl_l1_rdma0, ovl_l1_rdma2, &wy0, &wy2);
+	}
+	irq_state = ml_set_interrupts_enabled(FALSE);
+	hakios_mt6895_ovl_l1_off_quiesce();
+	(void)ml_set_interrupts_enabled(irq_state);
+	if (ovl_l1_rdma0 != 0 && ovl_l1_rdma2 != 0) {
+		ay0 = cpufreq_rd32(ovl_l1_rdma0, 0x12cu);
+		ay2 = cpufreq_rd32(ovl_l1_rdma2, 0x12cu);
+	}
+	printf("ovl_l1_off: return restore %s (win=%u/%u->%u/%u src=%x/%x e0=%08x/%08x)\n",
+	    got_win ? "tail" : "timeout", wy0, wy2, ay0, ay2,
+	    cpufreq_rd32(ovl_l1_va0, 0x02cu), cpufreq_rd32(ovl_l1_va1, 0x02cu),
+	    cpufreq_rd32(ovl_l1_va0, 0x0e0u), cpufreq_rd32(ovl_l1_va1, 0x0e0u));
 }
 
 void
