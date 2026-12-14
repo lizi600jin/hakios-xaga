@@ -25,11 +25,23 @@ extern "C" {
 /* Physical MMIO bases (MT6895 / xaga live Android DT verified) */
 #define VCP_TOPCKGEN_BASE         0x10000000ull
 #define VCP_INFRACFG_BASE         0x10001000ull
+#define VCP_LAT_MISC_BASE         0x16010000ull
+#define VCP_LAT_VLD_RESET         0x16011108ull
+#define VCP_VDEC_BASE_REG         0x16000000ull
+#define VCP_CORE_UFO_CTRL         0x1600088cull
+#define VCP_CORE_BREAK_REQ        0x16025100ull
+#define VCP_CORE_BREAK_STA        0x16025104ull
+#define VCP_CORE_VLD_RESET        0x16020108ull
+#define VCP_LAT_BREAK_REQ         (VCP_LAT_MISC_BASE + 0x100u)
+#define VCP_LAT_BREAK_STA         (VCP_LAT_MISC_BASE + 0x104u)
 #define VCP_VDE0_CG_BASE          0x1600f000ull
 #define VCP_VDE1_CG_BASE          0x1602f000ull
 #define VCP_SPM_BASE              0x1c001000ull
 #define VCP_MMINFRA_CFG_BASE      0x1e800000ull
 #define VCP_MDP_IOMMU_BASE        0x1e810000ull
+#define VCP_DISP_IOMMU_BASE       0x1e802000ull
+#define VCP_SEC_IOMMU_DISP_INIT   0x00400ull
+#define VCP_SEC_IOMMU_DISP_IRQ_EN 0x00401ull
 #define VCP_CFGREG_BASE           0x1ec24000ull
 #define VCP_CORE0_BASE            0x1ec30000ull
 #define VCP_MBOX0_BASE            0x1ecfb000ull
@@ -54,7 +66,13 @@ extern "C" {
 #define VCP_SPM_SRAM_PDN_ACK      (1u << 12)
 #define VCP_SPM_PWR_ACK_BOTH      0xc0000000u
 #define VCP_SPM_VDE_CLEAN_OFF     (VCP_SPM_SRAM_PDN_ACK | VCP_SPM_SRAM_PDN | VCP_SPM_PWR_CLK_DIS | VCP_SPM_PWR_ISO)
+#define VCP_TOPCKGEN_UPD2_OFF     0x00cu   /* 0x1000000c: bit2 (0x4) updates vdec_sel (clk-mt6895.ko) */
 #define VCP_TOPCKGEN_CFG16_OFF    0x110u   /* 0x10000110: VDEC_SEL parent[3:0], PDN bit7 (0=ON) */
+#define VCP_TOPCKGEN_CFG16_SET_OFF 0x114u
+#define VCP_TOPCKGEN_CFG16_CLR_OFF 0x118u
+#define VCP_VDEC_UPD_BIT          (1u << 2)
+#define VCP_VDEC_MUX_MASK         0x0000000fu
+#define VCP_VDEC_PARENT_MAINPLL_D5_D2 4u   /* 218.4 MHz OPP0 @ 0.575V (stock Android 64x64 freq) */
 #define VCP_VDEC_SEL_PDN_BIT      (1u << 7)
 #define VCP_IFR_MMSYS0_SET_OFF    0xc14u
 #define VCP_IFR_MMSYS0_CLR_OFF    0xc18u
@@ -64,9 +82,15 @@ extern "C" {
 #define VCP_IFR_MMSYS1_STA_OFF    0xc2cu
 /* VDE0/VDE1 CG (setclr_inv: SET=ON, CLR=OFF; Sol R17-12 §2 subsys = LARB bit0 ONLY) */
 #define VCP_VDE_CG_CORE_STA_OFF   0x000u
+#define VCP_VDE_CG_CORE_SET_OFF   0x000u
+#define VCP_VDE_CG_CORE_CLR_OFF   0x004u
 #define VCP_VDE_CG_LARB_SET_OFF   0x008u
 #define VCP_VDE_CG_LARB_CLR_OFF   0x00cu
 #define VCP_VDE_CG_LAT_STA_OFF    0x200u
+#define VCP_VDE_CG_LAT_SET_OFF    0x200u
+#define VCP_VDE_CG_LAT_CLR_OFF    0x204u
+#define VCP_VDE_CG_ENG_MASK       0x111u
+#define VCP_MMINFRA_CG1_STA_OFF   0x110u
 #define VCP_MMINFRA_CG0_STA_OFF   0x100u   /* 0x1e800100: bit2=0 means mminfra_smi bclk ON */
 #define VCP_TOPCKGEN_UPD0_OFF     0x004u   /* 0x10000004: bit9 (0x200) updates mmup_sel */
 #define VCP_TOPCKGEN_CFG2_OFF     0x030u   /* 0x10000030: mmup_sel mux[10:8], gate[15] (1=disable) */
@@ -161,8 +185,13 @@ extern "C" {
 #define VCP_VDEC_MSG_INIT         0xa000u
 #define VCP_VDEC_MSG_START        0xa001u
 #define VCP_VDEC_MSG_DEINIT       0xa003u
+#define VCP_VDEC_MSG_DRAIN        0xa004u
+#define VCP_VDEC_MSG_DRAIN_ACK    0xb004u
 #define VCP_VDEC_MSG_SET_PARAM    0xa005u
 #define VCP_VDEC_MSG_INIT_ACK     0xb000u
+#define VCP_VDEC_FB_LOGICAL_ID    2u
+#define VCP_VDEC_MSG_SET_FB       0xa007u
+#define VCP_VDEC_MSG_SET_FB_ACK   0xb002u
 #define VCP_VDEC_MSG_START_ACK    0xb001u
 #define VCP_VDEC_MSG_DEINIT_ACK   0xb003u
 #define VCP_VDEC_MSG_SET_PARAM_ACK 0xb005u
@@ -171,6 +200,25 @@ extern "C" {
 #define VCP_P2A_BS_COOKIE         0x484b564253000001ull /* sentinel BS-cookie; never leak kva */
 #define VCP_VDEC_MSG_QUERY_CAP    0xa006u
 #define VCP_VDEC_MSG_QUERY_ACK    0xb006u
+#define VCP_VDEC_MSG_CORE_PREPARE 0xc001u
+#define VCP_VDEC_MSG_CORE_RELEASE 0xc002u
+#define VCP_VDEC_MSG_LAT_RELEASE  0xc004u
+
+#define VCP_ENGINE_CORE 1u
+#define VCP_ENGINE_LAT  2u
+struct vcp_engine_plan {
+	uint32_t engine_bit;
+	uint32_t next_held;
+	uint32_t reply_id;
+	bool prepare;
+};
+
+/* Apply next_held only after both hardware operation and reply succeed.
+ * Neither release nor START_ACK proves a frame has been produced. */
+int vcp_engine_plan_rx(const uint32_t *rx, uint32_t words, uint64_t cookie,
+    uint32_t held, struct vcp_engine_plan *plan);
+
+#define VCP_VDEC_MSG_LAT_PREPARE  0xc003u
 #define VCP_VDEC_MSG_MEM_ALLOC    0xc005u
 #define VCP_VDEC_MSG_MEM_ACK      0xd005u
 #define VCP_VDEC_MSG_MEM_FREE     0xc006u
@@ -178,12 +226,24 @@ extern "C" {
 #define VCP_VDEC_MSG_CHECK_CODEC  0xc009u
 #define VCP_VDEC_MSG_CHECK_ACK    0xd008u
 #define VCP_VDEC_CODEC_H264       1u
+#define VCP_VDEC_CODEC_H265       2u
 #define VCP_P2A_MAX_C009_REPLIES  16u
 #define VCP_VDEC_MEM_TYPE_WORK    0u       /* MDP domain8 [0x160000000, 0x170000000) */
+#define VCP_VDEC_MEM_TYPE_HW      1u       /* VDEC HW working buf (mapped in d8 for VCP+VDEC access) */
+/* H264_InitUBEWorkBuf: one 14 MiB ring + 1 KiB alignment allowance. */
+#define VCP_VDEC_MEM_TYPE_UBE     2u
+#define VCP_D1_UBE_IOVA           0x20000000ull
+#define VCP_D1_UBE_BYTES          0xe00400u
+#define VCP_D1_UBE_PAGES          ((VCP_D1_UBE_BYTES + VCP_PAGE_4K - 1u) / VCP_PAGE_4K)
+#define VCP_D1_UBE_SPAN           (VCP_D1_UBE_PAGES * VCP_PAGE_4K)
+#define VCP_D1_UBE_COOKIE         0x484b554245000001ull
 #define VCP_VDEC_MEM_TYPE_SHM0    6u
 #define VCP_DOM8_IOVA_BASE        0x160000000ull
 #define VCP_DOM8_IOVA_END         0x170000000ull
-#define VCP_P2A_MAX_D8_SLOTS      8u
+/* Reserve the final 4 KiB IOVA for the separately backed SPS/PPS page. */
+#define VCP_D8_WORK_PAGES         8192u
+#define VCP_DOM8_BS_IOVA          (VCP_DOM8_IOVA_BASE + (VCP_D8_WORK_PAGES - 1ull) * VCP_PAGE_4K)
+#define VCP_P2A_MAX_D8_SLOTS      64u
 #define VCP_P2A_D8_VA_COOKIE_BASE 0x484b565700000100ull /* sentinel; never leak kva */
 #define VCP_VDEC_QUERY_ID_8       8u
 #define VCP_VDEC_QUERY_ID_9       9u
@@ -200,6 +260,9 @@ extern "C" {
 #define VCP_MBOX1_READY0_DATA_OFF 0x040u
 #define VCP_MBOX1_CLR_OFF         0x10cu
 #define VCP_MBOX1_READY0_MASK     (1u << 8)
+#define VCP_MBOX3_SET_OFF         0x100u
+#define VCP_MBOX3_LOGGER_TX_OFF   0x010u   /* IN to VCP: chan 0xf, slot 4, 6 words */
+#define VCP_MBOX3_LOGGER_TX_MASK  (1u << 2)
 #define VCP_MBOX3_LOGGER_DATA_OFF 0x060u
 #define VCP_MBOX3_LOGGER_WORDS    6u
 #define VCP_MBOX3_LOGGER_MASK     (1u << 12)
@@ -214,6 +277,7 @@ extern "C" {
 #define VCP_SMC_IOMMU_SEC_UNMAP   0xbb00ffa3ull /* x1=iova_lo, x2=iova_hi, x3=size_lo (normal only) */
 #define VCP_SMC_IOMMU_HYP_QUERY   0xbb00ffa4ull /* x1..x7=0 -> r0==1 hyp, r0==0 normal */
 #define VCP_SMC_IOMMU_HYP_RULE    0xbb00ffa5ull /* x1=base>>12, x2=size>>12, x3=plat_id(0) */
+#define VCP_SMC_IOMMU_HYP_TRANSLATE 0xbb00ffa6ull
 #define VCP_SMC_IOMMU_HYP_SYNC    0xbb00ffa7ull /* x1=PACK(start), x2=PACK(end_inc), x3=table_id(0) */
 #define VCP_SMC_IOMMU_SEC_CTRL    0xc2000514ull /* explicit variant B only; op 0..5 in BL31 */
 #define VCP_SEC_IOMMU_MDP_INIT    0x10400ull    /* BL31 loops bank1..4 protect/secure root + IRQ ON */
@@ -223,7 +287,7 @@ extern "C" {
 #define VCP_HYP_PLAT_ID           0ull          /* plat_data+0x20 on MT6895 MDP IOMMU */
 #define VCP_HYP_TABLE_ID          0ull          /* fwspec bits[23:20] for 0x70422 / 0x50420 */
 /* Live Android DT mblock-14-platform_mtksmmu_protpgd (boot-1160 verified EL2 shadow PT_BASE=0x7d100000) */
-#define VCP_HYP_PROTPGD_BASE      0x7d000000u
+#define VCP_HYP_PROTPGD_BASE      0x7ce00000u /* HyperOS 2 mblock-14-platform_mtksmmu_protpgd [0x7ce00000,0x7f000000); MIUI [0x7d000000,0x7f200000) */
 #define VCP_HYP_PROTPGD_END       0x7f200000u
 
 struct vcp_hyp_rule_desc {
@@ -324,6 +388,10 @@ struct vcp_ro_diag {
 	uint32_t mmu_pt, mmu_ctrl, mmu_int0, mmu_intm;
 	uint32_t mmu_fst0, mmu_fst1, mmu_fva0, mmu_fva1;
 	uint32_t mmu_ipa0, mmu_ipa1, mmu_fid0, mmu_fid1;
+	bool pmsg_valid;
+	uint32_t pmsg_words[24];
+	uint32_t mbox0_st, mbox0_tx;
+	uint32_t log_hdr[8];
 };
 
 /* Domain 7 VCP share aperture & page-table constants */
@@ -337,7 +405,7 @@ struct vcp_ro_diag {
 #define VCP_PGD_BYTES             65536u   /* 64 KiB, 64 KiB aligned */
 #define VCP_L2_ENTRIES            256u
 #define VCP_L2_BYTES              1024u    /* 1 KiB, 1 KiB aligned */
-#define VCP_MAX_L2_TABLES         16u      /* covers up to 16 MiB (8 regions need only 4 L2s) */
+#define VCP_MAX_L2_TABLES         128u     /* d7 + d8 + d1 UBE + hw(8192p) + 1080p/HDR10 FB need <= 128 */
 #define VCP_SHARE_REGION_COUNT    8u
 #define VCP_PAGE_4K               4096u
 
@@ -394,10 +462,17 @@ struct vcp_vde_pwr_res {
 	int rc;
 	uint32_t step;
 	uint32_t elapsed_us;
-	uint32_t spm_cfg_pre, cfg16_pre, e6c_pre, cg0_pre;
+	uint32_t spm_cfg_pre, cfg16_pre, cfg16_on, e6c_pre, cg0_pre, cg1_pre, cg1_on;
 	uint32_t pre_e34, pre_e38, pre_ifr0, pre_ifr1;
 	uint32_t on_e34, on_e38, on_ifr0, on_ifr1;
 	uint32_t on_vde0_cg_core, on_vde0_cg_larb, on_vde0_cg_lat;
+	uint32_t engine_req, engine_sta;
+	bool engine_sampled, engine_requested, engine_reset_sent;
+	uint32_t core_ufo;
+	uint32_t engine_late_req, engine_late_sta;
+	uint32_t engine_ack, engine_us, engine_after_req, engine_after_sta;
+	uint32_t cken[5], shared[5], shared_seen;
+	bool cken_probe, cken_ok;
 	uint32_t on_vde1_cg_core, on_vde1_cg_larb, on_vde1_cg_lat;
 	uint32_t post_e34, post_e38, post_ifr0, post_ifr1;
 	uint32_t post_e6c, post_f34, post_f38;
@@ -428,7 +503,67 @@ struct vcp_p1b_qcap_res {
 	uint32_t preview[16]; /* first 16 u32 words of copied capability output */
 };
 
+/* A separate VCP-only range after the SPS page: one input, ten 8 KiB slots. */
+/* Allocation window for type 1 only, never a DMA grant. */
+#define VCP_HW_IOVA               0x08000000ull
+#define VCP_HW_PAGES              8192u
+#define VCP_HW_END                (VCP_HW_IOVA + VCP_HW_PAGES * VCP_PAGE_4K)
+/* Android table 0 d5 input windows seen with c2.mtk.avc.decoder.
+ * Map one 4K page per input here, not the stock allocation size. */
+#define VCP_D5_SPS_IOVA           0x12fc00000ull
+#define VCP_D5_AU_IOVA            0x12f800000ull
+#define VCP_IDR_IOVA              (VCP_DOM8_BS_IOVA + VCP_PAGE_4K)
+#define VCP_IDR_BYTES             76u
+#define VCP_AU_BYTES              (36u + VCP_IDR_BYTES)
+#define VCP_DISP_AU_BYTES (VCP_AU_BYTES + 16u)
+#define VCP_IDR_FB_COUNT          10u
+#define VCP_IDR_PAGES             (1u + 2u * VCP_IDR_FB_COUNT)
+#define VCP_IDR_MAX_BS_PAGES      16u
+#define VCP_IDR_MAX_FB_PAGES      800u
+#define VCP_IDR_MAX_PAGES         (VCP_IDR_MAX_BS_PAGES + VCP_IDR_MAX_FB_PAGES * VCP_IDR_FB_COUNT)
+#define VCP_IDR_SPAN              (VCP_IDR_PAGES * VCP_PAGE_4K)
+struct vcp_idr_rings {
+	uint32_t rd, wr, bs, tags, free_fb, display, err, blocked;
+};
+struct vcp_ring_snapshot {
+    uint32_t rd, wr, count, owners, faults;
+};
+void vcp_snapshot_rings(const uint8_t *vsi, struct vcp_ring_snapshot out[3]);
+struct vcp_idr_result {
+    struct vcp_ring_snapshot pending[3], final_rings[3];
+    uint64_t display_entry[6];
+    uint32_t stage_text[8 + VCP_IDR_FB_COUNT][20];
+    uint32_t put_seen, put_sent;
+	uint64_t iova, fb_iova, lat_bad_iova;
+	uint32_t lat_walked[3];
+	uint32_t retired_work, post_seen, post_empty, post_present, post_unknown;
+	uint64_t ns_bad;
+	bool ns_timeout, ns_complete, ns_verified;
+	uint32_t ube_pre_pages, ube_pre_us, ns_early;
+	uint32_t ns_walk, ns_equal, ns_different, ns_us;
+	uint32_t translated, ns_match, ns_empty, ns_unknown, ns_meta[12];
+	uint32_t ap_tables, ap_leaves, ap_expected;
+	bool lat_seen, lat_valid;
+	int lat_rc;
+	struct vcp_idr_rings before, at_ack, last, pre_drain;
+	uint32_t input_bytes, drain_us;
+	uint32_t async_start_us, drain_ack_us, put_us, deinit_us, core_stop_us;
+	bool drain_checked, drain_sent, drain_acked;
+	int32_t drain_status;
+	uint32_t blocked_before, wait_us, samples, pc[4], h1[4];
+	int32_t count_status;
+	bool count_sent, count_acked;
+	uint32_t fb_sent, fb_acked;
+	int32_t fb_status;
+	uint32_t pages, result, error_map, bs_free, fb_free, fb_display;
+	int sync_rc, status;
+	struct vcp_smc_res fb_map, fb_unmap;
+	bool sent, acked, retired;
+	struct vcp_smc_res map, unmap;
+};
+
 struct vcp_p2a_init_res {
+	struct vcp_idr_result idr;
 	bool attempted;
 	bool init_ok;
 	bool deinit_sent;
@@ -441,11 +576,21 @@ struct vcp_p2a_init_res {
 	uint32_t c005_count;
 	uint32_t c005_t0_count;
 	uint32_t c006_count;
-	uint32_t d8_pages_used;
+	uint32_t d8_pages_used; /* backing pages, including relocated type 1 */
+	uint32_t d8_iova_cursor; /* compact type 0 IOVA pages (disp mode) */
+	uint32_t hw_pages, hw_iova_cursor, hw_slots, hw_walked;
+	int hw_rc;
+	bool hw_retired;
+	struct vcp_smc_res hw_unmap;
+	uint32_t ube_pages, ube_l2_used;
+	int ube_sync_rc;
+	bool ube_active, ube_sync_attempted, ube_retired;
+	struct vcp_smc_res ube_map, ube_unmap;
 	uint32_t c009_count;
 	uint32_t c009_seen_mask;
 	uint32_t c009_last_id;
 	uint32_t unexpected_msg_id;
+	uint8_t d8_slot_type[VCP_P2A_MAX_D8_SLOTS];
 	uint32_t d8_slot_bytes[VCP_P2A_MAX_D8_SLOTS];
 	uint64_t d8_slot_iova[VCP_P2A_MAX_D8_SLOTS];
 	uint64_t d8_slot_cookie[VCP_P2A_MAX_D8_SLOTS];
@@ -457,11 +602,14 @@ struct vcp_p2a_init_res {
 	uint32_t vsi_dpb;
 	uint32_t vsi_err_map;
 	uint32_t vsi_fourcc;
-	uint32_t vsi_input_driven;
-	/* P2a-header-parse (A005/type1 + MDP d0 BS + A001 FB=NULL -> B001) telemetry (Sol R17-12 §3) */
+	uint32_t vsi_input_driven, vsi_post_input_driven;
+	/* P2a-header-parse (A005/type1 + MDP d8 BS + A001 FB=NULL -> B001) telemetry (Sol R17-12 §3) */
 	bool do_sps_parse;
 	bool a005_ok;
-	bool d0_mapped;
+	bool d0_mapped; /* legacy name for first BS mapping */
+	uint64_t sps_iova, sps_pa;
+	int sps_sync;
+	bool sps_retired, sps_checked;
 	bool a001_ok;
 	int32_t a005_status;
 	int32_t a001_status;
@@ -526,10 +674,63 @@ struct vcp_hw_ops {
 	uint64_t (*now_us)(void *ctx);
 };
 
+struct vcp_hw_ro_snap {
+	bool lat_valid, core_valid, larb_valid, smi_sys_saved, live_valid;
+	uint32_t lat_wdma[5];  /* 0x16010824, 0x34, 0x40, 0x60, 0x78 */
+	uint32_t core_mc[4];   /* 0x16021028 MbX, 0x2c MbY, 0x224 Y_FB, 0x560 C_FB */
+	uint32_t core_vld[6];  /* 0x160200b4 Vstart, 0xb8 VEnd, 0xf8 Wp, 0xfc Rp, 0x818 bitlim, 0x880 cyc */
+	uint32_t core_avc[12]; /* 0x16022018 BitCnt, 0x270 err_msg, 0x278 dec_done, 0x284 err_acc, 0x2e4 first_err, 0x248/54/58/5c/60 FSMs, 0x29c/a0 CRCs */
+	uint32_t core_bsta;    /* 0x16025104 pre-break */
+	uint32_t l4_pre[4];    /* 0x1602e024, 0x40, 0x70, 0x200 */
+	uint32_t l5_pre[4];    /* 0x1600d024, 0x40, 0x70, 0x200 */
+	uint32_t sys_pre[4];   /* 0x1e80b100, 220, 300, 444 */
+	uint32_t s2_pre[4];    /* 0x1e80c100, 244, 300, 444 */
+	uint32_t live_wait_us;
+	uint32_t live_mc[9];   /* 0x16021208,20c,220,224,228,22c,260,264,560 */
+	uint32_t live_pp[5];   /* 0x1602400c,024,084,088,08c */
+	uint32_t live_vld[5];  /* 0x160200b0,b4,b8,f8,fc */
+	uint32_t live_avc[4];  /* 0x16022084,09c,278,2e4 */
+	uint32_t l4_524_pre;   /* 0x1602e524 pre-write */
+	uint32_t l5_524_pre;   /* 0x1600d524 pre-write */
+	int vcp_log_init_rc;
+	int vcp_log_en_rc;
+	uint32_t vcp_log_sram[8]; /* 0x1ea23000..0x1ea2301c */
+	uint32_t ffa4_checked, ffa4_fail_cnt, ffa4_fail_ns;
+	uint64_t ffa4_fail_iova, d8_max_iova;
+};
+
 struct vcp_p1a_ctx {
 	enum vcp_p1a_state state;
 	struct vcp_hw_ops ops;
 	struct vcp_pt_pool pool;
+	/* Non-NULL only during the opt-in, VDE-off, SPS-only UBE trial. */
+	const uint64_t *ube_pas;
+	uint8_t *fb_probe;
+	uint8_t *ube_probe;
+	uint8_t lat_prefix[192];
+	bool lat_sampled;
+	uint32_t fb_verified;
+	uint32_t fb_changed[10], fb_tail[10];
+	bool fb_sampled;
+	const uint64_t *idr_pas; /* VCP_IDR_PAGES, IDR and AU probes only */
+	uint32_t multi_au_count;
+	const uint8_t *multi_au[4];
+	uint32_t multi_au_len[4];
+	void *multi_bs_kva;
+	uint32_t fb_pages_per_buf;
+	uint32_t fb_probe_bytes;
+	uint32_t bs_pages;
+	uint32_t codec_id;
+	const uint64_t *sps_bs_pas;
+	uint32_t expect_pic_w, expect_pic_h, expect_pic_h_max;
+	uint32_t expect_buf_w, expect_buf_w_max, expect_buf_h, expect_buf_h_max;
+	uint32_t expect_y_sz_min, expect_y_sz_max;
+	uint32_t expect_bitdepth;
+	bool allow_any_fourcc;
+	bool full_au;
+	bool split_hw, lat_cycle, d5_input;
+	bool split_fb; /* AU in d8, frames only in d0 */
+	bool lat_map; /* d0 AU+FB only, never grant engine prepare */
 	struct vcp_share_region regions[VCP_SHARE_REGION_COUNT];
 	struct vcp_mdp_saved_regs saved_mdp;
 	uint64_t min_iova;
@@ -559,6 +760,15 @@ struct vcp_p1a_ctx {
 	bool el2_pending;
 	bool el2_dirty;
 	bool hyp_rules_registered;
+	uint32_t dma_pending; /* engine bits, retained across faults */
+	bool allow_engine_cb;
+	uint32_t engine_held, engine_cb_mask, engine_cb_count, engine_last_msg;
+	uint16_t engine_seq[8];
+	uint32_t engine_us[8], lat_irq_sta, core_irq_sta, lat_vdec_base, core_vdec_base, l4_ostdl[4], l5_ostdl[4];
+	uint32_t disp_mmu_fst0, disp_mmu_fst1, disp_mmu_fva0, disp_mmu_fva1;
+	struct vcp_hw_ro_snap hw_ro;
+	bool enable_disp_iommu, disp_bank0_owned;
+	uint32_t disp_pt_rb;
 	bool cold_reset_only;
 	uint32_t hyp_step;
 	uint32_t hyp_rules_ok_mask;
@@ -599,7 +809,7 @@ struct vcp_p1a_ctx {
 	struct vcp_p1a2c_ro_ext ro_ext;
 	struct vcp_p1b_qcap_res qcap;
 	struct vcp_p2a_init_res p2a;
-	struct vcp_vde_pwr_res vde_pwr;
+	struct vcp_vde_pwr_res vde_pwr, lat_first;
 	struct vcp_smc_res bank_init_res;
 	struct vcp_smc_res bank_irq_off_res;
 	struct vcp_smc_res dapc_on_res;
@@ -677,8 +887,13 @@ int vcp_p2a_init_deinit_on_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
 int vcp_p2a_run_hyp_init_deinit_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
     uint32_t ipi_timeout_ms, const void *shm0_va, uint32_t shm0_bytes,
     const uint64_t *d8_page_pas, uint32_t d8_page_count);
-/* Sol R17-12 §3/4 P2a header-parse probe: A000->B000->A005/t1->d0 BS(ffa7)->A001(FB=NULL)->B001->A003 */
+/* Sol R17-12 §3/4 P2a header-parse probe: A000->B000->A005/t1->d8 BS(ffa7)->A001(FB=NULL)->B001->A003 */
 int vcp_p2a_run_hyp_sps_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
+    uint32_t ipi_timeout_ms, void *shm0_va, uint32_t shm0_bytes,
+    const uint64_t *d8_page_pas, uint32_t d8_page_count,
+    uint64_t bs_pa, uint32_t bs_bytes);
+/* Sol R17-12 §2+§3/4 combined P2a-sps-pwr: VDE0->VDE1 ON -> A000..A001 -> reverse VDE1->VDE0 OFF (cold-only) */
+int vcp_p2a_run_hyp_sps_pwr_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
     uint32_t ipi_timeout_ms, void *shm0_va, uint32_t shm0_bytes,
     const uint64_t *d8_page_pas, uint32_t d8_page_count,
     uint64_t bs_pa, uint32_t bs_bytes);
@@ -709,6 +924,12 @@ int vcp_p1b_run_hyp_query_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_m
 int vcp_p1a_start_ready_only(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms);
 int vcp_p1a_stop_and_restore(struct vcp_p1a_ctx *ctx);
 bool vcp_p1a_quiesce_for_return(struct vcp_p1a_ctx *ctx);
+
+
+int vcp_engine_quiesce_and_clear(struct vcp_p1a_ctx *ctx,
+    struct vcp_vde_pwr_res *vr, uint32_t engine_bit);
+int vcp_engine_dispatch_cb(struct vcp_p1a_ctx *ctx, struct vcp_vde_pwr_res *vr,
+    const uint32_t *rx, uint32_t words, uint64_t cookie, uint32_t *held);
 
 #ifdef __cplusplus
 }

@@ -212,7 +212,7 @@ static TUNABLE(uint32_t, gFlicker, "fb_flicker", 0);
  * panel is worked out from the four of the picture around where it falls (bilinear).
  */
 static TUNABLE(uint32_t, gFilter, "fb_filter", 1);
-static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
+static TUNABLE_WRITEABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
 static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 1);
 /*
  * Boot-arg fb_threads=N (1 to 8): so many processors scale a frame onto the panel together (see
@@ -297,7 +297,8 @@ measurePanel(__unused void * arg, __unused wait_result_t wr)
 static inline uint32_t
 refreshHz(void)
 {
-	return gRefreshHz >= 1 && gRefreshHz <= 240 ? gRefreshHz : kFBRefreshHz;
+	uint32_t hz = os_atomic_load(&gRefreshHz, relaxed);
+	return hz >= 1 && hz <= 240 ? hz : kFBRefreshHz;
 }
 static inline uint32_t
 recStep(void)
@@ -355,6 +356,9 @@ public:
 	void finishFlip(void);                   /* with fLock held, after all writers finish */
 	void showAndFlip(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes);
 	uint32_t        fDirectShows;
+	uint64_t        fDirectHoldUntil;
+	uint32_t        fDirectW, fDirectH;
+	bool            fDirectNeedsRestore;
 	void dispDump(void);
 	void dispReport(void);
 	/* point the block that is scanning out at a different picture: one plane-address write */
@@ -380,6 +384,7 @@ public:
 	IOLock *        fSwapLock;              /* protects the queue and its submission count */
 	uint8_t         fSwap[SWAP_QUEUE][SWAP_SIZE];   /* the swaps on their way to the panel (fb_queue), from fSwapFirst on */
 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
+	struct minisurf_mali_snap fSwapSnaps[SWAP_QUEUE][SWAP_LAYERS]; /* Mali fence snapshots captured at SwapEnd before next surface submits */
 	unsigned        fSwapFirst, fSwapsWaiting;
 	uint32_t        fSwapsReceived;
 	/*
@@ -433,7 +438,7 @@ public:
 	void present(const uint8_t * swap);
 	void shot(MiniIOSurface * s);
 	uint32_t        fShotStats;
-	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
+	void show(const uint8_t * swap, MiniIOSurface ** surfaces, struct minisurf_mali_snap * snaps);
 	void presenter(void);
 	static void presenterMain(void * self, wait_result_t result);
 	void reportFrameTimes(void);
@@ -449,13 +454,31 @@ public:
 	uint32_t *      fHelperBlend[7];
 	uint32_t *      fShadow;                /* cached RAM copy of last pixels written to fBase (fb_dirty) */
 	bool            fShadowValid;
+	uint32_t *      fSrcShadow;             /* cached RAM copy of last source frame for pre-blend dirty skip */
+	uint8_t *       fSrcRowDirty;           /* per-source-row dirty flags set during parallel drawRows() */
+	uint32_t        fSrcShadowW, fSrcShadowH;
+	bool            fSrcShadowValid;
+	uint64_t        fSrcRowFastSkip;
 	uint32_t *      fRowTmp;
 	uint32_t *      fHelperRowTmp[7];
 	uint64_t        fDirtyWritten;
 	uint64_t        fDirtySkipped;
 	uint32_t        fBadRectSwaps;
+	/* Read-only display flicker / queue telemetry (queried via kern.hakios.fb_diag) */
+	struct FbDiagEntry {
+		uint32_t swapId, sid, waiting, dupSid;
+		uint32_t gpuWaitUs, drawUs, dirtyRows;
+		uint16_t y0, y1, x0, x1;
+		uint32_t tlHash, trHash;
+	};
+	FbDiagEntry     fDiagRing[16];
+	uint32_t        fDiagCount, fDiagDupSid, fDiagTLPingPong, fDiagTRPingPong;
+	uint32_t        fDiagLastTL[2], fDiagLastTR[2];
+	uint32_t        fSwapDirtyRows, fSwapDirtyY0, fSwapDirtyY1, fSwapDirtyX0, fSwapDirtyX1;
 	void record(MiniIOSurface * s);
 };
+
+static IOMobileFramebuffer * gPrimaryFB;
 
 OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
 
@@ -889,14 +912,26 @@ IOMobileFramebuffer::showAndFlip(const uint8_t * pixels, uint32_t width, uint32_
 	}
 
 	IOLockLock(fLock);
-	fShadowValid = false;
 	uint8_t * target = fFlip ? fFlipVA[fFront ^ 1] : (uint8_t *) vinfo.v_baseaddr;
 
 	for (uint32_t y = 0; y < rows; y++) {
 		memcpy(target + (size_t) y * fRowBytes, pixels + (size_t) y * rowBytes, rowSize);
+		if (fShadow != NULL && !fFlip && fDrawOffset == 0 && y < fPanelHeight) {
+			memcpy(fShadow + (size_t) y * fPanelWidth, pixels + (size_t) y * rowBytes, rowSize);
+		}
 	}
+	__builtin_arm_dsb(0xf);
 	if (fFlip) {
 		finishFlip();
+	}
+	{
+		uint64_t holdAbs;
+		nanoseconds_to_absolutetime(150 * NSEC_PER_MSEC, &holdAbs);
+		fDirectHoldUntil = mach_absolute_time() + holdAbs;
+		if (columns > fDirectW) fDirectW = columns;
+		if (rows > fDirectH) fDirectH = rows;
+		fDirectNeedsRestore = true;
+		fSrcShadowValid = false;
 	}
 	uint32_t shown = ++fDirectShows;
 	if (gShotPanel == 1 && (shown == 60 || (shown > 60 && (shown - 60) % 400 == 0))) {
@@ -1140,6 +1175,26 @@ IOMobileFramebuffer::start(IOService * provider)
 		} else {
 			IOLog("MiniIOMobileFramebuffer: fb_dirty=%u: shadow %ux%u (%zu KB), threads=%u\n",
 			    gDirty, fPanelWidth, fPanelHeight, ((size_t) fPanelWidth * fPanelHeight * 4) >> 10, fThreads);
+			if (fWidth != 0 && fHeight != 0) {
+				fSrcShadow = IONew(uint32_t, (size_t) fWidth * fHeight);
+				fSrcRowDirty = IONewZero(uint8_t, fHeight);
+				if (fSrcShadow != NULL && fSrcRowDirty != NULL) {
+					fSrcShadowW = fWidth;
+					fSrcShadowH = fHeight;
+					IOLog("MiniIOMobileFramebuffer: fb_dirty=%u: src shadow %ux%u (%zu KB)\n",
+					    gDirty, fSrcShadowW, fSrcShadowH,
+					    ((size_t) fSrcShadowW * fSrcShadowH * 4) >> 10);
+				} else {
+					if (fSrcShadow != NULL) {
+						IODelete(fSrcShadow, uint32_t, (size_t) fWidth * fHeight);
+						fSrcShadow = NULL;
+					}
+					if (fSrcRowDirty != NULL) {
+						IODelete(fSrcRowDirty, uint8_t, fHeight);
+						fSrcRowDirty = NULL;
+					}
+				}
+			}
 		}
 	}
 	fDiff = gDiff != 0;
@@ -1178,8 +1233,28 @@ IOMobileFramebuffer::start(IOService * provider)
 	setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
 	publishModes();
 	setName("disp0");
+	os_atomic_store(&gPrimaryFB, this, release);
 	registerService();
 	return true;
+}
+
+extern "C" uint32_t
+hakios_fb_get_refresh_hz(void)
+{
+	return refreshHz();
+}
+
+extern "C" void
+hakios_fb_set_refresh_hz(uint32_t hz)
+{
+	if (hz < 30u || hz > 240u) {
+		return;
+	}
+	os_atomic_store(&gRefreshHz, hz, relaxed);
+	IOMobileFramebuffer * fb = os_atomic_load(&gPrimaryFB, acquire);
+	if (fb != NULL) {
+		fb->publishModes();
+	}
 }
 
 /*
@@ -1302,6 +1377,67 @@ blend(uint32_t a, uint32_t b, uint32_t w)
 }
 
 /*
+ * Fast 64-bit row comparison replacing XNU's byte-by-byte _memcmp (ldrb loop).
+ * Safe for any 4-byte aligned row buffers (e.g. 1125*4 = 4500B) via __builtin_memcpy.
+ */
+static inline bool
+rows_equal_u64(const void * a, const void * b, size_t nbytes)
+{
+	const uint8_t * pa = (const uint8_t *) a;
+	const uint8_t * pb = (const uint8_t *) b;
+
+	while (nbytes >= 32) {
+		uint64_t a0, a1, a2, a3, b0, b1, b2, b3;
+
+		__builtin_memcpy(&a0, pa, 8);
+		__builtin_memcpy(&b0, pb, 8);
+		__builtin_memcpy(&a1, pa + 8, 8);
+		__builtin_memcpy(&b1, pb + 8, 8);
+		__builtin_memcpy(&a2, pa + 16, 8);
+		__builtin_memcpy(&b2, pb + 16, 8);
+		__builtin_memcpy(&a3, pa + 24, 8);
+		__builtin_memcpy(&b3, pb + 24, 8);
+		if (((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3)) != 0) {
+			return false;
+		}
+		pa += 32;
+		pb += 32;
+		nbytes -= 32;
+	}
+	while (nbytes >= 8) {
+		uint64_t a0, b0;
+
+		__builtin_memcpy(&a0, pa, 8);
+		__builtin_memcpy(&b0, pb, 8);
+		if (a0 != b0) {
+			return false;
+		}
+		pa += 8;
+		pb += 8;
+		nbytes -= 8;
+	}
+	while (nbytes >= 4) {
+		uint32_t a0, b0;
+
+		__builtin_memcpy(&a0, pa, 4);
+		__builtin_memcpy(&b0, pb, 4);
+		if (a0 != b0) {
+			return false;
+		}
+		pa += 4;
+		pb += 4;
+		nbytes -= 4;
+	}
+	while (nbytes > 0) {
+		if (*pa++ != *pb++) {
+			return false;
+		}
+		nbytes--;
+	}
+	return true;
+}
+
+/*
  * Where the middle of the `i`th of `out` pixels falls among `in` of them, in 256ths of a pixel,
  * kept within the first and the last.
  */
@@ -1326,7 +1462,7 @@ struct RowJob {
 	uint32_t        stride;
 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
 	int32_t         ry0, ry1;       /* the rows of the rectangle that are on the panel: all that is looked at, whatever its size */
-	bool            filter, unscaled;
+	bool            filter, unscaled, useSrcShadow;
 };
 
 void
@@ -1339,6 +1475,8 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	bool filter = job->filter;
 	bool useShadow = fShadow != NULL && rowTmp != NULL && !fFlip && !fDiff && cx0 == 0 && cx1 == (int32_t) fPanelWidth;
 	const size_t panelRowBytes = (size_t) fPanelWidth * 4;
+	int32_t srcCacheRow[2] = { -1, -1 };
+	bool srcCacheDirty[2] = { false, false };
 
 	for (int32_t y = y0; y < y1; y++) {
 		const uint32_t * from;
@@ -1354,7 +1492,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			if (useShadow) {
 				uint32_t * shadowRow = fShadow + (size_t) y * fPanelWidth;
 
-				if (fShadowValid && memcmp(srcRow, shadowRow, panelRowBytes) == 0) {
+				if (fShadowValid && rows_equal_u64(srcRow, shadowRow, panelRowBytes)) {
 					os_atomic_inc(&fDirtySkipped, relaxed);
 					continue;
 				}
@@ -1371,6 +1509,51 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			int64_t at = sample_at(y - py0, sh, py1 - py0);
 			uint32_t row = (uint32_t) (at >> 8), weight = (uint32_t) (at & 255);
 			const uint32_t * upper = (const uint32_t *) (pixels + (size_t) (sy + row) * stride) + sx;
+
+			if (useShadow && job->useSrcShadow) {
+				const size_t srcRowBytes = (size_t) sw * 4;
+				int32_t uIdx = sy + (int32_t) row;
+				bool upChanged;
+
+				if (uIdx == srcCacheRow[0]) {
+					upChanged = srcCacheDirty[0];
+				} else if (uIdx == srcCacheRow[1]) {
+					upChanged = srcCacheDirty[1];
+				} else {
+					const uint32_t * sUpper = fSrcShadow + (size_t) uIdx * (size_t) sw;
+					upChanged = !rows_equal_u64(upper, sUpper, srcRowBytes);
+					srcCacheRow[0] = uIdx;
+					srcCacheDirty[0] = upChanged;
+				}
+				bool loChanged = false;
+
+				if (weight != 0 && row + 1 < (uint32_t) sh) {
+					int32_t lIdx = uIdx + 1;
+
+					if (lIdx == srcCacheRow[1]) {
+						loChanged = srcCacheDirty[1];
+					} else if (lIdx == srcCacheRow[0]) {
+						loChanged = srcCacheDirty[0];
+					} else {
+						const uint32_t * lower = (const uint32_t *) (pixels + (size_t) lIdx * stride) + sx;
+						const uint32_t * sLower = fSrcShadow + (size_t) lIdx * (size_t) sw;
+						loChanged = !rows_equal_u64(lower, sLower, srcRowBytes);
+						srcCacheRow[1] = lIdx;
+						srcCacheDirty[1] = loChanged;
+					}
+				}
+				if (!upChanged && !loChanged) {
+					os_atomic_inc(&fDirtySkipped, relaxed);
+					os_atomic_inc(&fSrcRowFastSkip, relaxed);
+					continue;
+				}
+				if (upChanged) {
+					fSrcRowDirty[uIdx] = 1;
+				}
+				if (loChanged) {
+					fSrcRowDirty[uIdx + 1] = 1;
+				}
+			}
 
 			if (weight == 0 || row + 1 >= (uint32_t) sh) {
 				from = upper;
@@ -1408,12 +1591,54 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 					rowTmp[x] = from[fColumn[x]];
 				}
 			}
-			if (fShadowValid && memcmp(rowTmp, shadowRow, panelRowBytes) == 0) {
-				os_atomic_inc(&fDirtySkipped, relaxed);
-				continue;
+			if (fShadowValid) {
+				uint32_t rx0 = fPanelWidth, rx1 = 0;
+				uint32_t x = 0;
+
+				for (; x + 1 < fPanelWidth; x += 2) {
+					uint64_t a0, b0;
+
+					__builtin_memcpy(&a0, rowTmp + x, 8);
+					__builtin_memcpy(&b0, shadowRow + x, 8);
+					if (a0 != b0) {
+						if (rowTmp[x] != shadowRow[x]) {
+							if (rx0 == fPanelWidth) rx0 = x;
+							rx1 = x;
+						}
+						if (rowTmp[x + 1] != shadowRow[x + 1]) {
+							if (rx0 == fPanelWidth) rx0 = x + 1;
+							rx1 = x + 1;
+						}
+					}
+				}
+				if (x < fPanelWidth && rowTmp[x] != shadowRow[x]) {
+					if (rx0 == fPanelWidth) rx0 = x;
+					rx1 = x;
+				}
+				if (rx0 == fPanelWidth) {
+					os_atomic_inc(&fDirtySkipped, relaxed);
+					continue;
+				}
+				os_atomic_inc(&fSwapDirtyRows, relaxed);
+				uint32_t uy = (uint32_t) y;
+				uint32_t cur;
+				cur = os_atomic_load(&fSwapDirtyY0, relaxed);
+				while (uy < cur && !os_atomic_cmpxchg(&fSwapDirtyY0, cur, uy, relaxed)) cur = os_atomic_load(&fSwapDirtyY0, relaxed);
+				cur = os_atomic_load(&fSwapDirtyY1, relaxed);
+				while (uy > cur && !os_atomic_cmpxchg(&fSwapDirtyY1, cur, uy, relaxed)) cur = os_atomic_load(&fSwapDirtyY1, relaxed);
+				cur = os_atomic_load(&fSwapDirtyX0, relaxed);
+				while (rx0 < cur && !os_atomic_cmpxchg(&fSwapDirtyX0, cur, rx0, relaxed)) cur = os_atomic_load(&fSwapDirtyX0, relaxed);
+				cur = os_atomic_load(&fSwapDirtyX1, relaxed);
+				while (rx1 > cur && !os_atomic_cmpxchg(&fSwapDirtyX1, cur, rx1, relaxed)) cur = os_atomic_load(&fSwapDirtyX1, relaxed);
+				size_t b0 = ((size_t) rx0 * 4u) & ~(size_t) 63u;
+				size_t b1 = (((size_t) (rx1 + 1u) * 4u) + 63u) & ~(size_t) 63u;
+				if (b1 > panelRowBytes) b1 = panelRowBytes;
+				memcpy((uint8_t *) shadowRow + b0, (const uint8_t *) rowTmp + b0, b1 - b0);
+				memcpy((uint8_t *) to + b0, (const uint8_t *) rowTmp + b0, b1 - b0);
+			} else {
+				memcpy(shadowRow, rowTmp, panelRowBytes);
+				memcpy(to, rowTmp, panelRowBytes);
 			}
-			memcpy(shadowRow, rowTmp, panelRowBytes);
-			memcpy(to, rowTmp, panelRowBytes);
 			os_atomic_inc(&fDirtyWritten, relaxed);
 			continue;
 		}
@@ -1444,6 +1669,36 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 		} else {
 			for (int32_t x = cx0; x < cx1; x++) {
 				to[x] = from[fColumn[x]];
+			}
+		}
+	}
+	/*
+	 * Parallel source-shadow update for strictly disjoint interior source rows [ownLo, ownHi).
+	 * Adjacent threads cannot read/write inside this interval; boundary rows (<= 2 per split)
+	 * remain flagged in fSrcRowDirty[] and are copied after join in drawLayer().
+	 */
+	if (useShadow && job->useSrcShadow && y0 < y1) {
+		uint32_t ownLo = 0;
+		uint32_t ownHi = (uint32_t) sh;
+
+		if (y0 > job->ry0) {
+			int64_t pat = sample_at((y0 - 1) - py0, sh, py1 - py0);
+			uint32_t prow = (uint32_t) (pat >> 8);
+			ownLo = prow + 2u;
+		}
+		if (y1 < job->ry1) {
+			int64_t nat = sample_at(y1 - py0, sh, py1 - py0);
+			ownHi = (uint32_t) (nat >> 8);
+		}
+		if (ownLo < ownHi && ownHi <= (uint32_t) sh) {
+			const size_t srcRowBytes = (size_t) sw * 4;
+
+			for (uint32_t r = ownLo; r < ownHi; r++) {
+				if (fSrcRowDirty[r] != 0) {
+					memcpy(fSrcShadow + (size_t) r * (size_t) sw,
+					    pixels + (size_t) r * stride, srcRowBytes);
+					fSrcRowDirty[r] = 0;
+				}
 			}
 		}
 	}
@@ -1605,14 +1860,42 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.ry1 = py1 > (int32_t) fPanelHeight ? (int32_t) fPanelHeight : py1;
 	job.filter = filter;
 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && cx1 > cx0;     /* (cut at the sides: fbfit=3) */
+	bool fullSrcMatch = (fShadow != NULL && fSrcShadow != NULL && fSrcRowDirty != NULL &&
+	    !fFlip && !fDiff && filter && !job.unscaled &&
+	    sx == 0 && sy == 0 && sw == (int32_t) fSrcShadowW && sh == (int32_t) fSrcShadowH &&
+	    cx0 == 0 && cx1 == (int32_t) fPanelWidth && job.ry0 == 0 && job.ry1 == (int32_t) fPanelHeight);
+	job.useSrcShadow = fullSrcMatch && fShadowValid && fSrcShadowValid;
+	if (job.useSrcShadow) {
+		bzero(fSrcRowDirty, fSrcShadowH);
+	}
 	if (fShadow != NULL && (cx0 != 0 || cx1 != (int32_t) fPanelWidth)) {
 		fShadowValid = false;
+		fSrcShadowValid = false;
 	}
 	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
 		drawRows(&job, job.ry0, job.ry1, fBlendRow, fRowTmp);
 		if (fShadow != NULL && !fFlip && !fDiff && cx0 == 0 && cx1 == (int32_t) fPanelWidth &&
 		    job.ry0 == 0 && job.ry1 == (int32_t) fPanelHeight) {
 			fShadowValid = true;
+		}
+		if (fullSrcMatch) {
+			const size_t srcRowBytes = (size_t) fSrcShadowW * 4;
+			if (job.useSrcShadow) {
+				for (uint32_t r = 0; r < fSrcShadowH; r++) {
+					if (fSrcRowDirty[r] != 0) {
+						memcpy(fSrcShadow + (size_t) r * fSrcShadowW,
+						    job.pixels + (size_t) r * job.stride, srcRowBytes);
+					}
+				}
+			} else {
+				for (uint32_t r = 0; r < fSrcShadowH; r++) {
+					memcpy(fSrcShadow + (size_t) r * fSrcShadowW,
+					    job.pixels + (size_t) r * job.stride, srcRowBytes);
+				}
+				fSrcShadowValid = true;
+			}
+		} else {
+			fSrcShadowValid = false;
 		}
 		return;
 	}
@@ -1633,6 +1916,26 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	    job.ry0 == 0 && job.ry1 == (int32_t) fPanelHeight) {
 		fShadowValid = true;
 	}
+	if (fullSrcMatch) {
+		const size_t srcRowBytes = (size_t) fSrcShadowW * 4;
+		if (job.useSrcShadow) {
+			for (uint32_t r = 0; r < fSrcShadowH; r++) {
+				if (fSrcRowDirty[r] != 0) {
+					memcpy(fSrcShadow + (size_t) r * fSrcShadowW,
+					    job.pixels + (size_t) r * job.stride, srcRowBytes);
+				}
+			}
+		} else {
+			for (uint32_t r = 0; r < fSrcShadowH; r++) {
+				memcpy(fSrcShadow + (size_t) r * fSrcShadowW,
+				    job.pixels + (size_t) r * job.stride, srcRowBytes);
+			}
+			fSrcShadowValid = true;
+		}
+	} else {
+		fSrcShadowValid = false;
+	}
+	__builtin_arm_dsb(0xf);
 }
 
 /*
@@ -1849,26 +2152,73 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	if (gTouchLat) {
 		hakios_tl("tl: s %u at %llu\n", swapWord(swap, SWAP_ID), micros(now));
 	}
+	/*
+	 * Retain surfaces and snapshot their Mali pending fences OUTSIDE fSwapLock at SwapEnd
+	 * (strictly after backboardd committed this frame and BEFORE it can submit the next
+	 * frame for the alternate swap surface). This isolates each swap's GPU wait from
+	 * subsequent VM-wide surface tagging on the other swap surface.
+	 */
+	MiniIOSurface * incoming[SWAP_LAYERS];
+	struct minisurf_mali_snap incomingSnaps[SWAP_LAYERS];
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+
+		incoming[layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+		hakios_mali_surface_snapshot_fences(incoming[layer], &incomingSnaps[layer]);
+	}
 	IOLockLock(fSwapLock);
 	fSwapsReceived++;
 	fStatSwapsLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
 	fSwapTime = now;
-	fStatHeld += fSwapsWaiting >= swapQueue();
-	while (fSwapsWaiting >= swapQueue()) {
+	auto swapBlocked = [&]() -> bool {
+		if (fSwapsWaiting >= swapQueue()) {
+			return true;
+		}
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+			if (sid == 0) continue;
+			for (unsigned k = 0; k < fSwapsWaiting; k++) {
+				unsigned qslot = (fSwapFirst + k) % SWAP_QUEUE;
+				if (swapWord(fSwap[qslot], SWAP_SURFACE(layer)) == sid) {
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+	fStatHeld += swapBlocked();
+	while (swapBlocked()) {
 		if (IOLockSleepDeadline(fSwapLock, &fSwapsWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
-		    fSwapsWaiting >= swapQueue()) {
+		    swapBlocked()) {
 			fStatLost++;                    /* (the GPU has stopped answering: the frame before is waiting for it) */
 			IOLockUnlock(fSwapLock);
+			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+				hakios_mali_surface_drop_snapshot(&incomingSnaps[layer]);
+				if (incoming[layer] != NULL) {
+					MiniIOSurfaceDrop(incoming[layer]);
+				}
+			}
 			return;
 		}
 	}
 	unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
+	{
+		uint32_t inSid = swapWord(swap, SWAP_SURFACE(0));
+		if (inSid != 0) {
+			for (unsigned k = 0; k < fSwapsWaiting; k++) {
+				unsigned qslot = (fSwapFirst + k) % SWAP_QUEUE;
+				if (swapWord(fSwap[qslot], SWAP_SURFACE(0)) == inSid) {
+					fDiagDupSid++;
+					break;
+				}
+			}
+		}
+	}
 
 	memcpy(fSwap[slot], swap, SWAP_SIZE);
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
-
-		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+		fSwapSurfaces[slot][layer] = incoming[layer];
+		fSwapSnaps[slot][layer] = incomingSnaps[layer];
 		if (gSwapInUse) {
 			MiniIOSurfaceUse(fSwapSurfaces[slot][layer], 1);
 		}
@@ -1889,6 +2239,7 @@ IOMobileFramebuffer::presenter(void)
 {
 	static uint8_t swap[SWAP_SIZE];         /* (one thread) */
 	MiniIOSurface * surfaces[SWAP_LAYERS];
+	struct minisurf_mali_snap snaps[SWAP_LAYERS];
 
 	for (;;) {
 		IOLockLock(fSwapLock);
@@ -1897,8 +2248,10 @@ IOMobileFramebuffer::presenter(void)
 		}
 		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
+		memcpy(snaps, fSwapSnaps[fSwapFirst], sizeof(snaps));
+		memset(fSwapSnaps[fSwapFirst], 0, sizeof(fSwapSnaps[fSwapFirst]));
 		IOLockUnlock(fSwapLock);
-		show(swap, surfaces);
+		show(swap, surfaces, snaps);
 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 			if (surfaces[layer] != NULL) {
 				if (gSwapInUse) {
@@ -1907,13 +2260,18 @@ IOMobileFramebuffer::presenter(void)
 				MiniIOSurfaceDrop(surfaces[layer]);
 			}
 		}
+		IOLockLock(fSwapLock);
+		fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+		fSwapsWaiting--;
+		IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+		IOLockUnlock(fSwapLock);
 		MiniIOSurfaceClearKept();               /* (the next frame is some milliseconds away) */
 	}
 }
 
 /* A swap's surfaces onto the panel, once the GPU is done with them. */
 void
-IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, struct minisurf_mali_snap * snaps)
 {
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), nanos, ready, shown, drawn;
@@ -1922,19 +2280,26 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	bool report;
 
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
-			IOLog("MiniIOMobileFramebuffer: swap %u: GPU wait failed for surface %u after %u ms; holding previous frame\n",
-			    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
-			fStatWaiting += mach_absolute_time() - began;
-			IOLockLock(fSwapLock);
-			fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
-			fSwapsWaiting--;
-			IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
-			IOLockUnlock(fSwapLock);
-			return;
+		if (surfaces[layer] != NULL) {
+			bool ok = hakios_mali_surface_wait_snapshot(surfaces[layer], &snaps[layer], SWAP_GPU_MS);
+			if (ok && surfaces[layer]->drawn != 0) {
+				ok = MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS);
+			}
+			if (!ok) {
+				for (unsigned rem = layer + 1; rem < SWAP_LAYERS; rem++) {
+					hakios_mali_surface_drop_snapshot(&snaps[rem]);
+				}
+				IOLog("MiniIOMobileFramebuffer: swap %u: GPU wait failed for surface %u after %u ms; holding previous frame\n",
+				    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
+				fStatWaiting += mach_absolute_time() - began;
+				return;
+			}
+		} else {
+			hakios_mali_surface_drop_snapshot(&snaps[layer]);
 		}
 	}
-	fStatWaiting += mach_absolute_time() - began;
+	uint64_t gpuWaitAbs = mach_absolute_time() - began;
+	fStatWaiting += gpuWaitAbs;
 	began = ready = mach_absolute_time();
 	if (gOnTheBeat) {
 		uint64_t period, aim, next;
@@ -1993,7 +2358,19 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	if (fFlip) {
 		fBase = fFlipVA[fFront ^ 1] + fDrawOffset;
 	}
-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+	os_atomic_store(&fSwapDirtyRows, 0u, relaxed);
+	os_atomic_store(&fSwapDirtyY0, ~0u, relaxed);
+	os_atomic_store(&fSwapDirtyY1, 0u, relaxed);
+	os_atomic_store(&fSwapDirtyX0, ~0u, relaxed);
+	os_atomic_store(&fSwapDirtyX1, 0u, relaxed);
+	bool directHolding = (fDirectHoldUntil != 0 && mach_absolute_time() < fDirectHoldUntil);
+	if (!directHolding && fDirectNeedsRestore) {
+		fDirectNeedsRestore = false;
+		fDirectHoldUntil = 0;
+		fDirectW = fDirectH = 0;
+		fSrcShadowValid = false;
+	}
+	for (unsigned layer = 0; !directHolding && layer < SWAP_LAYERS; layer++) {
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 		uint32_t enabled = swapWord(swap, SWAP_ENABLED(layer));
 		int32_t src[4], dst[4];
@@ -2002,6 +2379,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			/* the bottom layer taken away: nothing is shown, the screen is black */
 			if (layer == 0 && (set & 1) && fGraphics) {
 				fShadowValid = false;
+				fSrcShadowValid = false;
 				for (uint32_t y = 0; y < fPanelHeight; y++) {
 					bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
 				}
@@ -2067,18 +2445,41 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		finishFlip();
 	}
 	drawn = mach_absolute_time();
-	/*
-	 * Its surfaces are on the panel now, and only now may the swap after it be handed over. Until
-	 * 27 October this was done before the copy: the window server, which draws in turn into just
-	 * two surfaces, began its next frame in the one being copied, and the panel showed part of one
-	 * frame and part of the next -- 768 frames begun in a surface the display still held in run
-	 * 228 (hakiosmetal.m counts them), the "breakcore" of every video of the Metal port.
-	 */
-	IOLockLock(fSwapLock);
-	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
-	fSwapsWaiting--;
-	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
-	IOLockUnlock(fSwapLock);
+	{
+		uint32_t tlh = 2166136261u, trh = 2166136261u;
+		if (fShadow != NULL && fShadowValid && fPanelWidth >= 1080 && fPanelHeight >= 150) {
+			for (uint32_t y = 30; y < 140; y += 2) {
+				const uint32_t * r = fShadow + (size_t) y * fPanelWidth;
+				for (uint32_t x = 0; x < 540; x += 4) tlh = (tlh ^ r[x]) * 16777619u;
+				for (uint32_t x = 540; x < 1080; x += 4) trh = (trh ^ r[x]) * 16777619u;
+			}
+			if (fDiagCount >= 2 && tlh == fDiagLastTL[0] && tlh != fDiagLastTL[1]) fDiagTLPingPong++;
+			if (fDiagCount >= 2 && trh == fDiagLastTR[0] && trh != fDiagLastTR[1]) fDiagTRPingPong++;
+			fDiagLastTL[0] = fDiagLastTL[1]; fDiagLastTL[1] = tlh;
+			fDiagLastTR[0] = fDiagLastTR[1]; fDiagLastTR[1] = trh;
+		}
+		IOLockLock(fSwapLock);
+		unsigned curWait = fSwapsWaiting;
+		uint32_t curDup = fDiagDupSid;
+		IOLockUnlock(fSwapLock);
+		FbDiagEntry &e = fDiagRing[fDiagCount & 15u];
+		e.swapId = swapWord(swap, SWAP_ID);
+		e.sid = swapWord(swap, SWAP_SURFACE(0));
+		e.waiting = curWait;
+		e.dupSid = curDup;
+		e.gpuWaitUs = (uint32_t) micros(gpuWaitAbs);
+		e.drawUs = (uint32_t) micros(drawn - shown);
+		e.dirtyRows = os_atomic_load(&fSwapDirtyRows, relaxed);
+		uint32_t y0 = os_atomic_load(&fSwapDirtyY0, relaxed), y1 = os_atomic_load(&fSwapDirtyY1, relaxed);
+		uint32_t x0 = os_atomic_load(&fSwapDirtyX0, relaxed), x1 = os_atomic_load(&fSwapDirtyX1, relaxed);
+		e.y0 = y0 < 65535u ? (uint16_t) y0 : 0;
+		e.y1 = y1 < 65535u ? (uint16_t) y1 : 0;
+		e.x0 = x0 < 65535u ? (uint16_t) x0 : 0;
+		e.x1 = x1 < 65535u ? (uint16_t) x1 : 0;
+		e.tlHash = tlh;
+		e.trHash = trh;
+		fDiagCount++;
+	}
 	if (recorded != NULL) {
 		record(recorded);
 	}
@@ -2201,6 +2602,45 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fStatSince = 0;
 	}
 	IOLockUnlock(fLock);
+}
+
+extern "C" size_t
+hakios_fb_diag_format(char * buf, size_t sz)
+{
+	IOMobileFramebuffer * fb = gPrimaryFB;
+	if (buf == NULL || sz == 0) return 0;
+	if (fb == NULL) {
+		return (size_t) snprintf(buf, sz, "fb_diag: no primary fb");
+	}
+	IOLockLock(fb->fLock);
+	uint32_t cnt = fb->fDiagCount;
+	uint32_t dup = fb->fDiagDupSid;
+	uint32_t tlpp = fb->fDiagTLPingPong;
+	uint32_t trpp = fb->fDiagTRPingPong;
+	uint32_t direct = fb->fDirectShows;
+	uint32_t qsz = swapQueue();
+	uint32_t th = fb->fThreads;
+	uint64_t dw = os_atomic_load(&fb->fDirtyWritten, relaxed);
+	uint64_t ds = os_atomic_load(&fb->fDirtySkipped, relaxed);
+	uint64_t fs = os_atomic_load(&fb->fSrcRowFastSkip, relaxed);
+	IOMobileFramebuffer::FbDiagEntry snap[12];
+	uint32_t n = cnt < 12 ? cnt : 12;
+	for (uint32_t i = 0; i < n; i++) {
+		snap[i] = fb->fDiagRing[(cnt - n + i) & 15u];
+	}
+	IOLockUnlock(fb->fLock);
+	size_t off = (size_t) snprintf(buf, sz,
+	    "fb_diag: cnt=%u q=%u th=%u dup_sid=%u tl_pp=%u tr_pp=%u direct=%u dirty=%llu/%llu src_skip=%llu\n",
+	    cnt, qsz, th, dup, tlpp, trpp, direct, (unsigned long long) dw, (unsigned long long) (dw + ds),
+	    (unsigned long long) fs);
+	for (uint32_t i = 0; i < n && off + 1 < sz; i++) {
+		const auto &e = snap[i];
+		off += (size_t) snprintf(buf + off, sz - off,
+		    "  sw=%u sid=%u w=%u gpu=%uus drw=%uus drow=%u box=(%u,%u..%u,%u) tl=%04x tr=%04x\n",
+		    e.swapId, e.sid, e.waiting, e.gpuWaitUs, e.drawUs, e.dirtyRows,
+		    e.x0, e.y0, e.x1, e.y1, e.tlHash & 0xffffu, e.trHash & 0xffffu);
+	}
+	return off;
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */

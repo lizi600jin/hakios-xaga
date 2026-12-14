@@ -51,19 +51,21 @@
 
 本仓库面向 **Redmi Note 11T Pro / POCO X4 GT**（代号 `xaga`，**MediaTek Dimensity 8100 / MT6895 + Mali-G610 MC6**），基于上游 [HakiOS (`hakios-xnu-kernel`)](https://github.com/oosexgang/hackios-xnu-kernel) 构建了一套**不经过 UEFI** 的裸机 `mtkloader` → XNU 22.5.0 → iOS 16.5（`20F66`）完整移植方案，并支持从运行中的 iOS 通过 `hakid RETURN` 安全链式退回原厂 Android。
 
-### 截至 2026-12-08 真机验证进展
+### 截至 2026-12-15 真机验证进展
 
 - **8 核 SMP + 4.42 GiB 可用内存**：8 核 ARM64（最高 2.85 GHz）全开；基于实机 `/proc/iomem` 边界将 `XNU_MEM_SIZE` 扩展至 `0x11b000000`（`hw.memsize = 4,747,952,128`，净增 +432 MiB），并同步扩展 `mtkloader` 的 `watcher_l1` 页表（`i < 9`），开机可用内存约 1.15 GiB。
 - **UFS HS-G4 闪存与持久化存储**：裸机无 MMU UFS 主机驱动加载 2.32 GiB `system.apfs`；XNU 侧打通 UFS 块设备读写与 `/private/var`（64 GiB）持久化落盘，应用数据、桌面布局与配置跨重启保留。
 - **Mali-G610 MC6 CSF GPU 硬件加速**：打通 GPUEB 上电、12 路 MFG 电源域、CSF 固件加载、MMU/CSG/CS 调度与原生 Panthor UAPI：
   - `backboardd` 走 Mesa **Panfrost OpenGL ES** 硬件合成；
   - 第三方应用走 Mesa **PanVK + `HakiosMetal`**（含 4× MSAA resolve、R14 P0 安全账本、D1 **1-queue 单 CSG 共享**，以及 R17 严格 fail-closed 跨进程 `MiniIOSurface` Mali fence 时间线与 `ENOSPC`/`EBUSY` 错误归因）。
-- **1080×2460 显示带宽优化、桌面零闪烁与干净 `RETURN` 回退**：冻结 Round 16 实机基线 `dvfsrc=2 dvfsrc_dram=7 dvfsrc_hrt=113 smi_qos=1 fb_dirty=1 ovl_l1_off=2`——拉起 DVFSRC 6400 MHz / 750 mV 与 26 项原厂 SMI QoS、`fb_dirty=1` 跳过 87%～95% 显存写入、在双路 RDMA 帧尾窗口成对关闭冗余 LK OVL0/1 L1 扫描，实现**桌面与设置毛玻璃高速滑动零闪烁**（144 Hz 面板双缓冲亦已实测 126 fps）。2026-12-08 修复 `RETURN` 回退三处根因（保留 BL31 `SW_BW_6=0x3ff` 6400 MHz 引导锁、停核前在 RDMA 帧尾恢复 OVL0/1 L1、停核前无锁排空 UFS `twoblock` 活动租约），真机连续 **3/3 次 `hakid RETURN`（28–29 s）零花屏干净退回原厂 Android 且显示正常**。
-- **MT6895 VCP/VDEC 硬件解码地基（P1a → P1b → P2a 真机验证）**：零专有二进制依赖，在纯 C99 核内驱动 [hakios.mt6895_vcp_core.c](tree/mtk/mt6895/drivers/vdec/hakios.mt6895_vcp_core.c) 上完成 GenieZone EL2 hyp 模式 MDP IOMMU（`0xbb00ffa4/ffa5/ffa7` + TLBI）、VCP `READY1 0x40000` 启动、`mbox0` VDEC `QUERY8/QUERY9` 能力枚举（10 种编码含 `H264/H265/VP90/AV10` 4K + 19 种输出含 `NV12/MM21`）、完整 H.264 实例生命周期 `A000 INIT → C005/t6 → C009/D008 → C005/t0 (MDP d8) → B000 VSI → A003 DEINIT → C006/D006 → B003`（4.1 ms 零 IOMMU fault）、独立 `VDE0/VDE1` 电源域安全上下电闭环（`396 us`），以及 `A005/type=1` + `MDP d0 (0x04000000)` `0xbb00ffa7` 首头探针（宿主机 ASan+UBSan **10/10** + Spec-A **9/9** 全部通过）。
+- **1080×2460 零闪烁显示 + CSOT 60/90/120/144 Hz 动态刷新率与原生设置 UI**：在 Round 16 基线（`dvfsrc=2 dvfsrc_dram=7 dvfsrc_hrt=113 smi_qos=1 fb_dirty=1 ovl_l1_off=2`）之上，`boot-1318c` 根治左上角局部闪烁（`ghost_hi=960` + `ovl4_int`/`rdma0` 欠载）；`boot-1321b` 针对真机 **CSOT 华星光电**（`csot_l16_42_02_0a`，`panel_opt=0x53`）打通 **60 / 90 / 120 / 144 Hz 动态切换**（`sw=8 rb=0` 零回滚，实测 `60.6 / 93.6 / 120 / 145.1 Hz`，144 Hz CoreAnimation/Metal 120 帧 `diff=0`，85 °C 自动高温降频至 60 Hz）及原生 iOS「设置」刷新率面板（`HakiOSDisplayHz.bundle` + `hakios_hz_helper` 持久化）。同时保持连续 **3/3 次 `hakid RETURN`（28–29 s）零花屏干净退回原厂 Android**。
+- **MT6895 1080p H.264 & 720p HEVC Main10 HDR10 硬件解码 + Mali-G610 Metal 渲染（`boot-1320` 实机 PASS）**：零专有二进制依赖，在纯 C99 核内驱动 [hakios.mt6895_vcp_core.c](tree/mtk/mt6895/drivers/vdec/hakios.mt6895_vcp_core.c) 与 Metal 视频管线 [hakios_video_metal.m](tree/userland/src/hakios_video_metal.m) 上打通真机端到端硬件解码与 GPU 呈现：
+  - **1080p H.264 (`M2CS`, `1920×1080`)**：4/4 帧 I420 CRC32 比特精确（`err=0`），Metal `M2CS→M21S→NV12→BT709`（`meanGpu=145.91ms`，`maxBGRAErr=1`，`badBGRA=0`）+ `kHakiosShow` 呈现 PASS；
+  - **720p HEVC Main10 HDR10 (`MTST`, 10-bit `1280×720`)**：`P010` 比特精确，Metal `MTST→P010→P3+EDR`（`meanGpu=116.98ms`，`maxBGRAErr=1`，`maxEDRErr=0.0168`，`peakEDR=25.438x`，`nan=0`）+ `kHakiosShow` 呈现 PASS。
 - **无线、蓝牙与外设全线跑通**：MT6637 CONNSYS **Wi-Fi (`en1`)** 可连接公网并支持 2.4G ↔ 5G 切换；**蓝牙 A2DP** 可配对耳机正常出声并响应音量加减；**USB CDC-ECM** 网络与 `hakid` 远程维护可用；Novatek NT36672E 多点触控（含看门狗复位自动重载固件）、电源/音量键、背光调光与 `AppleSmartBattery` 电量/VBUS 遥测均已在真机验证。
 - **第三方 iOS 应用与中文字体**：完成本地安装注册工具链与 **PingFang 36 字重**（SC/TC/HK，仅 +53 KiB，CoreText 36/36 通过）修复；实机可流畅运行第三方 Flutter/iOS 应用（如 **PiliPlus**，含中文渲染与 `TextureSW` 视频播放）。
 
-> 2026-12-01 ～ 12-08 各轮实机数据与详细记录见 [`docs/RECENT-MILESTONES.md`](docs/RECENT-MILESTONES.md)。
+> 2026-12-01 ～ 12-15 各轮实机数据与详细记录见 [`docs/RECENT-MILESTONES.md`](docs/RECENT-MILESTONES.md)。
 
 ---
 
@@ -71,11 +73,11 @@
 
 | 项目 | 当前进展与说明 |
 | :--- | :--- |
-| **硬件视频解码（VCP/VDEC → VideoToolbox）** | 🚧 **P2a 实机闭环，P2b 像素解码门控中**：已完成真机 P1a（EL2 hyp MDP IOMMU + `READY1 0x40000`）、P1b（`QUERY8/9` 全量解码能力）、P2a 协议生命周期（`A000→B000→A003→B003`，含 MDP `d8` 工作区）、P2a-power（`VDE0/VDE1` 安全上下电 `396 us`）及 `A005/t1` + `MDP d0` 映射；待收口 P2b（`UBE_LAT`/DISP 隔离、`VDE0/1` 联调单帧像素解码与 `hart0` 完整 halt），当前应用视频仍走软解。 |
+| **硬件视频解码（VCP/VDEC → VideoToolbox）** | 🟡 **1080p H.264 & 720p HDR10 硬解 + Metal 呈现已实机 PASS，应用层接入推进中**：`boot-1320` 已在真机验收 1080p H.264（`M2CS` 4/4 bit-exact）与 720p HEVC Main10 HDR10（`MTST→P010→P3+EDR`）硬件解码及 Mali-G610 Metal 呈现；下一步推进 `VideoToolbox` / 第三方播放器默认硬解挂载与更高规格（1080p/4K HEVC）验证。 |
 | **系统级 Metal 渐进放行** | 🚧 **分阶段推进中**：当前采用 `metal=1` 白名单模式（第三方 App 走 Metal/PanVK，`backboardd` 走 Panfrost GLES）；正在收口跨进程 host IOSurface fence 与 `boSync` 一致性，随后按 `Preferences → 单个 UIKit App → SpringBoard → backboardd` 放行。 |
 | **内置双扬声器输出** | 🟡 **蓝牙 A2DP 已出声**：硬件侧 AFE I2S3 → 双 TFA9873 功放已实测发声，但 iOS 用户态 `Audio/Plug-Ins/HAL` 镜像绑定仍在完善（见 [`docs/AUDIO.md`](docs/AUDIO.md)）。 |
 | **快充协议控制** | 🟡 **遥测已通，控制待补**：当前按 MT6375 默认 5 V / 500 mA 充电；TCPC PD 协商、SC8561 电荷泵与 MIPPS 67 W 协议控制尚在规划中（见 [`docs/CHARGE.md`](docs/CHARGE.md)）。 |
-| **蜂窝基带与相机** | ⬜ **未实现**：无通话/移动数据，无相机支持。 |
+| **蜂窝基带与相机** | 🚧 **ISP 探针首通，采集与基带未实现**：`boot-1317b` 已完成 Wave 17 `camera_isp` 核内探针实机验证；尚无完整相机成像流，无蜂窝通话/移动数据。 |
 
 ---
 
@@ -86,7 +88,7 @@
 | **裸机引导与回退** | LK → `mtkloader` → XNU（无 UEFI），`hakid RETURN` 回 Android | ✅ | [`mtkloader.c`](tree/mtk/loader/mtkloader.c) · [`board.h`](tree/mtk/mt6895/loader/board.h) · [`loader_return.c`](tree/xnu/files/osfmk/arm64/loader_return.c) |
 | **CPU / 内存** | 8 核 ARM64 SMP（2.85 GHz）+ 4.42 GiB RAM | ✅ | [`board.h`](tree/mtk/mt6895/loader/board.h) · [`mtkloader.c`](tree/mtk/loader/mtkloader.c) · [`round11-loader-a1-442g.patch`](patches/rounds/round11-loader-a1-442g.patch) |
 | **UFS 存储与持久化** | UFS HS-G4 双通道，`xnusys` 系统盘 + `/private/var` 读写落盘 | ✅ | [`ufs.h`](tree/mtk/loader/ufs.h) · [`ufs_loader_guard.h`](tree/mtk/loader/ufs_loader_guard.h) · [`init.c`](tree/userland/src/init.c) |
-| **显示与带宽优化** | 1080×2460 @ 60 fps 零闪烁（DVFSRC/SMI QoS/`fb_dirty`/`ovl_l1_off=2`）；144 Hz 面板支持 126 fps | ✅ | [`MiniIOMobileFramebuffer.cpp`](tree/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp) · [`MiniIOSurface.cpp`](tree/xnu/files/iokit/Kernel/MiniIOSurface.cpp) · [`hakios.mt6895_backlight.c`](tree/mtk/mt6895/drivers/display/hakios.mt6895_backlight.c) |
+| **显示与高刷控制** | CSOT 1080×2460 零闪烁 + **60/90/120/144 Hz 动态切换** + 温控钳位 + 原生 iOS 设置 UI | ✅ | [`hakios.mt6895_disp_hz.c`](tree/mtk/mt6895/drivers/display/hakios.mt6895_disp_hz.c) · [`MiniIOMobileFramebuffer.cpp`](tree/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp) · [`disp_hz/`](tree/userland/src/disp_hz/hakios_hz_helper.c) · [`hakios.mt6895_backlight.c`](tree/mtk/mt6895/drivers/display/hakios.mt6895_backlight.c) |
 | **GPU（GLES / Vulkan / Metal）** | Mali-G610 MC6 CSF（Panthor UAPI + Panfrost GLES + PanVK 1-queue + `HakiosMetal`） | 🟡 | [`hakios.mali610.c`](tree/mtk/mt6895/drivers/gpu/hakios.mali610.c) · [`hakios.mali610.cpp`](tree/mtk/mt6895/drivers/gpu/hakios.mali610.cpp) · [`eagl.c`](tree/userland/src/eagl.c) · [`userland/gpu/`](tree/userland/gpu/metal/HakiosMetalPlugin.mm) |
 | **触控屏** | Novatek NT36672E SPI（多点触控 + WDT 自动重载固件） | ✅ | [`hakios.nvt.c`](tree/mtk/mt6895/drivers/input/hakios.nvt.c) · [`mknvtfw.py`](tree/mtk/tools/mknvtfw.py) |
 | **物理按键与 PMIF** | MT6895 Keypad + MT6363 SPMI/PMIF（电源键、音量上下） | ✅ | [`hakios.mt6895_keys.c`](tree/mtk/mt6895/drivers/input/hakios.mt6895_keys.c) · [`hakios.mt6895_pmif.c`](tree/mtk/mt6895/drivers/core/hakios.mt6895_pmif.c) · [`hakios.input.c`](tree/drivers/input/hakios.input.c) |
@@ -95,8 +97,8 @@
 | **USB Gadget & 维护守护** | MTU3 USB CDC-ECM（`en0`）+ `hakid`（TCP `:2222`） | ✅ | [`hakios.mt6895_usb.c`](tree/mtk/mt6895/drivers/usb/hakios.mt6895_usb.c) · [`hakid.c`](tree/userland/src/hakid.c) · [`net_test.m`](tree/userland/src/net_test.m) |
 | **电池与电源管理** | NFG1000B 电量计（I²C-7）+ MT6375（I²C-5）+ `AppleSmartBattery` | 🟡 | [`hakios.power.c`](tree/mtk/mt6895/drivers/net/hakios.power.c) · [`hakios.battery.cpp`](tree/mtk/mt6895/drivers/net/hakios.battery.cpp) · [`hakios.mt6895_chg_arbiter.c`](tree/mtk/mt6895/drivers/net/hakios.mt6895_chg_arbiter.c) · [`hakios.mt6895_i2c.c`](tree/mtk/mt6895/drivers/i2c/hakios.mt6895_i2c.c) |
 | **耳机插拔 / 扬声器音频** | MT6368 ACCDET + AFE I2S3 / 双 TFA9873（HAL 绑定待补） | 🚧 | [`hakios.mt6895_headset.c`](tree/mtk/mt6895/drivers/audio/hakios.mt6895_headset.c) · [`test-headset.py`](tree/mtk/tools/test-headset.py) |
-| **视频硬解（VCP/VDEC）** | MT6895 VCP + MDP IOMMU hyp + VDE0/1 PD（P1a/P1b/P2a 实机 PASS；P2b 像素解码开发中） | 🚧 | [`hakios.mt6895_vcp_core.c`](tree/mtk/mt6895/drivers/vdec/hakios.mt6895_vcp_core.c) · [`hakios.mt6895_vcp.c`](tree/mtk/mt6895/drivers/vdec/hakios.mt6895_vcp.c) · [`vcpctl.c`](tree/userland/src/vcpctl.c) · [`test_r17_vcp_p1a.c`](tree/tools/tests/test_r17_vcp_p1a.c) |
-| **基带 / 相机** | DPMAIF 基带 / 相机 | ⬜ | [`hakios.mt6895_cell.c`](tree/mtk/mt6895/drivers/net/hakios.mt6895_cell.c) |
+| **视频硬解（VCP/VDEC + Metal）** | **1080p H.264 (`M2CS`) + 720p HEVC Main10 HDR10 (`MTST→P3+EDR`) 实机 PASS**（VideoToolbox 接入中） | 🟡 | [`hakios.mt6895_vcp_core.c`](tree/mtk/mt6895/drivers/vdec/hakios.mt6895_vcp_core.c) · [`hakios.mt6895_vcp.c`](tree/mtk/mt6895/drivers/vdec/hakios.mt6895_vcp.c) · [`hakios_video_metal.m`](tree/userland/src/hakios_video_metal.m) · [`metal_nv12.m`](tree/tools/tests/metal_nv12.m) |
+| **基带 / 相机** | DPMAIF 基带（未实现）/ `camera_isp` 探针实机 PASS（成像流待开发） | 🚧 | [`hakios.mt6895_cell.c`](tree/mtk/mt6895/drivers/net/hakios.mt6895_cell.c) · [`hakios.mt6895_camera_isp.c`](tree/mtk/mt6895/drivers/core/hakios.mt6895_camera_isp.c) |
 
 > 图例：✅ 实机验证可用 · 🟡 核心可用，进阶特性推进中 · 🚧 开发中 · ⬜ 未开始
 
@@ -133,7 +135,7 @@ Stock LK (未修改的 Bootloader)
 hakios-xaga/
 ├── README.md / README_EN.md        # 中/英双语主页
 ├── INSTALL.md                      # 刷机五步走 + 源码构建与救砖指南
-├── tree/                           # 截至 2026-12-07 完整可复现源码覆盖树（详见 tree/MANIFEST.md）
+├── tree/                           # 截至 2026-12-15 完整可复现源码覆盖树（详见 tree/MANIFEST.md）
 │   ├── devices/xaga/               # xaga 设备配置与默认 boot-args
 │   ├── configs/                    # boot-args.lst 参数注册表
 │   ├── mtk/

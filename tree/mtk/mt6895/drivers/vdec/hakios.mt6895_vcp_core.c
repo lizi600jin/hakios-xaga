@@ -227,6 +227,13 @@ vcp_layout_dom7_regions(struct vcp_share_region out[VCP_SHARE_REGION_COUNT],
 	return VCP_OK;
 }
 
+/* xaga LK display carve-out, matching MiniIOMobileFramebuffer. */
+static bool
+vcp_display_overlap(uint64_t base, uint64_t bytes)
+{
+	return base < 0xfffff000ull && base + bytes > 0xfe14e000ull;
+}
+
 int
 vcp_pt_init(struct vcp_pt_pool *pool, uint64_t pgd_pa, uint32_t *pgd_va,
     uint64_t l2_base_pa, uint8_t *l2_base_va, uint32_t l2_capacity,
@@ -248,6 +255,9 @@ vcp_pt_init(struct vcp_pt_pool *pool, uint64_t pgd_pa, uint32_t *pgd_va,
 	if (l2_base_pa > VCP_TABLE_PA_MAX_32BIT - l2_total) {
 		return VCP_ERR_RANGE;
 	}
+	if (vcp_display_overlap(pgd_pa, VCP_PGD_BYTES) ||
+	    vcp_display_overlap(l2_base_pa, l2_total) ||
+	    vcp_display_overlap(scratch_pa, scratch_bytes)) return VCP_ERR_OVERLAP;
 	/* Reject overlap between PGD, L2 arena, and IVRP scratch */
 	uint64_t pgd_end = pgd_pa + VCP_PGD_BYTES;
 	uint64_t l2_end = l2_base_pa + l2_total;
@@ -303,6 +313,7 @@ vcp_pt_map_4k_in_aperture(struct vcp_pt_pool *pool, uint64_t iova, uint64_t data
 		return VCP_ERR_RANGE;
 	}
 
+	if (vcp_display_overlap(data_pa, VCP_PAGE_4K)) return VCP_ERR_OVERLAP;
 	uint32_t l2_pte = 0u;
 	int rc = vcp_encode_l2_small(data_pa, cacheable, &l2_pte);
 	if (rc != VCP_OK) {
@@ -366,8 +377,9 @@ vcp_pt_map_4k(struct vcp_pt_pool *pool, uint64_t iova, uint64_t data_pa, bool ca
 	    VCP_DOM7_IOVA_BASE, VCP_DOM7_IOVA_END, ops);
 }
 
-int
-vcp_pt_unmap_4k(struct vcp_pt_pool *pool, uint64_t iova, const struct vcp_hw_ops *ops)
+static int
+vcp_pt_unmap_in_aperture(struct vcp_pt_pool *pool, uint64_t iova,
+    uint64_t base, uint64_t end, const struct vcp_hw_ops *ops)
 {
 	if (pool == NULL || pool->pgd_va == NULL) {
 		return VCP_ERR_BAD_ARG;
@@ -375,7 +387,7 @@ vcp_pt_unmap_4k(struct vcp_pt_pool *pool, uint64_t iova, const struct vcp_hw_ops
 	if ((iova & (VCP_PAGE_4K - 1ull)) != 0ull) {
 		return VCP_ERR_ALIGN;
 	}
-	if (iova < VCP_DOM7_IOVA_BASE || iova >= VCP_DOM7_IOVA_END) {
+	if (iova < base || iova >= end) {
 		return VCP_ERR_RANGE;
 	}
 	uint32_t l1_idx = (uint32_t)((iova >> 20) & 0x3fffull);
@@ -389,6 +401,12 @@ vcp_pt_unmap_4k(struct vcp_pt_pool *pool, uint64_t iova, const struct vcp_hw_ops
 		ops->dcache_clean(ops->ctx, &l2_va[l2_idx], sizeof(uint32_t));
 	}
 	return VCP_OK;
+}
+
+int
+vcp_pt_unmap_4k(struct vcp_pt_pool *pool, uint64_t iova, const struct vcp_hw_ops *ops)
+{
+	return vcp_pt_unmap_in_aperture(pool, iova, VCP_DOM7_IOVA_BASE, VCP_DOM7_IOVA_END, ops);
 }
 
 int
@@ -490,6 +508,33 @@ vcp_mdp_tlbi_all(const struct vcp_hw_ops *ops, uint32_t timeout_us)
 	ops->mmio_wr(ops->ctx, VCP_MDP_IOMMU_BASE + MDP_MMU_INV_SEL, 3u);
 	ops->mmio_wr(ops->ctx, VCP_MDP_IOMMU_BASE + MDP_MMU_INVALIDATE, 2u);
 	return vcp_poll_cpe_done(ops, timeout_us ? timeout_us : 1000u);
+}
+
+static int vcp_disp_poll_cpe(const struct vcp_hw_ops *ops, uint32_t to) {
+	uint64_t t0 = ops->now_us(ops->ctx);
+	for (;;) {
+		if (ops->mmio_rd(ops->ctx, VCP_DISP_IOMMU_BASE + MDP_MMU_CPE_DONE)) {
+			ops->mmio_wr(ops->ctx, VCP_DISP_IOMMU_BASE + MDP_MMU_CPE_DONE, 0u);
+			(void)ops->mmio_rd(ops->ctx, VCP_DISP_IOMMU_BASE + MDP_MMU_CPE_DONE);
+			return VCP_OK;
+		}
+		if (ops->now_us(ops->ctx) - t0 >= to) return VCP_ERR_TLBI_TIMEOUT;
+		ops->udelay(ops->ctx, 10u);
+	}
+}
+static int vcp_disp_tlbi_range(const struct vcp_hw_ops *ops, uint64_t start_iova, uint64_t bytes, uint32_t to) {
+	uint32_t s_reg = 0, e_reg = 0;
+	if (vcp_encode_tlbi_va(start_iova, &s_reg) != VCP_OK || vcp_encode_tlbi_va(start_iova + bytes - 1ull, &e_reg) != VCP_OK) return VCP_ERR_RANGE;
+	ops->mmio_wr(ops->ctx, VCP_DISP_IOMMU_BASE + MDP_MMU_INV_SEL, 3u);
+	ops->mmio_wr(ops->ctx, VCP_DISP_IOMMU_BASE + MDP_MMU_INVLD_START_A, s_reg);
+	ops->mmio_wr(ops->ctx, VCP_DISP_IOMMU_BASE + MDP_MMU_INVLD_END_A, e_reg);
+	ops->mmio_wr(ops->ctx, VCP_DISP_IOMMU_BASE + MDP_MMU_INVALIDATE, 1u);
+	return vcp_disp_poll_cpe(ops, to);
+}
+static int vcp_disp_tlbi_all(const struct vcp_hw_ops *ops, uint32_t to) {
+	ops->mmio_wr(ops->ctx, VCP_DISP_IOMMU_BASE + MDP_MMU_INV_SEL, 3u);
+	ops->mmio_wr(ops->ctx, VCP_DISP_IOMMU_BASE + MDP_MMU_INVALIDATE, 2u);
+	return vcp_disp_poll_cpe(ops, to);
 }
 
 static int64_t
@@ -769,6 +814,7 @@ vcp_p1a_unmap_and_restore_mdp(struct vcp_p1a_ctx *ctx)
 	if (ctx->bank0_owned && ctx->saved_mdp.valid) {
 		ops->mmio_wr(ops->ctx, VCP_MDP_IOMMU_BASE + MDP_MMU_PT_BASE, ctx->saved_mdp.pt_base);
 		ops->mmio_wr(ops->ctx, VCP_MDP_IOMMU_BASE + MDP_MMU_IVRP_PADDR, ctx->saved_mdp.ivrp);
+	if (ctx->disp_bank0_owned) { ops->mmio_wr(ops->ctx,VCP_DISP_IOMMU_BASE + MDP_MMU_PT_BASE,0); (void)vcp_disp_tlbi_all(ops,1000u); ops->mmio_wr(ops->ctx,VCP_DISP_IOMMU_BASE + MDP_MMU_IVRP_PADDR,0); ops->mmio_wr(ops->ctx,VCP_DISP_IOMMU_BASE + MDP_MMU_CTRL,0x1000u); ops->mmio_wr(ops->ctx,VCP_DISP_IOMMU_BASE + MDP_MMU_MISC_CTRL,0xa000au); ops->mmio_wr(ops->ctx,VCP_DISP_IOMMU_BASE + MDP_MMU_DCM_DIS,0x7fffffu); ctx->disp_bank0_owned=false; }
 		ops->mmio_wr(ops->ctx, VCP_MDP_IOMMU_BASE + MDP_MMU_DCM_DIS, ctx->saved_mdp.dcm_dis);
 		ops->mmio_wr(ops->ctx, VCP_MDP_IOMMU_BASE + MDP_MMU_MISC_CTRL, ctx->saved_mdp.misc);
 		ops->mmio_wr(ops->ctx, VCP_MDP_IOMMU_BASE + MDP_MMU_INT_CONTROL0, ctx->saved_mdp.int_ctrl0);
@@ -1038,6 +1084,17 @@ vcp_hyp_prepare_live(struct vcp_p1a_ctx *ctx, bool single_page,
 		return vcp_hyp_fail_quarantine(ctx, VCP_ERR_NOT_READY);
 	}
 	ctx->hyp_step = VCP_HYP_STEP_BANK0_OK;
+	if (ctx->enable_disp_iommu) {
+		struct vcp_smc_res dr={0,0,0,0};
+		(void)vcp_invoke_smc4(ctx,VCP_SMC_IOMMU_SEC_CTRL,VCP_SEC_IOMMU_DISP_INIT,0,0,&dr);
+		(void)vcp_invoke_smc4(ctx,VCP_SMC_IOMMU_SEC_CTRL,VCP_SEC_IOMMU_DISP_IRQ_EN,0,0,&dr);
+		uint32_t dm=ops->mmio_rd(ops->ctx,VCP_DISP_IOMMU_BASE + MDP_MMU_MISC_CTRL), dc=ops->mmio_rd(ops->ctx,VCP_DISP_IOMMU_BASE + MDP_MMU_CTRL);
+		ops->mmio_wr(ops->ctx,VCP_DISP_IOMMU_BASE + MDP_MMU_INT_CONTROL0,0); ops->mmio_wr(ops->ctx,VCP_DISP_IOMMU_BASE + MDP_MMU_INT_MAIN_CONTROL,0);
+		ops->mmio_wr(ops->ctx,VCP_DISP_IOMMU_BASE + MDP_MMU_MISC_CTRL,dm&0xfff5fff5u); ops->mmio_wr(ops->ctx,VCP_DISP_IOMMU_BASE + MDP_MMU_DCM_DIS,0);
+		ops->mmio_wr(ops->ctx,VCP_DISP_IOMMU_BASE + MDP_MMU_CTRL,dc|0xau); ops->mmio_wr(ops->ctx,VCP_DISP_IOMMU_BASE + MDP_MMU_IVRP_PADDR,ivrp_reg);
+		ops->mmio_wr(ops->ctx,VCP_DISP_IOMMU_BASE + MDP_MMU_PT_BASE,pt_reg);
+		ctx->disp_pt_rb=ops->mmio_rd(ops->ctx,VCP_DISP_IOMMU_BASE + MDP_MMU_PT_BASE); ctx->disp_bank0_owned=true;
+	}
 
 	/* Step 5: Populate 4 KiB PTE(s) (L2 + PoC clean before L1 + PoC clean) */
 	if (single_page) {
@@ -1088,6 +1145,7 @@ vcp_hyp_prepare_live(struct vcp_p1a_ctx *ctx, bool single_page,
 	if (rc != VCP_OK) {
 		return vcp_hyp_fail_quarantine(ctx, rc);
 	}
+	if (ctx->disp_bank0_owned && vcp_disp_tlbi_range(ops,map_start,map_span,1000u)!=VCP_OK) return vcp_hyp_fail_quarantine(ctx,VCP_ERR_TLBI_TIMEOUT);
 	ctx->state = VCP_ST_MAPPED_IOVA;
 	ctx->hyp_step = VCP_HYP_STEP_TLBI_MAP_OK;
 	*out_start = map_start;
@@ -1097,12 +1155,210 @@ vcp_hyp_prepare_live(struct vcp_p1a_ctx *ctx, bool single_page,
 	return VCP_OK;
 }
 
+static bool
+vcp_ube_vde_off(const struct vcp_hw_ops *ops)
+{
+	return ops->mmio_rd(ops->ctx, VCP_SPM_BASE + VCP_SPM_VDE0_OFF) == VCP_SPM_VDE_CLEAN_OFF &&
+	    ops->mmio_rd(ops->ctx, VCP_SPM_BASE + VCP_SPM_VDE1_OFF) == VCP_SPM_VDE_CLEAN_OFF;
+}
+
+/* Only the VCP-facing view. No DISP access or LAT/CORE prepare. */
+static int
+vcp_probe_sync(struct vcp_p1a_ctx *ctx, uint64_t base, uint32_t span, struct vcp_smc_res *res)
+{
+	uint32_t first, last;
+	if (vcp_pack_iova(base, &first) != VCP_OK ||
+	    vcp_pack_iova(base + span - VCP_PAGE_4K, &last) != VCP_OK)
+		return VCP_ERR_RANGE;
+	ctx->el2_pending = true;
+	(void)vcp_invoke_smc4(ctx, VCP_SMC_IOMMU_HYP_SYNC, first, last, VCP_HYP_TABLE_ID, res);
+	ctx->el2_pending = false;
+	if (res->r0 != 0ull) return VCP_ERR_SMC;
+	int trc=vcp_mdp_tlbi_range(&ctx->ops,base,span,100000u); if(trc==VCP_OK&&ctx->disp_bank0_owned) trc=vcp_disp_tlbi_range(&ctx->ops,base,span,100000u); return trc;
+}
+
+/* Keep BS pages and frame pages disjoint. In split mode leave the first d0
+ * pages unmapped. Never sync the gap between windows. */
+static inline uint32_t
+vcp_bs_pages(const struct vcp_p1a_ctx *ctx)
+{
+	return ctx->bs_pages ? ctx->bs_pages : 1u;
+}
+
+static inline uint32_t
+vcp_fb_pages(const struct vcp_p1a_ctx *ctx)
+{
+	return ctx->fb_pages_per_buf ? ctx->fb_pages_per_buf : 2u;
+}
+
+static inline uint32_t
+vcp_idr_pages(const struct vcp_p1a_ctx *ctx)
+{
+	return vcp_bs_pages(ctx) + VCP_IDR_FB_COUNT * vcp_fb_pages(ctx);
+}
+
+static uint64_t
+vcp_fb_base(const struct vcp_p1a_ctx *ctx, uint64_t au)
+{
+	/* Match the stock single-plane 8 KiB allocation alignment for DISP. */
+	if (ctx->enable_disp_iommu && ctx->split_fb)
+		return VCP_DOM0_BS_IOVA + 2u * VCP_PAGE_4K;
+	return (ctx->split_fb ? VCP_DOM0_BS_IOVA : au) + (uint64_t)vcp_bs_pages(ctx) * VCP_PAGE_4K;
+}
+
+static uint64_t
+vcp_idr_page(const struct vcp_p1a_ctx *ctx, const struct vcp_idr_result *r, uint32_t p)
+{
+	uint32_t bsp = vcp_bs_pages(ctx);
+	return p >= bsp ? r->fb_iova + (uint64_t)(p - bsp) * VCP_PAGE_4K
+	                : r->iova + (uint64_t)p * VCP_PAGE_4K;
+}
+
+static int
+vcp_idr_sync(struct vcp_p1a_ctx *ctx, struct vcp_idr_result *r, bool retire)
+{
+	uint32_t bs_b = vcp_bs_pages(ctx) * VCP_PAGE_4K;
+	uint32_t fb_b = VCP_IDR_FB_COUNT * vcp_fb_pages(ctx) * VCP_PAGE_4K;
+	bool split = r->fb_iova != r->iova + (uint64_t)bs_b;
+	int rc = vcp_probe_sync(ctx, r->iova, split ? bs_b : bs_b + fb_b,
+	    retire ? &r->unmap : &r->map);
+	if (rc != VCP_OK || !split) return rc;
+	return vcp_probe_sync(ctx, r->fb_iova, fb_b,
+	    retire ? &r->fb_unmap : &r->fb_map);
+}
+
+/* Only retire the d8 slots of a verified split-HW run. A C006 release
+ * changes firmware ownership, but the AP mapping persists until halt. */
+static int
+vcp_retire_work(struct vcp_p1a_ctx *ctx)
+{
+	struct vcp_p2a_init_res *pr = &ctx->p2a;
+	struct vcp_idr_result *r = &pr->idr;
+	if (!ctx->split_hw || !pr->hw_retired || !pr->ube_retired || !pr->sps_retired ||
+	    !r->retired || ctx->state != VCP_ST_QUIESCED || ctx->dapc_enabled ||
+	    ctx->reset_released || !vcp_ube_vde_off(&ctx->ops) ||
+	    pr->c005_t0_count > VCP_P2A_MAX_D8_SLOTS) return VCP_ERR_NOT_READY;
+	for (unsigned k = 0; k < pr->c005_t0_count; ++k) {
+		if (pr->d8_slot_type[k] == VCP_VDEC_MEM_TYPE_HW) continue;
+		uint64_t base = pr->d8_slot_iova[k];
+		uint64_t n = ((uint64_t)pr->d8_slot_bytes[k] + VCP_PAGE_4K - 1u) / VCP_PAGE_4K;
+		if (pr->d8_slot_type[k] != VCP_VDEC_MEM_TYPE_WORK || !n ||
+		    base < VCP_DOM8_IOVA_BASE || base >= VCP_DOM8_BS_IOVA ||
+		    n > (VCP_DOM8_BS_IOVA - base) / VCP_PAGE_4K) return VCP_ERR_RANGE;
+		for (unsigned j = 0; j < n; ++j) {
+			uint64_t va = base + j * VCP_PAGE_4K, pa;
+			if (vcp_pt_walk_4k(&ctx->pool, va, &pa, NULL, NULL)) return VCP_ERR_RANGE;
+			int rc = vcp_pt_unmap_in_aperture(&ctx->pool, va,
+			    VCP_DOM8_IOVA_BASE, VCP_DOM8_BS_IOVA, &ctx->ops);
+			if (rc) return rc;
+		}
+		struct vcp_smc_res res;
+		int rc = vcp_probe_sync(ctx, base, (uint32_t)(n * VCP_PAGE_4K), &res);
+		if (rc) return rc;
+		r->retired_work += (uint32_t)n;
+	}
+	return r->retired_work == r->lat_walked[2] ? VCP_OK : VCP_ERR_RANGE;
+}
+
+static void vcp_sample_translation(struct vcp_p1a_ctx *ctx, bool retired);
+
 static int
 vcp_hyp_cleanup_live(struct vcp_p1a_ctx *ctx, bool single_page,
     uint64_t map_start, uint64_t map_span, uint32_t start_pack, uint32_t end_pack)
 {
 	const struct vcp_hw_ops *ops = &ctx->ops;
 	int rc;
+
+	if (ctx->dma_pending)
+		return vcp_hyp_fail_quarantine(ctx, VCP_ERR_QUARANTINED);
+	/* Hardware work can arrive before UBE. Retain every slot, even after
+	 * C006, until we have confirmed the VCP halt and clean VDE power-off. */
+	struct vcp_p2a_init_res *pr = &ctx->p2a;
+	if (pr->hw_rc != VCP_OK) return vcp_hyp_fail_quarantine(ctx, pr->hw_rc);
+	if (pr->hw_pages && !pr->hw_retired) {
+		if (!ctx->split_hw || pr->hw_pages > VCP_HW_PAGES || pr->hw_iova_cursor > VCP_HW_PAGES ||
+		    ctx->state != VCP_ST_QUIESCED || ctx->dapc_enabled || ctx->reset_released ||
+		    !(ctx->allow_engine_cb || vcp_ube_vde_off(ops)))
+			return vcp_hyp_fail_quarantine(ctx, VCP_ERR_NOT_READY);
+		for (uint32_t k = 0; k < pr->c005_t0_count; k++) {
+			if (pr->d8_slot_type[k] != VCP_VDEC_MEM_TYPE_HW) continue;
+			uint32_t n = (pr->d8_slot_bytes[k] + VCP_PAGE_4K - 1u) / VCP_PAGE_4K;
+			for (uint32_t p = 0; p < n; p++) {
+				pr->hw_rc = vcp_pt_unmap_in_aperture(&ctx->pool,
+				    pr->d8_slot_iova[k] + (uint64_t)p * VCP_PAGE_4K,
+				    VCP_HW_IOVA, VCP_HW_END, ops);
+				if (pr->hw_rc != VCP_OK) return vcp_hyp_fail_quarantine(ctx, pr->hw_rc);
+			}
+		}
+		pr->hw_rc = vcp_probe_sync(ctx, VCP_HW_IOVA, pr->hw_iova_cursor * VCP_PAGE_4K, &pr->hw_unmap);
+		if (pr->hw_rc != VCP_OK) return vcp_hyp_fail_quarantine(ctx, pr->hw_rc);
+		pr->hw_retired = true;
+	}
+
+	/* Only after halt, reset and DAPC off. A failed sync retains the entire pool. */
+	if (ctx->p2a.ube_pages != 0u && !ctx->p2a.ube_retired) {
+		if (ctx->p2a.ube_sync_rc != VCP_OK)
+			return vcp_hyp_fail_quarantine(ctx, ctx->p2a.ube_sync_rc);
+		if (ctx->state != VCP_ST_QUIESCED || ctx->dapc_enabled || ctx->reset_released ||
+		    !(ctx->allow_engine_cb || vcp_ube_vde_off(ops)))
+			return vcp_hyp_fail_quarantine(ctx, VCP_ERR_NOT_READY);
+		struct vcp_idr_result *idr = &ctx->p2a.idr;
+		if (idr->pages && !idr->retired) {
+			if (idr->sync_rc != VCP_OK)
+				return vcp_hyp_fail_quarantine(ctx, idr->sync_rc);
+			uint64_t base = idr->iova;
+			if (base != (ctx->d5_input ? VCP_D5_AU_IOVA :
+			    (ctx->lat_map ? VCP_DOM0_BS_IOVA : VCP_IDR_IOVA)) ||
+			    idr->fb_iova != vcp_fb_base(ctx, base) ||
+			    idr->pages > vcp_idr_pages(ctx))
+				return vcp_hyp_fail_quarantine(ctx, VCP_ERR_RANGE);
+			for (uint32_t p = 0; p < idr->pages; ++p) {
+				uint64_t va = vcp_idr_page(ctx, idr, p);
+				rc = vcp_pt_unmap_in_aperture(&ctx->pool, va, va, va + VCP_PAGE_4K, ops);
+				if (rc != VCP_OK) return vcp_hyp_fail_quarantine(ctx, rc);
+			}
+			if (idr->pages == vcp_idr_pages(ctx)) {
+				rc = vcp_idr_sync(ctx, idr, true);
+				if (rc != VCP_OK) return vcp_hyp_fail_quarantine(ctx, rc);
+			}
+			idr->retired = true;
+		}
+		for (uint32_t p = 0; p < ctx->p2a.ube_pages; ++p) {
+			rc = vcp_pt_unmap_in_aperture(&ctx->pool, VCP_D1_UBE_IOVA + p * VCP_PAGE_4K,
+			    VCP_D1_UBE_IOVA, VCP_D1_UBE_IOVA + VCP_D1_UBE_SPAN, ops);
+			if (rc != VCP_OK) return vcp_hyp_fail_quarantine(ctx, rc);
+		}
+		if (ctx->p2a.ube_sync_attempted) {
+			rc = vcp_probe_sync(ctx, VCP_D1_UBE_IOVA, VCP_D1_UBE_SPAN, &ctx->p2a.ube_unmap);
+			if (rc != VCP_OK) return vcp_hyp_fail_quarantine(ctx, rc);
+		}
+		ctx->p2a.ube_retired = true;
+	}
+
+	if (ctx->d5_input && pr->sps_iova && !pr->sps_retired) {
+		if (pr->sps_sync) return vcp_hyp_fail_quarantine(ctx, pr->sps_sync);
+		if (ctx->state != VCP_ST_QUIESCED || ctx->dapc_enabled || ctx->reset_released ||
+		    !(ctx->allow_engine_cb || vcp_ube_vde_off(ops)) || pr->sps_iova != VCP_D5_SPS_IOVA)
+			return vcp_hyp_fail_quarantine(ctx, VCP_ERR_NOT_READY);
+		struct vcp_smc_res sr = {0};
+		uint32_t sps_p = vcp_bs_pages(ctx);
+		for (uint32_t p = 0u; p < sps_p; ++p) {
+			pr->sps_sync = vcp_pt_unmap_in_aperture(&ctx->pool,
+			    pr->sps_iova + (uint64_t)p * VCP_PAGE_4K, VCP_D5_SPS_IOVA,
+			    VCP_D5_SPS_IOVA + (uint64_t)sps_p * VCP_PAGE_4K, ops);
+			if (pr->sps_sync) break;
+		}
+		if (!pr->sps_sync)
+			pr->sps_sync = vcp_probe_sync(ctx, pr->sps_iova, sps_p * VCP_PAGE_4K, &sr);
+		if (pr->sps_sync) return vcp_hyp_fail_quarantine(ctx, pr->sps_sync);
+		pr->sps_retired = true;
+	}
+
+	if (ctx->d5_input && pr->idr.lat_valid && !pr->idr.lat_rc &&
+	    pr->idr.ap_leaves && pr->idr.ap_leaves == pr->idr.ap_expected) {
+		rc = vcp_retire_work(ctx);
+		if (rc) return vcp_hyp_fail_quarantine(ctx, rc);
+	}
 
 	/* Step 8: clear PTE(s) + PoC clean */
 	if (single_page) {
@@ -1145,6 +1401,9 @@ vcp_hyp_cleanup_live(struct vcp_p1a_ctx *ctx, bool single_page,
 		return vcp_hyp_fail_quarantine(ctx, rc);
 	}
 	ctx->hyp_step = VCP_HYP_STEP_TLBI_UNMAP_OK;
+
+	if (pr->idr.retired_work && pr->idr.ns_match == 0xfffu)
+		vcp_sample_translation(ctx, true);
 
 	/* Step 11: Retire L1 pointer(s) -> PoC clean -> restore PT_BASE -> all-TLBI -> restore CTRL */
 	for (uint32_t i = 0u; i < ctx->pool.l2_used; i++) {
@@ -1278,6 +1537,15 @@ vcp_capture_ro_diag(struct vcp_p1a_ctx *ctx)
 		d->mbox3_st = ops->mmio_rd(ops->ctx, VCP_MBOX3_BASE + VCP_MBOX3_CLR_OFF);
 		d->mbox3_data = ops->mmio_rd(ops->ctx, VCP_MBOX3_BASE + VCP_MBOX3_READY1_DATA_OFF);
 		vcp_sample_logger_ro(ops, d->mbox3_st, &d->logger_valid, d->logger_words);
+		d->mbox0_st = ops->mmio_rd(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF);
+		d->mbox0_tx = ops->mmio_rd(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_SET_OFF);
+		for (unsigned pi = 0u; pi < 24u; pi++) {
+			d->pmsg_words[pi] = ops->mmio_rd(ops->ctx, 0x1ea1fe54u + pi * 4u);
+		}
+		for (unsigned li = 0u; li < 8u; li++) {
+			d->log_hdr[li] = ops->mmio_rd(ops->ctx, 0x1ea23000u + li * 4u);
+		}
+		d->pmsg_valid = true;
 	}
 	if (vcp_spm_mminfra_is_on(d->spm_e6c) && vcp_bclk_is_on(d->mminfra_cg0)) {
 		d->mmu_pt = ops->mmio_rd(ops->ctx, VCP_MDP_IOMMU_BASE + MDP_MMU_PT_BASE);
@@ -1292,6 +1560,12 @@ vcp_capture_ro_diag(struct vcp_p1a_ctx *ctx)
 		d->mmu_ipa1 = ops->mmio_rd(ops->ctx, VCP_MDP_IOMMU_BASE + MDP_MMU_INVLD_PA1);
 		d->mmu_fid0 = ops->mmio_rd(ops->ctx, VCP_MDP_IOMMU_BASE + MDP_MMU_INT_ID0);
 		d->mmu_fid1 = ops->mmio_rd(ops->ctx, VCP_MDP_IOMMU_BASE + MDP_MMU_INT_ID1);
+		if (ctx->enable_disp_iommu && ctx->disp_bank0_owned) {
+			ctx->disp_mmu_fst0 = ops->mmio_rd(ops->ctx, VCP_DISP_IOMMU_BASE + MDP_MMU_FAULT_ST0);
+			ctx->disp_mmu_fst1 = ops->mmio_rd(ops->ctx, VCP_DISP_IOMMU_BASE + MDP_MMU_FAULT_ST1);
+			ctx->disp_mmu_fva0 = ops->mmio_rd(ops->ctx, VCP_DISP_IOMMU_BASE + MDP_MMU_FAULT_VA0);
+			ctx->disp_mmu_fva1 = ops->mmio_rd(ops->ctx, VCP_DISP_IOMMU_BASE + MDP_MMU_FAULT_VA1);
+		}
 	}
 	d->valid = true;
 }
@@ -1385,9 +1659,10 @@ vcp_p1b_resolve_shm0_offset(uint64_t mem0_iova, uint32_t mem0_bytes,
 }
 
 static int
-vcp_mbox0_send_words(const struct vcp_hw_ops *ops, const uint32_t *words,
+vcp_mbox0_send_words(struct vcp_p1a_ctx *ctx, const uint32_t *words,
     uint32_t word_count, uint32_t busy_timeout_us)
 {
+	const struct vcp_hw_ops *ops = &ctx->ops;
 	if (word_count == 0u || word_count > VCP_MBOX0_MAX_WORDS) {
 		return VCP_ERR_BAD_ARG;
 	}
@@ -1407,9 +1682,68 @@ vcp_mbox0_send_words(const struct vcp_hw_ops *ops, const uint32_t *words,
 		    VCP_MBOX0_BASE + VCP_MBOX0_TX_DATA_OFF + (uint64_t)i * 4ull,
 		    words[i]);
 	}
+	/* Latch before the doorbell. A TX timeout after notification or an
+	 * unlock callback alone cannot prove that bus transactions stopped. */
+	if (word_count >= 3u && words[0] == VCP_VDEC_LOGICAL_ID) {
+		if (words[2] == 0xd003u) ctx->dma_pending |= VCP_ENGINE_LAT;
+		if (words[2] == 0xd001u) ctx->dma_pending |= VCP_ENGINE_CORE;
+	}
 	/* Non-RMW trigger write (Sol R17-10 §3); mmio_wr embeds full barrier */
 	ops->mmio_wr(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_SET_OFF, VCP_MBOX0_TX_VDEC_MASK);
 	return VCP_OK;
+}
+
+static int
+vcp_mbox3_send_logger_words(struct vcp_p1a_ctx *ctx, const uint32_t *words,
+    uint32_t word_count, uint32_t timeout_us)
+{
+	const struct vcp_hw_ops *ops = &ctx->ops;
+	if (word_count == 0u || word_count > 6u) return VCP_ERR_BAD_ARG;
+	uint64_t t0 = ops->now_us(ops->ctx);
+	for (;;) {
+		if ((ops->mmio_rd(ops->ctx, VCP_MBOX3_BASE + VCP_MBOX3_SET_OFF) &
+		    VCP_MBOX3_LOGGER_TX_MASK) == 0u) break;
+		if (ops->now_us(ops->ctx) - t0 >= timeout_us) return VCP_ERR_IPI_TIMEOUT;
+		ops->udelay(ops->ctx, 50u);
+	}
+	for (uint32_t i = 0u; i < word_count; i++) {
+		ops->mmio_wr(ops->ctx,
+		    VCP_MBOX3_BASE + VCP_MBOX3_LOGGER_TX_OFF + (uint64_t)i * 4ull,
+		    words[i]);
+	}
+	ops->mmio_wr(ops->ctx, VCP_MBOX3_BASE + VCP_MBOX3_SET_OFF, VCP_MBOX3_LOGGER_TX_MASK);
+	t0 = ops->now_us(ops->ctx);
+	for (;;) {
+		if ((ops->mmio_rd(ops->ctx, VCP_MBOX3_BASE + VCP_MBOX3_SET_OFF) &
+		    VCP_MBOX3_LOGGER_TX_MASK) == 0u) return VCP_OK;
+		if (ops->now_us(ops->ctx) - t0 >= timeout_us) return VCP_ERR_IPI_TIMEOUT;
+		ops->udelay(ops->ctx, 50u);
+	}
+}
+
+static void
+vcp_enable_dram_logger(struct vcp_p1a_ctx *ctx)
+{
+	const struct vcp_hw_ops *ops = &ctx->ops;
+	uint32_t packed = 0u;
+	if (vcp_pack_iova(ctx->regions[2].iova, &packed) != VCP_OK) {
+		ctx->hw_ro.vcp_log_init_rc = VCP_ERR_RANGE;
+		return;
+	}
+	/* Clear pending boot LOG_INIT notification on MBOX3 RX bit12 if set. */
+	if (ops->mmio_rd(ops->ctx, VCP_MBOX3_BASE + VCP_MBOX3_CLR_OFF) & VCP_MBOX3_LOGGER_MASK) {
+		ops->mmio_wr(ops->ctx, VCP_MBOX3_BASE + VCP_MBOX3_CLR_OFF, VCP_MBOX3_LOGGER_MASK);
+	}
+	const uint32_t init_msg[5] = {
+		0x4c4f4701u, packed, ctx->regions[2].payload_bytes, 0u, 0u,
+	};
+	ctx->hw_ro.vcp_log_init_rc = vcp_mbox3_send_logger_words(ctx, init_msg, 5u, 50000u);
+	if (ctx->hw_ro.vcp_log_init_rc == VCP_OK) {
+		ops->udelay(ops->ctx, 500u);
+		const uint32_t en_msg[5] = { 0x4c4f4702u, 0x101u, 0u, 0u, 0u };
+		ctx->hw_ro.vcp_log_en_rc = vcp_mbox3_send_logger_words(ctx, en_msg, 5u, 50000u);
+		ops->udelay(ops->ctx, 500u);
+	}
 }
 
 static uint64_t
@@ -1504,7 +1838,7 @@ vcp_p1b_query_cap_on_live(struct vcp_p1a_ctx *ctx, uint32_t query_id,
 	tx[9] = (uint32_t)(out_cookie >> 32);
 
 	uint64_t t0 = ops->now_us(ops->ctx);
-	int src = vcp_mbox0_send_words(ops, tx, 10u, 100000u);
+	int src = vcp_mbox0_send_words(ctx, tx, 10u, 100000u);
 	if (src != VCP_OK) {
 		qr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 		qr->rc = src;
@@ -1583,7 +1917,7 @@ vcp_p1b_query_cap_on_live(struct vcp_p1a_ctx *ctx, uint32_t query_id,
 				d5[15] = (uint32_t)(VCP_P1B_SHM0_VA_COOKIE >> 32);
 				d5[16] = pack_m3;
 				d5[17] = pack_m5;
-				int drc = vcp_mbox0_send_words(ops, d5, VCP_MBOX0_MAX_WORDS, 100000u);
+				int drc = vcp_mbox0_send_words(ctx, d5, VCP_MBOX0_MAX_WORDS, 100000u);
 				if (drc != VCP_OK) {
 					qr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 					qr->rc = drc;
@@ -1702,65 +2036,14 @@ vcp_send_d005_type6(struct vcp_p1a_ctx *ctx, const uint32_t rx[VCP_MBOX0_MAX_WOR
 	d5[15] = (uint32_t)(VCP_P1B_SHM0_VA_COOKIE >> 32);
 	d5[16] = pack_m3;
 	d5[17] = pack_m5;
-	return vcp_mbox0_send_words(ops, d5, VCP_MBOX0_MAX_WORDS, 100000u);
+	return vcp_mbox0_send_words(ctx, d5, VCP_MBOX0_MAX_WORDS, 100000u);
 }
 
 static int
-vcp_handle_c005_type0_d8(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
-    const uint32_t rx[VCP_MBOX0_MAX_WORDS], const uint64_t *d8_page_pas, uint32_t d8_page_count)
+vcp_send_work_ack(struct vcp_p1a_ctx *ctx, const uint32_t *rx,
+    uint64_t iova, uint64_t cookie)
 {
 	const struct vcp_hw_ops *ops = &ctx->ops;
-	if (d8_page_pas == NULL || d8_page_count == 0u || rx[1] < 0x20u) {
-		return VCP_ERR_UNEXPECTED_CB;
-	}
-	uint32_t req_bytes = rx[9];
-	if (req_bytes == 0u || req_bytes > d8_page_count * VCP_PAGE_4K ||
-	    pr->c005_t0_count >= VCP_P2A_MAX_D8_SLOTS) {
-		return VCP_ERR_RANGE;
-	}
-	uint32_t n_pages = (req_bytes + VCP_PAGE_4K - 1u) / VCP_PAGE_4K;
-	if (n_pages == 0u || pr->d8_pages_used + n_pages > d8_page_count) {
-		return VCP_ERR_NOMEM;
-	}
-	uint64_t iova = VCP_DOM8_IOVA_BASE + (uint64_t)pr->d8_pages_used * VCP_PAGE_4K;
-	uint64_t map_bytes = (uint64_t)n_pages * VCP_PAGE_4K;
-	/* Sol R17-11 §4: type0/3 MUST NOT cross a 256 MiB boundary (including exact end) */
-	if (iova < VCP_DOM8_IOVA_BASE || iova + map_bytes > VCP_DOM8_IOVA_END ||
-	    ((iova ^ (iova + (uint64_t)req_bytes)) >> 28) != 0ull ||
-	    ((iova ^ (iova + map_bytes - 1ull)) >> 28) != 0ull) {
-		return VCP_ERR_RANGE;
-	}
-	for (uint32_t p = 0u; p < n_pages; p++) {
-		int mrc = vcp_pt_map_4k_in_aperture(&ctx->pool, iova + (uint64_t)p * VCP_PAGE_4K,
-		    d8_page_pas[pr->d8_pages_used + p], false,
-		    VCP_DOM8_IOVA_BASE, VCP_DOM8_IOVA_END, ops);
-		if (mrc != VCP_OK) {
-			return mrc;
-		}
-	}
-	uint32_t sp = 0u, ep = 0u;
-	if (vcp_pack_iova(iova, &sp) != VCP_OK ||
-	    vcp_pack_iova(iova + (uint64_t)(n_pages - 1u) * VCP_PAGE_4K, &ep) != VCP_OK) {
-		return VCP_ERR_RANGE;
-	}
-	struct vcp_smc_res sr = { 0, 0, 0, 0 };
-	(void)vcp_invoke_smc4(ctx, VCP_SMC_IOMMU_HYP_SYNC, (uint64_t)sp, (uint64_t)ep,
-	    VCP_HYP_TABLE_ID, &sr);
-	if (sr.r0 != 0ull) {
-		return VCP_ERR_SMC;
-	}
-	int trc = vcp_mdp_tlbi_range(ops, iova, map_bytes, 100000u);
-	if (trc != VCP_OK) {
-		return trc;
-	}
-	uint32_t slot = pr->c005_t0_count++;
-	uint64_t cookie = VCP_P2A_D8_VA_COOKIE_BASE + (uint64_t)slot;
-	pr->d8_pages_used += n_pages;
-	pr->d8_slot_iova[slot] = iova;
-	pr->d8_slot_bytes[slot] = req_bytes;
-	pr->d8_slot_cookie[slot] = cookie;
-	pr->d8_slot_active[slot] = true;
-
 	ops->mmio_wr(ops->ctx, VCP_CFGREG_BASE + VCP_CFG_CLR_SPM_OFF, 1u);
 	ops->mmio_wr(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF, VCP_MBOX0_RX_VDEC_MASK);
 
@@ -1774,19 +2057,161 @@ vcp_handle_c005_type0_d8(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
 	d5[5] = 0u;
 	d5[6] = rx[6];
 	d5[7] = rx[7];
-	d5[8] = VCP_VDEC_MEM_TYPE_WORK;
-	d5[9] = req_bytes;
+	d5[8] = rx[8];
+	d5[9] = rx[9];
 	d5[10] = (uint32_t)(iova & 0xffffffffull);
 	d5[11] = (uint32_t)(iova >> 32);
 	d5[12] = d5[10]; /* common 0x2f30: PA field stores DMA IOVA copy */
 	d5[13] = d5[11];
 	d5[14] = (uint32_t)(cookie & 0xffffffffull);
 	d5[15] = (uint32_t)(cookie >> 32);
-	return vcp_mbox0_send_words(ops, d5, VCP_MBOX0_MAX_WORDS, 100000u);
+	return vcp_mbox0_send_words(ctx, d5, VCP_MBOX0_MAX_WORDS, 100000u);
 }
 
 static int
-vcp_handle_c006_d8_free(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
+vcp_handle_ube(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr, const uint32_t *rx)
+{
+	const struct vcp_hw_ops *ops = &ctx->ops;
+	bool ube_sz_ok = (ctx->codec_id == VCP_VDEC_CODEC_H265)
+	    ? (rx[9] > 0u && rx[9] <= VCP_D1_UBE_BYTES)
+	    : (rx[9] == VCP_D1_UBE_BYTES);
+	if (!ctx->ube_pas || !pr->do_sps_parse || pr->stage != 24u || pr->ube_pages ||
+	    rx[1] != 0x40u || !ube_sz_ok || !(ctx->allow_engine_cb || vcp_ube_vde_off(ops)))
+		return VCP_ERR_UNEXPECTED_CB;
+	for (uint32_t p = 0; p < VCP_D1_UBE_PAGES; ++p) {
+		uint64_t va = VCP_D1_UBE_IOVA + p * VCP_PAGE_4K;
+		int rc = vcp_pt_map_4k_in_aperture(&ctx->pool, va, ctx->ube_pas[p], false,
+		    VCP_D1_UBE_IOVA, VCP_D1_UBE_IOVA + VCP_D1_UBE_SPAN, ops);
+		if (rc != VCP_OK) return rc;
+		pr->ube_pages++;
+		uint64_t pa = 0;
+		if (vcp_pt_walk_4k(&ctx->pool, va, &pa, NULL, NULL) != VCP_OK || pa != ctx->ube_pas[p])
+			return VCP_ERR_RANGE;
+	}
+	pr->ube_l2_used = ctx->pool.l2_used;
+	pr->ube_sync_attempted = true;
+	pr->ube_sync_rc = vcp_probe_sync(ctx, VCP_D1_UBE_IOVA, VCP_D1_UBE_SPAN, &pr->ube_map);
+	if (pr->ube_sync_rc != VCP_OK) return pr->ube_sync_rc;
+	if (!(ctx->allow_engine_cb || vcp_ube_vde_off(ops))) return VCP_ERR_NOT_READY;
+	pr->ube_active = true;
+	return vcp_send_work_ack(ctx, rx, VCP_D1_UBE_IOVA, VCP_D1_UBE_COOKIE);
+}
+
+static uint32_t
+vcp_next_pow2_u32(uint32_t n)
+{
+	uint32_t p = 1u;
+	while (p < n && p < 256u) p <<= 1u;
+	return p;
+}
+
+static int
+vcp_handle_c005_work(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
+    const uint32_t rx[VCP_MBOX0_MAX_WORDS], const uint64_t *d8_page_pas, uint32_t d8_page_count)
+{
+	const struct vcp_hw_ops *ops = &ctx->ops;
+	if (d8_page_pas == NULL || d8_page_count == 0u || rx[1] < 0x20u) {
+		return VCP_ERR_UNEXPECTED_CB;
+	}
+	uint32_t req_bytes = rx[9];
+	if (d8_page_count > VCP_D8_WORK_PAGES || req_bytes == 0u ||
+	    req_bytes > d8_page_count * VCP_PAGE_4K ||
+	    pr->c005_t0_count >= VCP_P2A_MAX_D8_SLOTS) {
+		return VCP_ERR_RANGE;
+	}
+	uint32_t n_pages = (req_bytes + VCP_PAGE_4K - 1u) / VCP_PAGE_4K;
+	if (pr->d8_pages_used > d8_page_count || n_pages > d8_page_count - pr->d8_pages_used) {
+		return VCP_ERR_NOMEM;
+	}
+	/* Keep the physical allocation order. Type 1 consumes backing pages
+	 * like type 0, with a hole at its former d8 IOVA and no second alias.
+	 * Align Type 1 IOVAs to next_pow2(n_pages)*4K to match stock IOMMU allocator. */
+	bool hw = ctx->split_hw && rx[8] == VCP_VDEC_MEM_TYPE_HW;
+	uint32_t hw_start_p = pr->hw_iova_cursor;
+	uint32_t d8_start_p = ctx->enable_disp_iommu ? pr->d8_iova_cursor : pr->d8_pages_used;
+	if (hw) {
+		uint32_t align_p = vcp_next_pow2_u32(n_pages);
+		hw_start_p = (pr->hw_iova_cursor + align_p - 1u) & ~(align_p - 1u);
+		if (hw_start_p > VCP_HW_PAGES || n_pages > VCP_HW_PAGES - hw_start_p)
+			return VCP_ERR_NOMEM;
+	} else if (ctx->enable_disp_iommu) {
+		/* Keep multi-page structs (e.g. 402 KiB p_avc_paramset) inside a single 1 MiB L1 table
+		 * and avoid type-1 IOVA holes so all work buffers stay compact below 0x160c00000. */
+		if (n_pages >= 64u && n_pages < 256u && ((d8_start_p & 0xffu) + n_pages > 256u)) {
+			d8_start_p = (d8_start_p + 255u) & ~255u;
+		}
+		if (d8_start_p >= VCP_D8_WORK_PAGES || n_pages >= VCP_D8_WORK_PAGES - d8_start_p)
+			return VCP_ERR_NOMEM;
+	}
+	uint64_t lo = hw ? VCP_HW_IOVA : VCP_DOM8_IOVA_BASE;
+	uint64_t hi = hw ? VCP_HW_END : VCP_DOM8_BS_IOVA;
+	uint64_t iova = lo + (uint64_t)(hw ? hw_start_p : d8_start_p) * VCP_PAGE_4K;
+	uint64_t map_bytes = (uint64_t)n_pages * VCP_PAGE_4K;
+	/* Bound the rounded mapping even for C005 callbacks before A001 maps BS. */
+	if (pr->d8_pages_used + n_pages >= VCP_D8_WORK_PAGES) {
+		return VCP_ERR_NOMEM;
+	}
+	/* Sol R17-11 §4: type0/3 MUST NOT cross a 256 MiB boundary (including exact end) */
+	if (iova < lo || iova + map_bytes > hi ||
+	    ((iova ^ (iova + (uint64_t)req_bytes)) >> 28) != 0ull ||
+	    ((iova ^ (iova + map_bytes - 1ull)) >> 28) != 0ull) {
+		return VCP_ERR_RANGE;
+	}
+	for (uint32_t p = 0u; p < n_pages; p++) {
+		int mrc = vcp_pt_map_4k_in_aperture(&ctx->pool, iova + (uint64_t)p * VCP_PAGE_4K,
+		    d8_page_pas[pr->d8_pages_used + p], false,
+		    lo, hi, ops);
+		if (mrc != VCP_OK) {
+			if (hw) pr->hw_rc = mrc;
+			return mrc;
+		}
+	}
+	struct vcp_smc_res sr = { 0, 0, 0, 0 };
+	int trc = vcp_probe_sync(ctx, iova, (uint32_t)map_bytes, &sr);
+	if (hw) pr->hw_rc = trc;
+	if (trc != VCP_OK) return trc;
+	if (!hw && ctx->enable_disp_iommu) {
+		const uint32_t idxs[2] = { 0u, n_pages - 1u };
+		for (unsigned ci = 0u; ci < (n_pages > 1u ? 2u : 1u); ++ci) {
+			uint32_t pi = idxs[ci];
+			uint64_t va = iova + (uint64_t)pi * VCP_PAGE_4K;
+			uint64_t exp_pa = d8_page_pas[pr->d8_pages_used + pi];
+			struct vcp_smc_res tr = { 0, 0, 0, 0 };
+			(void)vcp_invoke_smc4(ctx, VCP_SMC_IOMMU_HYP_TRANSLATE,
+			    (uint32_t)va, va >> 32, VCP_HYP_TABLE_ID, &tr);
+			uint32_t ns = (uint32_t)tr.r0;
+			uint64_t got_pa = ((uint64_t)(ns & 7u) << 32) | (ns & 0xfffff000u);
+			ctx->hw_ro.ffa4_checked++;
+			if (ns == 0xffffffffu || got_pa != exp_pa || ((ns >> 3) & 0x1ffu) != 0x141u) {
+				if (ctx->hw_ro.ffa4_fail_cnt++ == 0u) {
+					ctx->hw_ro.ffa4_fail_iova = va;
+					ctx->hw_ro.ffa4_fail_ns = ns;
+				}
+			}
+		}
+		if (iova + map_bytes > ctx->hw_ro.d8_max_iova)
+			ctx->hw_ro.d8_max_iova = iova + map_bytes;
+		pr->d8_iova_cursor = d8_start_p + n_pages;
+	}
+	if (hw) {
+		pr->hw_iova_cursor = hw_start_p + n_pages;
+		pr->hw_pages += n_pages;
+		pr->hw_slots++;
+	}
+	uint32_t slot = pr->c005_t0_count++;
+	uint64_t cookie = VCP_P2A_D8_VA_COOKIE_BASE + (uint64_t)slot;
+	pr->d8_pages_used += n_pages;
+	pr->d8_slot_iova[slot] = iova;
+	pr->d8_slot_type[slot] = (uint8_t)rx[8];
+	pr->d8_slot_bytes[slot] = req_bytes;
+	pr->d8_slot_cookie[slot] = cookie;
+	pr->d8_slot_active[slot] = true;
+
+	return vcp_send_work_ack(ctx, rx, iova, cookie);
+}
+
+static int
+vcp_handle_c006_free(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
     const uint32_t rx[VCP_MBOX0_MAX_WORDS])
 {
 	const struct vcp_hw_ops *ops = &ctx->ops;
@@ -1795,19 +2220,27 @@ vcp_handle_c006_d8_free(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
 	}
 	uint64_t got_iova = vcp_u64_from_le_words(rx[10], rx[11]);
 	uint64_t got_cookie = vcp_u64_from_le_words(rx[14], rx[15]);
-	int matched = -1;
-	for (uint32_t i = 0u; i < pr->c005_t0_count; i++) {
-		if (pr->d8_slot_active[i] &&
-		    (pr->d8_slot_cookie[i] == got_cookie || pr->d8_slot_iova[i] == got_iova)) {
-			matched = (int)i;
-			break;
+	if (rx[8] == VCP_VDEC_MEM_TYPE_UBE) {
+		if (!pr->ube_active || got_cookie != VCP_D1_UBE_COOKIE || got_iova != VCP_D1_UBE_IOVA ||
+		    vcp_u64_from_le_words(rx[6], rx[7]) != vcp_u64_from_le_words(pr->init_rx_words[6],
+		    pr->init_rx_words[7]))
+			return VCP_ERR_BAD_PAYLOAD;
+		pr->ube_active = false;
+	} else {
+		int matched = -1;
+		for (uint32_t i = 0u; i < pr->c005_t0_count; i++) {
+			if (pr->d8_slot_active[i] &&
+			    (pr->d8_slot_cookie[i] == got_cookie || pr->d8_slot_iova[i] == got_iova)) {
+				matched = (int)i;
+				break;
+			}
 		}
+		if (matched < 0) {
+			return VCP_ERR_BAD_PAYLOAD;
+		}
+		/* Logical free ONLY — retain mapped PTEs & backing pages until physical cold reset! */
+		pr->d8_slot_active[matched] = false;
 	}
-	if (matched < 0) {
-		return VCP_ERR_BAD_PAYLOAD;
-	}
-	/* Logical free ONLY — retain mapped PTEs & backing pages until physical cold reset! */
-	pr->d8_slot_active[matched] = false;
 	pr->c006_count++;
 	ops->mmio_wr(ops->ctx, VCP_CFGREG_BASE + VCP_CFG_CLR_SPM_OFF, 1u);
 	ops->mmio_wr(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF, VCP_MBOX0_RX_VDEC_MASK);
@@ -1820,7 +2253,27 @@ vcp_handle_c006_d8_free(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
 	d6[1] = 0x40u;
 	d6[2] = VCP_VDEC_MSG_MEM_FREE_ACK;
 	d6[4] = 0u;
-	return vcp_mbox0_send_words(ops, d6, VCP_MBOX0_MAX_WORDS, 100000u);
+	return vcp_mbox0_send_words(ctx, d6, VCP_MBOX0_MAX_WORDS, 100000u);
+}
+
+/* Same read-only SRAM as diag-ro. Values can include a stale suffix. */
+static void
+vcp_sample_stage_text(struct vcp_p1a_ctx *ctx, uint32_t msg)
+{
+	if (!ctx->enable_disp_iommu || !ctx->allow_engine_cb) return;
+	struct vcp_idr_result *r = &ctx->p2a.idr;
+	unsigned slot;
+	if (msg == VCP_VDEC_MSG_START_ACK) slot = r->sent ? 4u : 0u;
+	else if (msg == VCP_VDEC_MSG_SET_PARAM_ACK) slot = r->count_sent ? 1u : 7u;
+	else if (msg == VCP_VDEC_MSG_SET_FB_ACK && r->fb_sent && r->fb_sent <= VCP_IDR_FB_COUNT)
+		slot = 7u + r->fb_sent;
+	else if (msg == 0xc003u) slot = 2u;
+	else if (msg == 0xc004u) slot = 3u;
+	else if (msg == 0xc001u) slot = 5u;
+	else if (msg == 0xc002u) slot = 6u;
+	else return;
+	for (unsigned i = 0; i < 20u; ++i)
+		r->stage_text[slot][i] = ctx->ops.mmio_rd(ctx->ops.ctx, 0x1ea1fe54u + 4u*i);
 }
 
 static int
@@ -1841,7 +2294,17 @@ vcp_p2a_wait_ack(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
 			}
 			pr->rx_count++;
 			uint32_t msg_id = rx[2];
-			if (rx[0] != VCP_VDEC_LOGICAL_ID || rx[1] < 12u || rx[1] > 0x40u) {
+			vcp_sample_stage_text(ctx, rx[2]);
+			/* SET_FB is serialized. Leave any other message pending. */
+			bool fb_wait = want_msg_id == VCP_VDEC_MSG_SET_FB_ACK;
+			if (fb_wait && msg_id != want_msg_id) {
+				pr->unexpected_msg_id = msg_id;
+				pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+				pr->rc = VCP_ERR_UNEXPECTED_CB;
+				return pr->rc;
+			}
+			if (fb_wait ? (rx[0] != VCP_VDEC_FB_LOGICAL_ID || rx[1] != 0x20u) :
+			    (rx[0] != VCP_VDEC_LOGICAL_ID || rx[1] < 12u || rx[1] > 0x40u)) {
 				pr->unexpected_msg_id = msg_id;
 				pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 				pr->rc = VCP_ERR_BAD_PAYLOAD;
@@ -1869,9 +2332,18 @@ vcp_p2a_wait_ack(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
 					}
 					continue;
 				}
-				if (rx[1] >= 0x20u && mem_type == VCP_VDEC_MEM_TYPE_WORK &&
+				if (mem_type == VCP_VDEC_MEM_TYPE_UBE && want_msg_id == VCP_VDEC_MSG_START_ACK &&
 				    vcp_u64_from_le_words(rx[6], rx[7]) == ctrl_cookie) {
-					int drc = vcp_handle_c005_type0_d8(ctx, pr, rx,
+					int rc = vcp_handle_ube(ctx, pr, rx);
+					if (rc == VCP_OK) continue;
+					pr->unexpected_msg_id = msg_id;
+					pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+					pr->rc = rc;
+					return rc;
+				}
+				if (rx[1] >= 0x20u && (mem_type == VCP_VDEC_MEM_TYPE_WORK || mem_type == VCP_VDEC_MEM_TYPE_HW) &&
+				    vcp_u64_from_le_words(rx[6], rx[7]) == ctrl_cookie) {
+					int drc = vcp_handle_c005_work(ctx, pr, rx,
 					    d8_page_pas, d8_page_count);
 					if (drc != VCP_OK) {
 						pr->unexpected_msg_id = msg_id;
@@ -1881,19 +2353,33 @@ vcp_p2a_wait_ack(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
 					}
 					continue;
 				}
-				/* type 1..5 (incl. DISP UBE_LAT type 2/5): refuse fail-closed! */
+				/* Unsupported memory type or cookie: leave RX pending. */
 				pr->unexpected_msg_id = msg_id;
 				pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 				pr->rc = VCP_ERR_UNEXPECTED_CB;
 				return pr->rc;
 			}
 			if (msg_id == VCP_VDEC_MSG_MEM_FREE) {
-				int frc = vcp_handle_c006_d8_free(ctx, pr, rx);
+				int frc = vcp_handle_c006_free(ctx, pr, rx);
 				if (frc != VCP_OK) {
 					pr->unexpected_msg_id = msg_id;
 					pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 					pr->rc = frc;
 					return frc;
+				}
+				continue;
+			}
+			if (ctx->allow_engine_cb &&
+			    (want_msg_id == VCP_VDEC_MSG_DEINIT_ACK || want_msg_id == VCP_VDEC_MSG_DRAIN_ACK) &&
+			    msg_id == 0xc000u) {
+				uint32_t d0[10]; memcpy(d0, rx, sizeof(d0)); d0[2] = 0xd000u; d0[4] = 0u;
+				ops->mmio_wr(ops->ctx, VCP_CFGREG_BASE + VCP_CFG_CLR_SPM_OFF, 1u);
+				ops->mmio_wr(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF, VCP_MBOX0_RX_VDEC_MASK);
+				int prc = vcp_mbox0_send_words(ctx, d0, 10u, 100000u);
+				if (prc != VCP_OK) {
+					pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+					pr->rc = prc;
+					return prc;
 				}
 				continue;
 			}
@@ -1904,7 +2390,8 @@ vcp_p2a_wait_ack(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
 				pr->rc = VCP_ERR_UNEXPECTED_CB;
 				return pr->rc;
 			}
-			if (rx[1] >= 0x18u && vcp_u64_from_le_words(rx[6], rx[7]) != ctrl_cookie) {
+			if ((ctx->idr_pas && rx[1] < 0x18u) ||
+			    (rx[1] >= 0x18u && vcp_u64_from_le_words(rx[6], rx[7]) != ctrl_cookie)) {
 				pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 				pr->rc = VCP_ERR_BAD_PAYLOAD;
 				return pr->rc;
@@ -1924,6 +2411,792 @@ vcp_p2a_wait_ack(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
 	}
 }
 
+/* dec-v2.ko 0x10ddc..0x10df0 selects SET_FB only for mode 2.
+ * VCP 0x2a7404 -> handle_frame_msg 0x2a7702 -> 0x2a77cc sends B002
+ * on logical channel 2. Both logical channels use physical mailbox 0. */
+static int
+vcp_idr_queue_frames(struct vcp_p1a_ctx *ctx, uint64_t cookie, uint64_t t0,
+    uint64_t deadline, uint64_t fb, uint64_t fb_cookie)
+{
+	const struct vcp_hw_ops *ops = &ctx->ops;
+	struct vcp_p2a_init_res *pr = &ctx->p2a;
+	struct vcp_idr_result *r = &pr->idr;
+	pr->stage = 35u;
+	for (uint32_t i = 0; i < VCP_IDR_FB_COUNT; i++) {
+		if (!pr->ube_active || !(ctx->allow_engine_cb || vcp_ube_vde_off(ops))) return VCP_ERR_NOT_READY;
+		uint64_t now = ops->now_us(ops->ctx);
+		if (now >= deadline) return VCP_ERR_IPI_TIMEOUT;
+		uint64_t addr = fb + i * (uint64_t)vcp_fb_pages(ctx) * VCP_PAGE_4K;
+		uint64_t c_addr = pr->vsi_c_sz ? (addr + (((uint64_t)pr->vsi_y_sz + 4095ull) & ~4095ull)) : 0ull;
+		uint64_t handle = fb_cookie + i;
+		/* Single plane (c_addr=0) for M21S; dual plane when vsi_c_sz != 0. */
+		uint32_t tx[18] = { VCP_VDEC_FB_LOGICAL_ID, 0x40u, VCP_VDEC_MSG_SET_FB,
+		    pr->ctx_id, pr->vsi_addr, 0u, (uint32_t)handle, (uint32_t)(handle >> 32),
+		    (uint32_t)addr, (uint32_t)(addr >> 32),
+		    (uint32_t)c_addr, (uint32_t)(c_addr >> 32), ~0u, ~0u, 0u, 0u, 0u, i };
+		int rc = vcp_mbox0_send_words(ctx, tx, 18u,
+		    deadline - now < 100000u ? (uint32_t)(deadline - now) : 100000u);
+		if (rc != VCP_OK) return rc;
+		r->fb_sent++;
+		uint32_t ack[VCP_MBOX0_MAX_WORDS];
+		rc = vcp_p2a_wait_ack(ctx, pr, VCP_VDEC_MSG_SET_FB_ACK, cookie,
+		    t0, deadline, NULL, 0u, ack);
+		if (rc != VCP_OK) return rc;
+		r->fb_acked++;
+		r->fb_status = (int32_t)ack[4];
+		if (r->fb_status) return VCP_ERR_IPI_STATUS;
+	}
+	return VCP_OK;
+}
+
+/* stock vb2ops_vdec_start_streaming 0x105e8..0x10618, CAPTURE.
+ * After qbuf, clear the input-driven blocked byte and report queue capacity. */
+static int
+vcp_idr_start_capture(struct vcp_p1a_ctx *ctx, uint8_t *vsi, uint64_t cookie,
+    uint64_t t0, uint64_t deadline, const uint64_t *d8_pas, uint32_t count)
+{
+	const struct vcp_hw_ops *ops = &ctx->ops;
+	struct vcp_p2a_init_res *pr = &ctx->p2a;
+	struct vcp_idr_result *r = &pr->idr;
+	pr->stage = 36u;
+	if (r->fb_acked != VCP_IDR_FB_COUNT || !pr->ube_active ||
+	    vsi[0x359c] != 2u || !(ctx->allow_engine_cb || vcp_ube_vde_off(ops))) return VCP_ERR_NOT_READY;
+	if (ops->now_us(ops->ctx) >= deadline) return VCP_ERR_IPI_TIMEOUT;
+	r->blocked_before = vsi[0x359d];
+	vsi[0x359d] = 0u;
+	ops->dcache_clean(ops->ctx, vsi, VCP_VDEC_VSI_BYTES);
+	uint32_t tx[VCP_MBOX0_MAX_WORDS] = { VCP_VDEC_LOGICAL_ID, 0x40u,
+	    VCP_VDEC_MSG_SET_PARAM, pr->ctx_id, pr->vsi_addr, 10u, VCP_IDR_FB_COUNT };
+	int rc = vcp_mbox0_send_words(ctx, tx, VCP_MBOX0_MAX_WORDS, 100000u);
+	if (rc != VCP_OK) return rc;
+	r->count_sent = true;
+	uint32_t ack[VCP_MBOX0_MAX_WORDS];
+	rc = vcp_p2a_wait_ack(ctx, pr, VCP_VDEC_MSG_SET_PARAM_ACK, cookie,
+	    t0, deadline, d8_pas, count, ack);
+	if (rc != VCP_OK) return rc;
+	r->count_acked = true;
+	r->count_status = (int32_t)ack[4];
+	if (r->count_status) return VCP_ERR_IPI_STATUS;
+	ops->dcache_inval(ops->ctx, vsi, VCP_VDEC_VSI_BYTES);
+	if (!pr->ube_active || vsi[0x359c] != 2u || !(ctx->allow_engine_cb || vcp_ube_vde_off(ops)))
+		return VCP_ERR_NOT_READY;
+	return VCP_OK;
+}
+
+/* A free-BS record is not proof of output. Read at most two known tags.
+ * Do not advance the consumer or recycle any DMA buffer in this probe. */
+#define VCP_IDR_FIRST_FB_COOKIE 0x484b464200000001ull
+/* Diagnostic only. Never dereference a firmware handle or advance a cursor.
+ * Fault bits: range, inconsistent cursor, unknown owner, duplicate owner.
+ * A frame may legitimately occur in both the display and free queues. */
+void
+vcp_snapshot_rings(const uint8_t *vsi, struct vcp_ring_snapshot out[3])
+{
+    const uint32_t base[3] = {0, 0x210, 0xe20};
+    for (uint32_t q = 0; q < 3; ++q) {
+        uint32_t stride = q ? 48u : 8u;
+        const uint8_t *meta = vsi + base[q] + 64u * stride;
+        struct vcp_ring_snapshot *s = &out[q];
+        memcpy(&s->rd, meta, 4);
+        memcpy(&s->wr, meta + 4, 4);
+        memcpy(&s->count, meta + 8, 4);
+        s->owners = s->faults = 0;
+        if (s->rd >= 64 || s->wr >= 64 || s->count > 64) {
+            s->faults = 1;
+            continue;
+        }
+        if (((s->rd + s->count) & 63u) != s->wr) s->faults |= 2;
+        for (uint32_t i = 0; i < s->count; ++i) {
+            uint64_t handle;
+            memcpy(&handle, vsi + base[q] + ((s->rd+i)&63u)*stride, 8);
+            uint64_t id = handle - (q ? VCP_IDR_FIRST_FB_COOKIE : VCP_P2A_BS_COOKIE);
+            if (id >= (q ? VCP_IDR_FB_COUNT : 2u)) {
+                s->faults |= 4;
+                continue;
+            }
+            uint32_t bit = 1u << id;
+            if (s->owners & bit) s->faults |= 8;
+            s->owners |= bit;
+        }
+    }
+}
+
+static void
+vcp_idr_read_rings(const uint8_t *vsi, struct vcp_idr_rings *s)
+{
+	memcpy(&s->rd, vsi + 0x200, 4);
+	memcpy(&s->wr, vsi + 0x204, 4);
+	memcpy(&s->bs, vsi + 0x208, 4);
+	memcpy(&s->free_fb, vsi + 0xe18, 4);
+	memcpy(&s->display, vsi + 0x1a28, 4);
+	memcpy(&s->err, vsi + 0x1ae4, 4);
+	s->blocked = vsi[0x359d];
+	s->tags = 0;
+	if (s->rd >= 64u || s->wr >= 64u || s->bs > 2u ||
+	    s->free_fb > 64u || s->display > 64u) {
+		s->tags = 8u;
+		return;
+	}
+	for (uint32_t i = 0; i < s->bs; i++) {
+		uint64_t tag;
+		memcpy(&tag, vsi + ((s->rd + i) & 63u) * 8u, 8);
+		s->tags |= tag == VCP_P2A_BS_COOKIE ? 1u :
+		    tag == VCP_P2A_BS_COOKIE + 1ull ? 2u : 4u;
+	}
+}
+
+/* Only the full-AU probe may issue a single EOS after 200 ms of quiet.
+ * dec-v2.ko 0x12e74, 0xcd14..0xcd58: zero-length STOP queue entry,
+ * non-null FB with status 4. 0x8c54..0x8cdc encodes this as drain type 2.
+ * Require exactly the returned AU, no frame, and an idle mailbox. */
+static int
+vcp_au_try_drain(struct vcp_p1a_ctx *ctx, uint8_t *vsi, uint64_t deadline)
+{
+	const struct vcp_hw_ops *ops = &ctx->ops;
+	struct vcp_p2a_init_res *pr = &ctx->p2a;
+	struct vcp_idr_result *r = &pr->idr;
+	struct vcp_idr_rings *s = &r->pre_drain;
+	r->drain_checked = true;
+	ops->dcache_inval(ops->ctx, vsi, VCP_VDEC_VSI_BYTES);
+	vcp_idr_read_rings(vsi, s);
+	if (s->bs != 1u || s->tags != 2u || s->wr != ((s->rd + 1u) & 63u) ||
+	    s->free_fb || s->display || s->err || s->blocked || (!ctx->allow_engine_cb && r->result != 0u) ||
+	    vsi[0x359c] != 2u || !pr->ube_active || !(ctx->allow_engine_cb || vcp_ube_vde_off(ops)))
+		return VCP_OK; /* continue observation only */
+	if (ops->now_us(ops->ctx) >= deadline ||
+	    (ops->mmio_rd(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF) & VCP_MBOX0_RX_VDEC_MASK) ||
+	    (ops->mmio_rd(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_SET_OFF) & VCP_MBOX0_TX_VDEC_MASK))
+		return VCP_OK;
+	uint32_t tx[6] = { VCP_VDEC_LOGICAL_ID, 0x10u, VCP_VDEC_MSG_DRAIN,
+	    pr->ctx_id, pr->vsi_addr, 2u };
+	int rc = vcp_mbox0_send_words(ctx, tx, 6u, 0u);
+	if (rc == VCP_OK) {
+		pr->stage = 38u;
+		r->drain_sent = true;
+		r->drain_us = r->wait_us;
+	}
+	return rc;
+}
+
+/* Observe unsolicited packets without W1C or replies. The only allowed
+ * completion here is a matching B004 for the optional EOS request.
+ * No DEINIT, no engine prepare. Always exit via the cold halt path. */
+static int
+vcp_idr_wait_async(struct vcp_p1a_ctx *ctx, uint8_t *vsi, uint64_t deadline, uint64_t cookie, uint64_t t0, uint32_t target_disp)
+{
+	const struct vcp_hw_ops *ops = &ctx->ops;
+	struct vcp_p2a_init_res *pr = &ctx->p2a;
+	struct vcp_idr_result *r = &pr->idr;
+	const uint32_t at_us[4] = { 0u, 1000u, 10000u, 100000u };
+	uint64_t start = ops->now_us(ops->ctx);
+	r->async_start_us = (uint32_t)(start - t0);
+	pr->stage = 37u;
+	int rc = VCP_ERR_IPI_TIMEOUT;
+	for (;;) {
+		uint32_t st = ops->mmio_rd(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF);
+		uint64_t now = ops->now_us(ops->ctx);
+		r->wait_us = (uint32_t)(now - start);
+		if (st & VCP_MBOX0_RX_VDEC_MASK) {
+			for (uint32_t i = 0; i < VCP_MBOX0_MAX_WORDS; i++)
+				pr->last_rx_words[i] = ops->mmio_rd(ops->ctx,
+				    VCP_MBOX0_BASE + VCP_MBOX0_RX_DATA_OFF + i * 4ull);
+			pr->rx_count++;
+			const uint32_t *rx = pr->last_rx_words;
+			vcp_sample_stage_text(ctx, rx[2]);
+			if (r->drain_sent && !r->drain_acked && rx[2] == VCP_VDEC_MSG_DRAIN_ACK) {
+				if (rx[0] != VCP_VDEC_LOGICAL_ID || rx[1] != 0x20u ||
+				    vcp_u64_from_le_words(rx[6], rx[7]) != cookie) {
+					pr->unexpected_msg_id = rx[2];
+					rc = VCP_ERR_BAD_PAYLOAD;
+					break;
+				}
+				ops->mmio_wr(ops->ctx, VCP_CFGREG_BASE + VCP_CFG_CLR_SPM_OFF, 1u);
+				ops->mmio_wr(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF,
+				    VCP_MBOX0_RX_VDEC_MASK);
+				r->drain_ack_us = (uint32_t)(now - t0);
+				r->drain_acked = true;
+				r->drain_status = (int32_t)rx[4];
+				pr->stage = 39u;
+				if (r->drain_status) {
+					rc = VCP_ERR_IPI_STATUS;
+					break;
+				}
+				if (ctx->allow_engine_cb) {
+					ops->dcache_inval(ops->ctx, vsi, VCP_VDEC_VSI_BYTES);
+					memcpy(&r->bs_free, vsi + 0x208, 4); memcpy(&r->fb_free, vsi + 0xe18, 4); memcpy(&r->fb_display, vsi + 0x1a28, 4);
+					if (r->fb_display >= target_disp && ctx->engine_held == 0u && ctx->dma_pending == 0u) { rc = VCP_OK; break; }
+				}
+				continue;
+			}
+			if (ctx->allow_engine_cb && rx[2] == 0xc000u && r->put_seen < 32u && rx[0] == VCP_VDEC_LOGICAL_ID && rx[1] == 32u && vcp_u64_from_le_words(rx[6], rx[7]) == cookie) {
+					r->put_us = (uint32_t)(now - t0);
+					r->put_seen++; ops->dcache_inval(ops->ctx, vsi, VCP_VDEC_VSI_BYTES);
+					memcpy(&r->bs_free, vsi + 0x208, 4); memcpy(&r->fb_free, vsi + 0xe18, 4); memcpy(&r->fb_display, vsi + 0x1a28, 4);
+					uint32_t rp[10]; memcpy(rp, rx, sizeof(rp)); rp[2] = 0xd000u; rp[4] = 0u;
+					ops->mmio_wr(ops->ctx, VCP_CFGREG_BASE + VCP_CFG_CLR_SPM_OFF, 1u);
+					ops->mmio_wr(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF, VCP_MBOX0_RX_VDEC_MASK);
+					int prc = vcp_mbox0_send_words(ctx, rp, 10u, 100000u);
+					if (prc != VCP_OK) { rc = prc; break; }
+					r->put_sent++; if ((!r->drain_sent || (r->drain_acked && !r->drain_status)) && r->fb_display >= target_disp && ctx->engine_held == 0u && ctx->dma_pending == 0u) { rc = VCP_OK; break; } continue;
+				}
+				if (ctx->allow_engine_cb && rx[2] >= 0xc001u && rx[2] <= 0xc004u) {
+				ctx->engine_cb_mask |= (1u << (rx[2] - 0xc000u));
+				if (ctx->engine_cb_count < 8u) { ctx->engine_seq[ctx->engine_cb_count] = (uint16_t)rx[2]; ctx->engine_us[ctx->engine_cb_count] = (uint32_t)(now - t0); }
+					ctx->engine_cb_count++; ctx->engine_last_msg = rx[2];
+				int erc = vcp_engine_dispatch_cb(ctx, &ctx->vde_pwr, rx, VCP_MBOX0_MAX_WORDS, cookie, &ctx->engine_held);
+				if (erc == VCP_OK && ctx->engine_last_msg == 0xc002u)
+					r->core_stop_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+				if (erc == VCP_OK) { if ((!r->drain_sent || (r->drain_acked && !r->drain_status)) && ctx->engine_held == 0u && ctx->dma_pending == 0u) { ops->dcache_inval(ops->ctx, vsi, VCP_VDEC_VSI_BYTES); memcpy(&r->bs_free, vsi + 0x208, 4); memcpy(&r->fb_free, vsi + 0xe18, 4); memcpy(&r->fb_display, vsi + 0x1a28, 4); if (r->fb_display >= target_disp) { rc = VCP_OK; break; } } continue; }
+				rc = erc; break;
+			}
+			pr->unexpected_msg_id = rx[2];
+			rc = VCP_ERR_UNEXPECTED_CB;
+			break;
+		}
+		if (now >= deadline) break;
+		if (ctx->full_au && !r->drain_checked && r->wait_us >= 200000u &&
+		    !ctx->engine_held && !ctx->dma_pending &&
+		    (!r->core_stop_us || (uint32_t)(now - t0) - r->core_stop_us >= 10000u)) {
+			int drc = vcp_au_try_drain(ctx, vsi, deadline);
+			if (drc != VCP_OK) {
+				rc = drc;
+				break;
+			}
+			continue;
+		}
+		if (r->samples < 4u && r->wait_us >= at_us[r->samples]) {
+			uint32_t i = r->samples++;
+			r->pc[i] = ops->mmio_rd(ops->ctx, VCP_CORE0_BASE + VCP_CORE0_MON_PC_OFF);
+			r->h1[i] = ops->mmio_rd(ops->ctx, VCP_CORE0_BASE + VCP_CORE0_MON_H1PC_OFF);
+		}
+		ops->udelay(ops->ctx, 100u);
+	}
+	ops->dcache_inval(ops->ctx, vsi, VCP_VDEC_VSI_BYTES);
+	vcp_idr_read_rings(vsi, &r->last);
+	/* The START reply can precede the display callback. Observe without consuming. */
+	vcp_snapshot_rings(vsi, r->final_rings);
+	const struct vcp_ring_snapshot *display = &r->final_rings[2];
+	if (display->count && !display->faults && display->rd < 64u)
+		memcpy(r->display_entry, vsi + 0xe20u + display->rd * 48u, sizeof(r->display_entry));
+	return rc;
+}
+
+/* All expected leaves have already been checked except the shared regions.
+ * Validate the remaining owners, then count every reachable leaf so that an
+ * unexpected mapping cannot hide in an otherwise unused L1 or L2 slot. */
+static int
+vcp_lat_audit_ap(struct vcp_p1a_ctx *ctx)
+{
+	const struct vcp_pt_pool *pool = &ctx->pool;
+	struct vcp_p2a_init_res *pr = &ctx->p2a;
+	struct vcp_idr_result *r = &pr->idr;
+	uint32_t expected = vcp_bs_pages(ctx) + vcp_idr_pages(ctx) + VCP_D1_UBE_PAGES + pr->d8_pages_used;
+	if (pool->l2_used > pool->l2_capacity || pool->l2_capacity > VCP_MAX_L2_TABLES)
+		return VCP_ERR_RANGE;
+	for (unsigned i = 0; i < VCP_SHARE_REGION_COUNT; ++i) {
+		const struct vcp_share_region *s = &ctx->regions[i];
+		uint32_t pages = s->mapped_bytes / VCP_PAGE_4K;
+		for (unsigned j = 0; j < pages; ++j) {
+			uint64_t va = s->iova + j * VCP_PAGE_4K, pa = 0;
+			uint64_t want = s->page_pas ? s->page_pas[j] : s->data_pa + j * VCP_PAGE_4K;
+			if (vcp_pt_walk_4k(pool, va, &pa, NULL, NULL) || pa != want) {
+				r->lat_bad_iova = va;
+				return VCP_ERR_RANGE;
+			}
+		}
+		expected += pages;
+	}
+	r->ap_expected = expected;
+	for (unsigned i = 0; i < VCP_PGD_ENTRIES; ++i) {
+		if (!pool->pgd_va[i]) continue;
+		uint64_t table = 0;
+		const uint32_t *l2 = vcp_pt_find_l2_va(pool, i, &table);
+		uint32_t desc = 0;
+		r->lat_bad_iova = (uint64_t)i << 20;
+		if (!l2 || vcp_encode_l1_table(table, &desc) || desc != pool->pgd_va[i])
+			return VCP_ERR_RANGE;
+		r->ap_tables++;
+		for (unsigned j = 0; j < VCP_L2_ENTRIES; ++j) {
+			if (!l2[j]) continue;
+			uint64_t va = ((uint64_t)i << 20) | ((uint64_t)j << 12), pa = 0;
+			r->lat_bad_iova = va;
+			if (vcp_pt_walk_4k(pool, va, &pa, NULL, NULL) ||
+			    vcp_encode_l2_small(pa, false, &desc) || desc != l2[j])
+				return VCP_ERR_RANGE;
+			if (vcp_display_overlap(pa, VCP_PAGE_4K)) return VCP_ERR_OVERLAP;
+			r->ap_leaves++;
+		}
+	}
+	r->lat_bad_iova = 0;
+	return r->ap_tables == pool->l2_used && r->ap_leaves == expected ? VCP_OK : VCP_ERR_RANGE;
+}
+
+/* Stock mtee_iova_to_phys ABI: a0.low32 describes the NS table.
+ * Fixed samples of our own live mappings only. No bank selector, no
+ * inference about which table a LARB uses, no change to C003 ownership. */
+static void
+vcp_sample_translation(struct vcp_p1a_ctx *ctx, bool retired)
+{
+	struct vcp_p2a_init_res *pr = &ctx->p2a;
+	struct vcp_idr_result *r = &pr->idr;
+	const uint64_t samples[] = {
+		ctx->min_iova, ctx->min_iova + ctx->mapped_span - VCP_PAGE_4K,
+		pr->sps_iova, r->iova,
+		r->fb_iova, r->fb_iova + (uint64_t)(VCP_IDR_FB_COUNT * vcp_fb_pages(ctx) - 1u) * VCP_PAGE_4K,
+		VCP_D1_UBE_IOVA, VCP_D1_UBE_IOVA + VCP_D1_UBE_SPAN - VCP_PAGE_4K,
+		VCP_HW_IOVA, VCP_HW_IOVA + (pr->hw_iova_cursor - 1u) * VCP_PAGE_4K,
+		VCP_DOM8_IOVA_BASE, VCP_DOM8_IOVA_BASE + (pr->d8_pages_used - 1u) * VCP_PAGE_4K
+	};
+	for (unsigned i = 0; i < sizeof(samples)/sizeof(samples[0]); ++i) {
+		uint64_t va = samples[i], pa = 0;
+		int walk = vcp_pt_walk_4k(&ctx->pool, va, &pa, NULL, NULL);
+		if (retired ? walk != VCP_ERR_RANGE : walk != VCP_OK) continue;
+		struct vcp_smc_res res;
+		(void)vcp_invoke_smc4(ctx, VCP_SMC_IOMMU_HYP_TRANSLATE,
+		    (uint32_t)va, va >> 32, VCP_HYP_TABLE_ID, &res);
+		uint32_t ns = (uint32_t)res.r0;
+		uint64_t page = ((uint64_t)(ns & 7u) << 32) | (ns & 0xfffff000u);
+		if (retired) {
+			r->post_seen |= 1u << i;
+			if (ns == 0xffffffffu) r->post_unknown |= 1u << i;
+			else if (!page) r->post_empty |= 1u << i;
+			else r->post_present |= 1u << i;
+			continue;
+		}
+		r->translated |= 1u << i;
+		r->ns_meta[i] = (ns >> 3) & 0x1ffu;
+		if (ns == 0xffffffffu) r->ns_unknown |= 1u << i;
+		else if (!page) r->ns_empty |= 1u << i;
+		else if (page == pa) r->ns_match |= 1u << i;
+	}
+}
+
+/* Validate the fixed, pinned UBE before START. Rewalk all AP leaves
+ * and resample both ends at C003. This is a two-phase diagnostic, never
+ * authorization to enable a DMA master. Fall back to the full walk on
+ * any mismatch, short budget or incomplete pass. */
+static void
+vcp_precheck_ube(struct vcp_p1a_ctx *ctx, uint64_t deadline)
+{
+	struct vcp_idr_result *r = &ctx->p2a.idr;
+	const struct vcp_hw_ops *ops = &ctx->ops;
+	uint64_t start = ops->now_us(ops->ctx);
+	if (ctx->p2a.ube_pages != VCP_D1_UBE_PAGES || start >= deadline ||
+	    deadline - start < 200000u) return;
+	for (uint32_t i = 0; i < VCP_D1_UBE_PAGES; i++) {
+		uint64_t va = VCP_D1_UBE_IOVA + i * VCP_PAGE_4K, pa = 0;
+		if (ops->now_us(ops->ctx) - start >= 150000u ||
+		    vcp_pt_walk_4k(&ctx->pool, va, &pa, NULL, NULL) ||
+		    pa != ctx->ube_pas[i]) break;
+		struct vcp_smc_res res;
+		(void)vcp_invoke_smc4(ctx, VCP_SMC_IOMMU_HYP_TRANSLATE,
+		    (uint32_t)va, va >> 32, VCP_HYP_TABLE_ID, &res);
+		uint32_t ns = (uint32_t)res.r0;
+		uint64_t page = ((uint64_t)(ns & 7u) << 32) | (ns & 0xfffff000u);
+		if (!page || page != pa || ((ns >> 3) & 0x1ffu) != 0x141u) break;
+		r->ube_pre_pages++;
+	}
+	r->ube_pre_us = (uint32_t)(ops->now_us(ops->ctx) - start);
+}
+
+/* Only after a complete AP audit and fixed samples. No arbitrary IOVA
+ * input. Limit the extra time spent with LAT_PREPARE pending. */
+static void
+vcp_compare_ns(struct vcp_p1a_ctx *ctx)
+{
+	struct vcp_idr_result *r = &ctx->p2a.idr;
+	const struct vcp_pt_pool *pool = &ctx->pool;
+	const struct vcp_hw_ops *ops = &ctx->ops;
+	uint64_t start = ops->now_us(ops->ctx);
+	if (r->ns_match != 0xfffu || r->ap_leaves != 7549u) return;
+	bool split = r->ube_pre_pages == VCP_D1_UBE_PAGES && r->ube_pre_us < 150000u &&
+	    r->lat_walked[1] == VCP_D1_UBE_PAGES && r->ns_meta[0] == 0x141u;
+	if (split) r->ns_early = r->ns_walk = r->ns_equal = VCP_D1_UBE_PAGES;
+	for (unsigned i = 0; i < pool->l2_used; ++i) {
+		const uint32_t *l2 = (const uint32_t *)(pool->l2_base_va + i * VCP_L2_BYTES);
+		for (unsigned j = 0; j < VCP_L2_ENTRIES; ++j) {
+			if (!l2[j]) continue;
+			if (ops->now_us(ops->ctx) - start >= 150000u) {
+				r->ns_timeout = true;
+				goto done;
+			}
+			uint64_t va = ((uint64_t)pool->l2_l1_index[i] << 20) | ((uint64_t)j << 12);
+			uint64_t pa = 0;
+			if (split && va >= VCP_D1_UBE_IOVA && va < VCP_D1_UBE_IOVA + VCP_D1_UBE_SPAN) continue;
+			if (vcp_pt_walk_4k(pool, va, &pa, NULL, NULL)) goto done;
+			struct vcp_smc_res res;
+			(void)vcp_invoke_smc4(ctx, VCP_SMC_IOMMU_HYP_TRANSLATE,
+			    (uint32_t)va, va >> 32, VCP_HYP_TABLE_ID, &res);
+			uint32_t ns = (uint32_t)res.r0;
+			uint64_t page = ((uint64_t)(ns & 7u) << 32) | (ns & 0xfffff000u);
+			r->ns_walk++;
+			if (ns != 0xffffffffu && page && page == pa) r->ns_equal++;
+			else if (!r->ns_bad) r->ns_bad = va;
+			if (((ns >> 3) & 0x1ffu) != r->ns_meta[0]) r->ns_different++;
+		}
+	}
+done:
+	r->ns_us = (uint32_t)(ops->now_us(ops->ctx) - start);
+	r->ns_complete = !r->ns_timeout && r->ns_walk == r->ap_leaves &&
+	    r->ap_leaves == r->ap_expected;
+	r->ns_verified = r->ns_complete && r->ns_equal == r->ns_walk &&
+	    !r->ns_different && !r->ns_bad && r->ns_meta[0] == 0x141u;
+	for (unsigned i = 1; i < 12; ++i)
+		if (r->ns_meta[i] != r->ns_meta[0]) r->ns_verified = false;
+}
+
+int
+vcp_engine_plan_rx(const uint32_t *rx, uint32_t words, uint64_t cookie,
+    uint32_t held, struct vcp_engine_plan *plan)
+{
+	if (!plan) return VCP_ERR_BAD_ARG;
+	*plan = (struct vcp_engine_plan){0};
+	if (!rx || !cookie || (held & ~(VCP_ENGINE_LAT | VCP_ENGINE_CORE)))
+		return VCP_ERR_BAD_ARG;
+	if (words < 10 || rx[0] != VCP_VDEC_LOGICAL_ID || rx[1] != 32 ||
+	    rx[4] || vcp_u64_from_le_words(rx[6], rx[7]) != cookie)
+		return VCP_ERR_BAD_PAYLOAD;
+
+	uint32_t bit;
+	switch (rx[2]) {
+	case VCP_VDEC_MSG_CORE_PREPARE:
+	case VCP_VDEC_MSG_CORE_RELEASE:
+		bit = VCP_ENGINE_CORE;
+		break;
+	case VCP_VDEC_MSG_LAT_PREPARE:
+	case VCP_VDEC_MSG_LAT_RELEASE:
+		bit = VCP_ENGINE_LAT;
+		break;
+	default:
+		return VCP_ERR_UNEXPECTED_CB;
+	}
+	/* Only the first LAT prepare has been captured on xaga. */
+	if (rx[8] != (bit == VCP_ENGINE_LAT ? 1u : 0u))
+		return VCP_ERR_BAD_PAYLOAD;
+	bool prepare = rx[2] == VCP_VDEC_MSG_LAT_PREPARE ||
+	    rx[2] == VCP_VDEC_MSG_CORE_PREPARE;
+	if (prepare == ((held & bit) != 0))
+		return VCP_ERR_NOT_READY;
+	plan->prepare = prepare;
+	plan->engine_bit = bit;
+	plan->next_held = held ^ bit;
+	plan->reply_id = rx[2] + 0x1000u;
+	return VCP_OK;
+}
+
+/* Rewalk the AP tables with the firmware stopped at its first prepare
+ * request. This cannot establish the LAT/CORE master or EL2 translation.
+ * Keep the request pending, even on success. Never send D003 here. */
+static int
+vcp_lat_check_pages(struct vcp_p1a_ctx *ctx, const uint64_t *d8_pas,
+    uint32_t count, uint64_t cookie)
+{
+	struct vcp_p2a_init_res *pr = &ctx->p2a;
+	struct vcp_idr_result *r = &pr->idr;
+	const uint32_t *rx = pr->last_rx_words;
+	struct vcp_engine_plan plan;
+	if (vcp_engine_plan_rx(rx, VCP_MBOX0_MAX_WORDS, cookie, 0, &plan) ||
+	    !plan.prepare || plan.engine_bit != VCP_ENGINE_LAT)
+		return VCP_ERR_BAD_PAYLOAD;
+	r->lat_valid = true;
+	if (!ctx->d5_input) {
+		uint64_t pa = 0;
+		if (pr->sps_iova != VCP_DOM8_BS_IOVA ||
+		    vcp_pt_walk_4k(&ctx->pool, pr->sps_iova, &pa, NULL, NULL) || pa != pr->sps_pa)
+			return VCP_ERR_RANGE;
+	} else {
+		uint64_t pa = 0;
+		if (pr->sps_iova != VCP_D5_SPS_IOVA || r->iova != VCP_D5_AU_IOVA ||
+		    !pr->d0_mapped || pr->sps_sync ||
+		    vcp_pt_walk_4k(&ctx->pool, pr->sps_iova, &pa, NULL, NULL) != VCP_OK ||
+		    pa != pr->sps_pa) {
+			r->lat_bad_iova = pr->sps_iova;
+			return VCP_ERR_RANGE;
+		}
+		pr->sps_checked = true;
+	}
+	if ((!ctx->allow_engine_cb && !vcp_ube_vde_off(&ctx->ops)) || !pr->ube_active || pr->ube_sync_rc ||
+	    pr->ube_pages != VCP_D1_UBE_PAGES || !ctx->ube_pas || !ctx->idr_pas ||
+	    !d8_pas || pr->d8_pages_used > count || pr->d8_pages_used >= VCP_D8_WORK_PAGES ||
+	    r->pages != vcp_idr_pages(ctx) || r->sync_rc || r->fb_acked != VCP_IDR_FB_COUNT ||
+	    !r->count_acked || r->count_status || r->input_bytes != (ctx->enable_disp_iommu ? VCP_DISP_AU_BYTES : VCP_AU_BYTES))
+		return VCP_ERR_NOT_READY;
+	const struct {
+		uint64_t base;
+		const uint64_t *pas;
+		uint32_t pages;
+	} sets[] = {
+		{ r->iova, ctx->idr_pas, vcp_idr_pages(ctx) },
+		{ VCP_D1_UBE_IOVA, ctx->ube_pas, VCP_D1_UBE_PAGES },
+		{ VCP_DOM8_IOVA_BASE, d8_pas, pr->d8_pages_used }
+	};
+	for (uint32_t i = 0; i < (ctx->split_hw ? 2u : 3u); i++) {
+		for (uint32_t j = 0; j < sets[i].pages; j++) {
+			uint64_t va = i ? sets[i].base + j * VCP_PAGE_4K : vcp_idr_page(ctx, r, j);
+			uint64_t pa = 0;
+			if (vcp_pt_walk_4k(&ctx->pool, va, &pa, NULL, NULL) != VCP_OK ||
+			    pa != sets[i].pas[j]) {
+				r->lat_bad_iova = va;
+				return VCP_ERR_RANGE;
+			}
+			r->lat_walked[i]++;
+		}
+	}
+	if (ctx->split_hw) {
+		uint32_t hw_slots = 0, hw_cur = 0;
+		if (pr->hw_rc || !pr->hw_pages || pr->hw_pages > VCP_HW_PAGES ||
+		    pr->hw_iova_cursor > VCP_HW_PAGES ||
+		    pr->c005_t0_count > VCP_P2A_MAX_D8_SLOTS) return VCP_ERR_NOT_READY;
+		for (uint32_t k = 0; k < pr->c005_t0_count; k++) {
+			bool hw = pr->d8_slot_type[k] == VCP_VDEC_MEM_TYPE_HW;
+			uint32_t n = (pr->d8_slot_bytes[k] + VCP_PAGE_4K - 1u) / VCP_PAGE_4K;
+			uint32_t off = pr->hw_walked + r->lat_walked[2];
+			if (hw) {
+				uint32_t align_p = vcp_next_pow2_u32(n);
+				hw_cur = (hw_cur + align_p - 1u) & ~(align_p - 1u);
+			}
+			uint64_t start = hw ? VCP_HW_IOVA + (uint64_t)hw_cur * VCP_PAGE_4K :
+			    VCP_DOM8_IOVA_BASE + (uint64_t)off * VCP_PAGE_4K;
+			if (!n || n > pr->d8_pages_used - off || start != pr->d8_slot_iova[k] ||
+			    (hw && (hw_cur > VCP_HW_PAGES || n > VCP_HW_PAGES - hw_cur || n > pr->hw_pages - pr->hw_walked)))
+				return VCP_ERR_RANGE;
+			if (hw) { hw_slots++; hw_cur += n; }
+			for (uint32_t j = 0; j < n; j++) {
+				uint64_t va = start + j * VCP_PAGE_4K, pa = 0;
+				if (vcp_pt_walk_4k(&ctx->pool, va, &pa, NULL, NULL) != VCP_OK ||
+				    pa != d8_pas[off+j]) {
+					r->lat_bad_iova = va;
+					return VCP_ERR_RANGE;
+				}
+				if (hw) pr->hw_walked++;
+				else r->lat_walked[2]++;
+			}
+		}
+		if (pr->hw_walked != pr->hw_pages || hw_slots != pr->hw_slots ||
+		    hw_cur != pr->hw_iova_cursor ||
+		    r->lat_walked[2] + pr->hw_walked != pr->d8_pages_used)
+			return VCP_ERR_RANGE;
+	}
+	return vcp_lat_audit_ap(ctx);
+}
+
+/* Observe the first callback of a second START. Both the d8 and d0
+ * variants leave VDE off. A B001 is not a DMA completion. */
+static int
+vcp_idr_first_callback(struct vcp_p1a_ctx *ctx, uint8_t *vsi, uint64_t cookie,
+    uint64_t t0, uint64_t deadline, const uint64_t *d8_pas, uint32_t count)
+{
+	const struct vcp_hw_ops *ops = &ctx->ops;
+	struct vcp_p2a_init_res *pr = &ctx->p2a;
+	struct vcp_idr_result *r = &pr->idr;
+	pr->stage = 30u;
+	if (!ctx->ube_pas || !pr->ube_active || pr->ube_sync_rc || !pr->a001_ok ||
+	    !ops->dcache_inval || !(ctx->allow_engine_cb || vcp_ube_vde_off(ops)))
+		return VCP_ERR_NOT_READY;
+	/* Only the exact single-plane output seen on xaga boot-1196. */
+	uint32_t epw = ctx->expect_pic_w ? ctx->expect_pic_w : 64u;
+	uint32_t eph = ctx->expect_pic_h ? ctx->expect_pic_h : 64u;
+	uint32_t eph_max = ctx->expect_pic_h_max ? ctx->expect_pic_h_max : eph;
+	uint32_t ebw = ctx->expect_buf_w ? ctx->expect_buf_w : 64u;
+	uint32_t ebw_max = ctx->expect_buf_w_max ? ctx->expect_buf_w_max : ebw;
+	uint32_t ebh = ctx->expect_buf_h ? ctx->expect_buf_h : 64u;
+	uint32_t ebh_max = ctx->expect_buf_h_max ? ctx->expect_buf_h_max : ebh;
+	uint32_t eymin = ctx->expect_y_sz_min ? ctx->expect_y_sz_min : 6144u;
+	uint32_t eymax = ctx->expect_y_sz_max ? ctx->expect_y_sz_max : 6144u;
+	uint32_t ebd = ctx->expect_bitdepth ? ctx->expect_bitdepth : 8u;
+	bool fcc_ok = ctx->allow_any_fourcc
+	    ? (pr->vsi_fourcc != 0u)
+	    : (pr->vsi_fourcc == 0x5331324du || pr->vsi_fourcc == 0x5343324du);
+	bool sz_ok = ctx->allow_any_fourcc
+	    ? (pr->vsi_y_sz >= eymin && (uint64_t)pr->vsi_y_sz + pr->vsi_c_sz <= eymax)
+	    : (pr->vsi_y_sz >= eymin && pr->vsi_y_sz <= eymax && pr->vsi_c_sz == 0u);
+	bool res_ok = (ctx->codec_id == VCP_VDEC_CODEC_H265) ? (pr->vsi_result != 0u) : (pr->vsi_result == 0x23u);
+	if (pr->vsi_input_driven || (ctx->full_au && pr->vsi_post_input_driven != 2u) ||
+	    (pr->vsi_post_input_driven != 0u && pr->vsi_post_input_driven != 2u) ||
+	    pr->vsi_pic_w != epw || pr->vsi_pic_h < eph || pr->vsi_pic_h > eph_max ||
+	    pr->vsi_buf_w < ebw || pr->vsi_buf_w > ebw_max ||
+	    pr->vsi_buf_h < ebh || pr->vsi_buf_h > ebh_max || pr->vsi_bitdepth != ebd ||
+	    !fcc_ok || !sz_ok ||
+	    pr->vsi_err_map || !res_ok || (ctx->multi_au_count ? (pr->vsi_dpb < 1u || pr->vsi_dpb > VCP_IDR_FB_COUNT - 1u) : (pr->vsi_dpb != VCP_IDR_FB_COUNT - 1u)))
+		return VCP_ERR_BAD_PAYLOAD;
+	if (ctx->fb_probe_bytes == 0u) {
+		uint32_t max_b = vcp_fb_pages(ctx) * VCP_PAGE_4K;
+		uint32_t tot_b = pr->vsi_c_sz ? (((pr->vsi_y_sz + 4095u) & ~4095u) + pr->vsi_c_sz) : pr->vsi_y_sz;
+		ctx->fb_probe_bytes = (tot_b > 0u && tot_b <= max_b) ? tot_b : max_b;
+	}
+	pr->stage = 31u;
+	r->iova = ctx->d5_input ? VCP_D5_AU_IOVA :
+	    (ctx->lat_map ? VCP_DOM0_BS_IOVA : VCP_IDR_IOVA);
+	r->fb_iova = vcp_fb_base(ctx, r->iova);
+	for (uint32_t p = 0; p < vcp_idr_pages(ctx); p++) {
+		uint64_t va = vcp_idr_page(ctx, r, p);
+		int rc = vcp_pt_map_4k_in_aperture(&ctx->pool, va, ctx->idr_pas[p], false,
+		    va, va + VCP_PAGE_4K, ops);
+		if (rc != VCP_OK) return rc;
+		r->pages++;
+		uint64_t pa = 0;
+		if (vcp_pt_walk_4k(&ctx->pool, va, &pa, NULL, NULL) != VCP_OK || pa != ctx->idr_pas[p])
+			return VCP_ERR_RANGE;
+	}
+	r->sync_rc = vcp_idr_sync(ctx, r, false);
+	if (r->sync_rc != VCP_OK) return r->sync_rc;
+	pr->stage = 32u;
+	if (!(ctx->allow_engine_cb || vcp_ube_vde_off(ops)) || ops->now_us(ops->ctx) >= deadline) return VCP_ERR_NOT_READY;
+	if (ctx->lat_cycle && ctx->d5_input && ctx->full_au) {
+		vcp_precheck_ube(ctx, deadline);
+		if (ops->now_us(ops->ctx) >= deadline) return VCP_ERR_IPI_TIMEOUT;
+	}
+	if (ctx->enable_disp_iommu && ctx->allow_engine_cb) {
+		for (unsigned p = vcp_bs_pages(ctx); p < vcp_idr_pages(ctx); ++p) {
+			uint64_t va = vcp_idr_page(ctx, r, p);
+			struct vcp_smc_res res;
+			(void)vcp_invoke_smc4(ctx, VCP_SMC_IOMMU_HYP_TRANSLATE,
+			    (uint32_t)va, va >> 32, VCP_HYP_TABLE_ID, &res);
+			uint32_t ns = (uint32_t)res.r0;
+			uint64_t pa = ((uint64_t)(ns & 7u) << 32) | (ns & 0xfffff000u);
+			if (ns == 0xffffffffu || pa != ctx->idr_pas[p] ||
+			    ((ns >> 3) & 0x1ffu) != 0x141u) return VCP_ERR_NOT_READY;
+			ctx->fb_verified++;
+		}
+	}
+	/* dec-v2.ko 0x8988..0x8b04. Type 6 sets plane_count locally. */
+	uint64_t bs = r->iova, fb = r->fb_iova;
+	uint64_t bs_cookie = VCP_P2A_BS_COOKIE + 1ull, fb_cookie = VCP_IDR_FIRST_FB_COOKIE;
+	uint32_t planes = pr->vsi_c_sz ? 2u : 1u, no_meta = 0xffffffffu;
+	memcpy(vsi + 0x1ad8, &planes, 4);
+	if (pr->vsi_post_input_driven == 2u) {
+		ops->dcache_clean(ops->ctx, vsi, VCP_VDEC_VSI_BYTES);
+		if (ctx->enable_disp_iommu) {
+			/* Match stock-flat-dbg.log:410-416: A005 type=7 (wait-key-frame=0) and type=9 (op-rate=0). */
+			const uint32_t post_sps_types[2] = { 7u, 9u };
+			for (unsigned pi = 0u; pi < 2u; ++pi) {
+				uint32_t sp[VCP_MBOX0_MAX_WORDS] = { VCP_VDEC_LOGICAL_ID, 0x40u,
+				    VCP_VDEC_MSG_SET_PARAM, pr->ctx_id, pr->vsi_addr, post_sps_types[pi], 0u };
+				int prc = vcp_mbox0_send_words(ctx, sp, VCP_MBOX0_MAX_WORDS, 100000u);
+				if (prc != VCP_OK) return prc;
+				uint32_t pack[VCP_MBOX0_MAX_WORDS];
+				prc = vcp_p2a_wait_ack(ctx, pr, VCP_VDEC_MSG_SET_PARAM_ACK, cookie,
+				    t0, deadline, d8_pas, count, pack);
+				if (prc != VCP_OK) return prc;
+				if ((int32_t)pack[4] != 0) return VCP_ERR_IPI_STATUS;
+			}
+		}
+		int frc = vcp_idr_queue_frames(ctx, cookie, t0, deadline, fb, fb_cookie);
+		if (frc != VCP_OK) return frc;
+		/* FW can update the shared rings while accepting frames. */
+		ops->dcache_inval(ops->ctx, vsi, VCP_VDEC_VSI_BYTES);
+		frc = vcp_idr_start_capture(ctx, vsi, cookie, t0, deadline, d8_pas, count);
+		if (frc != VCP_OK) return frc;
+		vcp_idr_read_rings(vsi, &r->before);
+		if (ops->now_us(ops->ctx) >= deadline) return VCP_ERR_IPI_TIMEOUT;
+		/* Input driven: START has a BS only, leave all FB fields untouched. */
+	} else {
+		memcpy(vsi + 0x1a48, &fb, 8);
+		memcpy(vsi + 0x1ad0, &fb_cookie, 8);
+		memset(vsi + 0x1adc, 0, 4);
+		memcpy(vsi + 0x35a0, &no_meta, 4);
+		memset(vsi + 0x35a8, 0, 12);
+	}
+	memcpy(vsi + 0x1a38, &bs, 8);
+	memcpy(vsi + 0x1ac8, &bs_cookie, 8);
+	memset(vsi + 0x1ae8, 0, 8);
+	/* dec-v2.ko 0x8aa4 stores queued_frame_buf_count on every START. */
+	uint32_t queued = ctx->enable_disp_iommu && r->count_acked ? r->fb_acked : 0u;
+	memcpy(vsi + 0x1af0, &queued, sizeof(queued));
+	ops->dcache_clean(ops->ctx, vsi, VCP_VDEC_VSI_BYTES);
+	uint32_t au_total = (ctx->multi_au_count >= 2u && ctx->multi_au_count <= 4u && ctx->multi_bs_kva) ? ctx->multi_au_count : 1u;
+	uint32_t au_idx = 0u;
+	int rc = VCP_OK;
+	uint32_t bs_alloc_bytes = vcp_bs_pages(ctx) * VCP_PAGE_4K;
+next_au_submit:
+	if (au_idx > 0u) {
+		memset(ctx->multi_bs_kva, 0, bs_alloc_bytes);
+		memcpy(ctx->multi_bs_kva, ctx->multi_au[au_idx], ctx->multi_au_len[au_idx]);
+		ops->dcache_clean(ops->ctx, ctx->multi_bs_kva, bs_alloc_bytes);
+		uint64_t next_ck = VCP_P2A_BS_COOKIE + 1ull + (uint64_t)au_idx;
+		memcpy(vsi + 0x1a38, &bs, 8);
+		memcpy(vsi + 0x1ac8, &next_ck, 8);
+		memset(vsi + 0x1ae8, 0, 8);
+		memcpy(vsi + 0x1af0, &queued, sizeof(queued));
+		ops->dcache_clean(ops->ctx, vsi, VCP_VDEC_VSI_BYTES);
+		r->input_bytes = ctx->multi_au_len[au_idx];
+	} else {
+		r->input_bytes = ctx->multi_au_count ? ctx->multi_au_len[0] : (ctx->full_au ?
+		    (ctx->enable_disp_iommu ? VCP_DISP_AU_BYTES : VCP_AU_BYTES) : VCP_IDR_BYTES);
+	}
+	uint32_t tx[9] = { VCP_VDEC_LOGICAL_ID, 0x1cu, VCP_VDEC_MSG_START, pr->ctx_id,
+	    pr->vsi_addr, bs_alloc_bytes, r->input_bytes, 0u, 0u };
+	rc = vcp_mbox0_send_words(ctx, tx, 9u, 100000u);
+	if (rc != VCP_OK) return rc;
+	r->sent = true;
+	pr->stage = 33u;
+	uint32_t ack[VCP_MBOX0_MAX_WORDS];
+wait_start_reply:
+	rc = vcp_p2a_wait_ack(ctx, pr, VCP_VDEC_MSG_START_ACK, cookie, t0, deadline, d8_pas, count, ack);
+	ops->dcache_inval(ops->ctx, vsi, VCP_VDEC_VSI_BYTES);
+	memcpy(&r->result, vsi + 0x1a34, 4);
+	memcpy(&r->error_map, vsi + 0x1ae4, 4);
+	vcp_snapshot_rings(vsi, r->pending);
+	/* Stock PUT_BUFFER_CALLBACK drains display/free lists. Only echo one
+	 * empty notification for a fully queued, input-driven single AU. */
+	if (rc == VCP_ERR_UNEXPECTED_CB && pr->unexpected_msg_id == 0xc000u) {
+		r->put_seen++;
+		const uint32_t *rx = pr->last_rx_words;
+		bool empty = true;
+		for (unsigned i = 0; i < 3; ++i) {
+			const struct vcp_ring_snapshot *s = &r->pending[i];
+			if (s->rd || s->wr || s->count || s->faults) empty = false;
+		}
+		if ((ctx->allow_engine_cb ? (r->put_seen <= 32u) : (empty && r->put_seen == 1)) && ctx->full_au && !r->error_map &&
+		    pr->vsi_post_input_driven == 2 && r->fb_acked == VCP_IDR_FB_COUNT &&
+		    r->count_acked && !r->count_status && pr->ube_active &&
+		    rx[0] == VCP_VDEC_LOGICAL_ID && rx[1] == 32 && !rx[3] && !rx[4] &&
+		    vcp_u64_from_le_words(rx[6], rx[7]) == cookie && !rx[9] &&
+		    (ctx->allow_engine_cb || vcp_ube_vde_off(ops)) && ops->now_us(ops->ctx) < deadline &&
+		    (ctx->allow_engine_cb || !(ops->mmio_rd(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_SET_OFF) & VCP_MBOX0_TX_VDEC_MASK))) {
+			uint32_t reply[10];
+			memcpy(reply, rx, sizeof(reply));
+			reply[2] = 0xd000u;
+			ops->mmio_wr(ops->ctx, VCP_CFGREG_BASE + VCP_CFG_CLR_SPM_OFF, 1u);
+			ops->mmio_wr(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF, VCP_MBOX0_RX_VDEC_MASK);
+			pr->unexpected_msg_id = 0;
+			pr->rc = vcp_mbox0_send_words(ctx, reply, 10u, ctx->allow_engine_cb ? 100000u : 0u);
+			if (pr->rc != VCP_OK) return pr->rc;
+			r->put_sent++;
+			goto wait_start_reply;
+		}
+	}
+	if (ctx->allow_engine_cb && rc == VCP_ERR_UNEXPECTED_CB &&
+	    pr->unexpected_msg_id >= 0xc001u && pr->unexpected_msg_id <= 0xc004u) {
+		uint32_t mid = pr->unexpected_msg_id;
+		ctx->engine_cb_mask |= (1u << (mid - 0xc000u));
+		if (ctx->engine_cb_count < 8u) { ctx->engine_seq[ctx->engine_cb_count] = (uint16_t)mid; ctx->engine_us[ctx->engine_cb_count] = (uint32_t)(ops->now_us(ops->ctx) - t0); }
+			ctx->engine_cb_count++; ctx->engine_last_msg = mid;
+		int erc = vcp_engine_dispatch_cb(ctx, &ctx->vde_pwr, pr->last_rx_words, VCP_MBOX0_MAX_WORDS, cookie, &ctx->engine_held);
+		if (erc == VCP_OK && mid == 0xc002u)
+			r->core_stop_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+		if (erc == VCP_OK) { pr->unexpected_msg_id = 0; goto wait_start_reply; }
+		rc = erc;
+	}
+	memcpy(&r->bs_free, vsi + 0x208, 4);
+	memcpy(&r->fb_free, vsi + 0xe18, 4);
+	memcpy(&r->fb_display, vsi + 0x1a28, 4);
+	if (rc != VCP_OK) return rc;
+	r->acked = true;
+	r->status = (int32_t)ack[4];
+	pr->stage = 34u;
+	if (r->status || r->error_map) return VCP_ERR_IPI_STATUS;
+	if (pr->vsi_post_input_driven == 2u) {
+		if (au_idx == 0u) vcp_idr_read_rings(vsi, &r->at_ack);
+		rc = vcp_idr_wait_async(ctx, vsi, deadline, cookie, t0, au_idx + 1u);
+		if (rc != VCP_OK) return rc;
+		if (au_idx + 1u < au_total) { au_idx++; goto next_au_submit; }
+		return VCP_OK;
+	}
+	return VCP_OK;
+}
+
+
 static int
 vcp_p2a_lifecycle_on_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
     void *shm0_va, uint32_t shm0_bytes,
@@ -1933,7 +3206,8 @@ vcp_p2a_lifecycle_on_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
 	if (ctx == NULL || shm0_va == NULL) {
 		return VCP_ERR_BAD_ARG;
 	}
-	if (do_sps_parse && (bs_pa == 0ull || bs_bytes == 0u || bs_bytes > VCP_PAGE_4K)) {
+	uint32_t bs_alloc_bytes = vcp_bs_pages(ctx) * VCP_PAGE_4K;
+	if (do_sps_parse && (bs_pa == 0ull || bs_bytes == 0u || bs_bytes > bs_alloc_bytes)) {
 		return VCP_ERR_BAD_ARG;
 	}
 	if (ctx->state != VCP_ST_READY || !ctx->dapc_enabled || !ctx->reset_released ||
@@ -1972,7 +3246,7 @@ vcp_p2a_lifecycle_on_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
 
 	uint64_t t0 = ops->now_us(ops->ctx);
 	uint64_t deadline = t0 + (uint64_t)timeout_ms * 1000ull;
-	int src = vcp_mbox0_send_words(ops, tx, 8u, 100000u);
+	int src = vcp_mbox0_send_words(ctx, tx, 8u, 100000u);
 	if (src != VCP_OK) {
 		pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 		pr->rc = src;
@@ -2020,9 +3294,9 @@ vcp_p2a_lifecycle_on_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
 					}
 					continue;
 				}
-				if (rx[1] >= 0x20u && mem_type == VCP_VDEC_MEM_TYPE_WORK &&
+				if (rx[1] >= 0x20u && (mem_type == VCP_VDEC_MEM_TYPE_WORK || mem_type == VCP_VDEC_MEM_TYPE_HW) &&
 				    vcp_u64_from_le_words(rx[6], rx[7]) == ctrl_cookie) {
-					int drc = vcp_handle_c005_type0_d8(ctx, pr, rx,
+					int drc = vcp_handle_c005_work(ctx, pr, rx,
 					    d8_page_pas, d8_page_count);
 					if (drc != VCP_OK) {
 						pr->unexpected_msg_id = msg_id;
@@ -2032,14 +3306,14 @@ vcp_p2a_lifecycle_on_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
 					}
 					continue;
 				}
-				/* type 1..5 (incl. DISP UBE_LAT type 2/5): refuse fail-closed! */
+				/* Unsupported memory type or cookie: leave RX pending. */
 				pr->unexpected_msg_id = msg_id;
 				pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 				pr->rc = VCP_ERR_UNEXPECTED_CB;
 				return pr->rc;
 			}
 			if (msg_id == VCP_VDEC_MSG_MEM_FREE) {
-				int frc = vcp_handle_c006_d8_free(ctx, pr, rx);
+				int frc = vcp_handle_c006_free(ctx, pr, rx);
 				if (frc != VCP_OK) {
 					pr->unexpected_msg_id = msg_id;
 					pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
@@ -2072,9 +3346,10 @@ vcp_p2a_lifecycle_on_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
 				d8[1] = 0x20u;
 				d8[2] = VCP_VDEC_MSG_CHECK_ACK;
 				d8[3] = ctx_id;
-				d8[4] = (rx[8] == VCP_VDEC_CODEC_H264 && rx[4] == 0u)
+				uint32_t want_codec = ctx->codec_id ? ctx->codec_id : VCP_VDEC_CODEC_H264;
+				d8[4] = (rx[8] == want_codec && rx[4] == 0u)
 				    ? 0u : 0xffffffffu;
-				int drc = vcp_mbox0_send_words(ops, d8, 10u, 100000u);
+				int drc = vcp_mbox0_send_words(ctx, d8, 10u, 100000u);
 				if (drc != VCP_OK) {
 					pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 					pr->rc = drc;
@@ -2133,7 +3408,7 @@ vcp_p2a_lifecycle_on_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
 		ops->udelay(ops->ctx, 250u);
 	}
 
-	/* Optional Phase 1b (Sol R17-12 §3/4): A005/type=1 + MDP d0 BS (ffa7, no ffa5) + A001 (FB=NULL) */
+	/* Optional Phase 1b (Sol R17-12 §3/4): A005/type=1 + MDP d8 BS (ffa7) + A001 (FB=NULL) */
 	if (do_sps_parse) {
 		uint8_t *vsi = (uint8_t *)shm0_va + pr->vsi_offset;
 		vsi[0x359du] = 0u; /* dec.ko 0x8818..0x8844 */
@@ -2148,7 +3423,7 @@ vcp_p2a_lifecycle_on_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
 		sp[3] = ctx_id;
 		sp[4] = pr->vsi_addr;
 		sp[5] = 1u; /* param_type = 1 (frame-size) */
-		int rc5 = vcp_mbox0_send_words(ops, sp, VCP_MBOX0_MAX_WORDS, 100000u);
+		int rc5 = vcp_mbox0_send_words(ctx, sp, VCP_MBOX0_MAX_WORDS, 100000u);
 		if (rc5 != VCP_OK) {
 			pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 			pr->rc = rc5;
@@ -2170,39 +3445,38 @@ vcp_p2a_lifecycle_on_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
 		pr->a005_ok = true;
 		pr->stage = 22u;
 
-		/* Map 1x 4K BS page into MDP d0 @ 0x04000000 (outside d1..d8), ffa7 ONLY (no ffa5!) */
-		int mrc = vcp_pt_map_4k_in_aperture(&ctx->pool, VCP_DOM0_BS_IOVA, bs_pa, false,
-		    0x00001000ull, 0x20000000ull, ops);
-		if (mrc != VCP_OK) {
+		/* The stock VCP VDEC client has an existing d5 rule. Keep the
+		 * d8 baseline for all commands except the d5 experiment. */
+		uint64_t bs_iova = ctx->d5_input ? VCP_D5_SPS_IOVA : VCP_DOM8_BS_IOVA;
+		uint32_t sps_p = vcp_bs_pages(ctx);
+		if (sps_p > 1u && (!ctx->d5_input || ctx->sps_bs_pas == NULL)) {
 			pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
-			pr->rc = mrc;
-			return mrc;
+			pr->rc = VCP_ERR_BAD_ARG;
+			return pr->rc;
 		}
-		uint32_t bsp = 0u;
-		if (vcp_pack_iova(VCP_DOM0_BS_IOVA, &bsp) != VCP_OK) {
-			pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
-			pr->rc = VCP_ERR_RANGE;
-			return VCP_ERR_RANGE;
+		for (uint32_t p = 0u; p < sps_p; ++p) {
+			uint64_t p_pa = ctx->sps_bs_pas ? ctx->sps_bs_pas[p] : bs_pa;
+			int mrc = vcp_pt_map_4k_in_aperture(&ctx->pool,
+			    bs_iova + (uint64_t)p * VCP_PAGE_4K, p_pa, false,
+			    bs_iova, bs_iova + (uint64_t)sps_p * VCP_PAGE_4K, ops);
+			if (mrc != VCP_OK) {
+				pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+				pr->rc = mrc;
+				return mrc;
+			}
 		}
-		memset(&pr->d0_ffa7_res, 0, sizeof(pr->d0_ffa7_res));
-		(void)vcp_invoke_smc4(ctx, VCP_SMC_IOMMU_HYP_SYNC, (uint64_t)bsp, (uint64_t)bsp,
-		    VCP_HYP_TABLE_ID, &pr->d0_ffa7_res);
-		if (pr->d0_ffa7_res.r0 != 0ull) {
+		pr->sps_iova = bs_iova;
+		pr->sps_pa = bs_pa;
+		pr->sps_sync = vcp_probe_sync(ctx, bs_iova, sps_p * VCP_PAGE_4K, &pr->d0_ffa7_res);
+		if (pr->sps_sync != VCP_OK) {
 			pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
-			pr->rc = VCP_ERR_SMC;
-			return VCP_ERR_SMC;
-		}
-		int trc = vcp_mdp_tlbi_range(ops, VCP_DOM0_BS_IOVA, VCP_PAGE_4K, 100000u);
-		if (trc != VCP_OK) {
-			pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
-			pr->rc = trc;
-			return trc;
+			pr->rc = pr->sps_sync;
+			return pr->rc;
 		}
 		pr->d0_mapped = true;
 		pr->stage = 23u;
 
 		/* Stock dec.ko 0x8988..0x8ab4: populate VSI BS fields & FB=NULL (no pixel DMA!) */
-		uint64_t bs_iova = VCP_DOM0_BS_IOVA;
 		uint64_t bs_ck = VCP_P2A_BS_COOKIE;
 		uint64_t zero64 = 0ull;
 		uint32_t zero32 = 0u;
@@ -2224,11 +3498,11 @@ vcp_p2a_lifecycle_on_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
 		s1[2] = VCP_VDEC_MSG_START;
 		s1[3] = ctx_id;
 		s1[4] = pr->vsi_addr;
-		s1[5] = VCP_PAGE_4K; /* BS alloc_len */
+		s1[5] = sps_p * VCP_PAGE_4K; /* BS alloc_len */
 		s1[6] = bs_bytes;    /* BS bytesused */
 		s1[7] = 0u;          /* flags */
 		s1[8] = 0u;
-		int rc1 = vcp_mbox0_send_words(ops, s1, 9u, 100000u);
+		int rc1 = vcp_mbox0_send_words(ctx, s1, 9u, 100000u);
 		if (rc1 != VCP_OK) {
 			pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 			pr->rc = rc1;
@@ -2246,6 +3520,7 @@ vcp_p2a_lifecycle_on_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
 			ops->dcache_inval(ops->ctx, (void *)vsi, VCP_VDEC_VSI_BYTES);
 		}
 		memcpy(&pr->vsi_dpb, vsi + 0x1a30u, sizeof(uint32_t));
+		pr->vsi_post_input_driven = vsi[0x359cu];
 		memcpy(&pr->vsi_result, vsi + 0x1a34u, sizeof(uint32_t));
 		memcpy(&pr->vsi_err_map, vsi + 0x1ae4u, sizeof(uint32_t));
 		memcpy(&pr->vsi_pic_w, vsi + 0x1af8u, sizeof(uint32_t));
@@ -2263,6 +3538,67 @@ vcp_p2a_lifecycle_on_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
 		}
 		pr->a001_ok = true;
 		pr->stage = 25u;
+		if (ctx->idr_pas) {
+			int irc = vcp_idr_first_callback(ctx, vsi, ctrl_cookie, t0, deadline,
+			    d8_page_pas, d8_page_count);
+			if (ctx->full_au && irc == VCP_ERR_UNEXPECTED_CB && pr->stage == 33u &&
+			    pr->unexpected_msg_id == VCP_VDEC_MSG_LAT_PREPARE) {
+				pr->idr.lat_seen = true;
+				pr->idr.lat_rc = vcp_lat_check_pages(ctx, d8_page_pas,
+				    d8_page_count, ctrl_cookie);
+				if (pr->idr.lat_rc != VCP_OK) irc = pr->idr.lat_rc;
+			}
+			if (irc != VCP_OK) {
+				pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+				pr->rc = irc;
+				return irc;
+			}
+		}
+	}
+
+	/* Stock mtk_vdec_reset_decoder before A003 DEINIT: send A007 flush + A004 reset (type=0)
+	 * so VCP empties its queued framebuffers before eVDecDeinitJobInst asserts frame Q empty. */
+	if (ctx->allow_engine_cb && ctx->idr_pas) {
+		pr->stage = 40u;
+		uint32_t ftx[18] = { VCP_VDEC_FB_LOGICAL_ID, 0x40u, VCP_VDEC_MSG_SET_FB,
+		    ctx_id, pr->vsi_addr };
+		int frc = vcp_mbox0_send_words(ctx, ftx, 18u, 100000u);
+		if (frc != VCP_OK) {
+			pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+			pr->rc = frc;
+			return frc;
+		}
+		uint32_t b2[VCP_MBOX0_MAX_WORDS];
+		frc = vcp_p2a_wait_ack(ctx, pr, VCP_VDEC_MSG_SET_FB_ACK, ctrl_cookie,
+		    t0, deadline, d8_page_pas, d8_page_count, b2);
+		if (frc != VCP_OK) {
+			return frc;
+		}
+		if ((int32_t)b2[4] != 0) {
+			pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+			pr->rc = VCP_ERR_IPI_STATUS;
+			return pr->rc;
+		}
+		pr->stage = 41u;
+		uint32_t rtx[6] = { VCP_VDEC_LOGICAL_ID, 0x10u, VCP_VDEC_MSG_DRAIN,
+		    ctx_id, pr->vsi_addr, 0u };
+		int rrc = vcp_mbox0_send_words(ctx, rtx, 6u, 100000u);
+		if (rrc != VCP_OK) {
+			pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+			pr->rc = rrc;
+			return rrc;
+		}
+		uint32_t b4[VCP_MBOX0_MAX_WORDS];
+		rrc = vcp_p2a_wait_ack(ctx, pr, VCP_VDEC_MSG_DRAIN_ACK, ctrl_cookie,
+		    t0, deadline, d8_page_pas, d8_page_count, b4);
+		if (rrc != VCP_OK) {
+			return rrc;
+		}
+		if ((int32_t)b4[4] != 0) {
+			pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+			pr->rc = VCP_ERR_IPI_STATUS;
+			return pr->rc;
+		}
 	}
 
 	/* Phase 2: stock dec.ko 0x9788..0x97b0: A003 DEINIT (8B hdr + 16B payload = 6 words) */
@@ -2273,13 +3609,14 @@ vcp_p2a_lifecycle_on_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
 	dtx[3] = ctx_id;
 	dtx[4] = pr->vsi_addr; /* vpu->inst_addr from B000 rx[8] (dec.ko 0x699c) */
 	dtx[5] = 0u;
-	int dsrc = vcp_mbox0_send_words(ops, dtx, 6u, 100000u);
+	int dsrc = vcp_mbox0_send_words(ctx, dtx, 6u, 100000u);
 	if (dsrc != VCP_OK) {
 		pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 		pr->rc = dsrc;
 		return dsrc;
 	}
 	pr->deinit_sent = true;
+	pr->idr.deinit_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 	pr->stage = 3u;
 
 	uint32_t b3[VCP_MBOX0_MAX_WORDS];
@@ -2309,11 +3646,17 @@ vcp_p2a_init_deinit_on_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
 	    shm0_bytes, d8_page_pas, d8_page_count, false, 0ull, 0u);
 }
 
+int vcp_engine_dispatch_cb(struct vcp_p1a_ctx *ctx, struct vcp_vde_pwr_res *vr,
+    const uint32_t *rx, uint32_t words, uint64_t cookie, uint32_t *held);
+int vcp_engine_quiesce_and_clear(struct vcp_p1a_ctx *ctx, struct vcp_vde_pwr_res *vr, uint32_t engine_bit);
+static int vcp_vde_power_on_checked(struct vcp_p1a_ctx *ctx, uint32_t timeout_us, uint64_t *out_t0);
+static int vcp_vde_power_off_checked(struct vcp_p1a_ctx *ctx, uint32_t timeout_us, uint64_t t0);
+
 static int
 vcp_p1a_run_hyp_session_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
     bool do_bank_init, bool do_irq_off, bool do_wsff,
     bool do_query, uint32_t query_id, uint32_t query_timeout_ms, bool allow_c005_type6,
-    bool do_p2a_init, bool do_p2a_sps,
+    bool do_p2a_init, bool do_p2a_sps, bool do_vde_power,
     void *shm0_va, uint32_t shm0_bytes,
     const uint64_t *d8_page_pas, uint32_t d8_page_count,
     uint64_t bs_pa, uint32_t bs_bytes,
@@ -2325,8 +3668,19 @@ vcp_p1a_run_hyp_session_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
 	if (ctx->state == VCP_ST_QUARANTINED) {
 		return VCP_ERR_QUARANTINED;
 	}
+	if ((ctx->d5_input && !ctx->split_hw) || (ctx->split_hw && !ctx->split_fb) || (ctx->lat_cycle && !ctx->split_hw))
+		return VCP_ERR_BAD_ARG;
+	if (ctx->split_fb && ctx->lat_map) return VCP_ERR_BAD_ARG;
+	if ((ctx->split_fb || ctx->lat_map) && (!ctx->full_au || !ctx->idr_pas)) return VCP_ERR_BAD_ARG;
+	if (ctx->idr_pas && (!ctx->ube_pas || ctx->ops.dcache_inval == NULL))
+		return VCP_ERR_BAD_ARG;
+	if (ctx->ube_pas && (!do_p2a_sps || (do_vde_power && !ctx->allow_engine_cb) || ctx->vde_pwr.attempted ||
+	    ctx->ops.mmio_rd == NULL || !vcp_ube_vde_off(&ctx->ops))) {
+		ctx->last_error = VCP_ERR_NOT_READY;
+		return ctx->last_error;
+	}
 	/* Sol R17-9 §2: strict one-shot per cold boot (never retry variant B after A without cold reset!) */
-	if (ctx->p1a2_attempted) {
+	if (ctx->p1a2_attempted || (do_vde_power && ctx->vde_pwr.attempted)) {
 		ctx->last_error = VCP_ERR_NOT_READY;
 		return VCP_ERR_NOT_READY;
 	}
@@ -2596,10 +3950,92 @@ vcp_p1a_run_hyp_session_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
 		query_rc = vcp_p1b_query_cap_on_live(ctx, query_id, query_timeout_ms,
 		    allow_c005_type6, shm0_va, shm0_bytes, out_buf, out_cap);
 	} else if (ready_rc == VCP_OK && do_p2a_init) {
-		query_rc = vcp_p2a_lifecycle_on_live(ctx, query_timeout_ms,
-		    shm0_va, shm0_bytes, d8_page_pas, d8_page_count,
-		    do_p2a_sps, bs_pa, bs_bytes);
+		if (ctx->enable_disp_iommu) {
+			vcp_enable_dram_logger(ctx);
+		}
+		if (do_vde_power) {
+			uint64_t vde_t0 = 0ull;
+			int vde_on_rc = vcp_vde_power_on_checked(ctx, 50000u, &vde_t0);
+			if (vde_on_rc == VCP_OK) {
+				query_rc = vcp_p2a_lifecycle_on_live(ctx, query_timeout_ms,
+				    shm0_va, shm0_bytes, d8_page_pas, d8_page_count,
+				    do_p2a_sps, bs_pa, bs_bytes);
+				if (ctx->engine_held != 0u) {
+						const uint32_t eb[2] = { VCP_ENGINE_LAT, VCP_ENGINE_CORE };
+						for (int bi = 0; bi < 2; bi++) {
+							if ((ctx->engine_held & eb[bi]) == 0u) continue;
+							int qrc = vcp_engine_quiesce_and_clear(ctx, &ctx->vde_pwr, eb[bi]);
+							if (qrc == VCP_OK) ctx->engine_held &= ~eb[bi];
+							else if (query_rc == VCP_OK) query_rc = qrc;
+						}
+					}
+				int vde_off_rc = vcp_vde_power_off_checked(ctx, 50000u, vde_t0);
+				if (vde_off_rc != VCP_OK && query_rc == VCP_OK) {
+					query_rc = vde_off_rc;
+				}
+			} else {
+				query_rc = vde_on_rc;
+			}
+		} else {
+			query_rc = vcp_p2a_lifecycle_on_live(ctx, query_timeout_ms,
+			    shm0_va, shm0_bytes, d8_page_pas, d8_page_count,
+			    do_p2a_sps, bs_pa, bs_bytes);
+		}
+		/* Only reproduce the validated 64x64 workload. C003 must remain
+		 * pending across this power cycle. No firmware ACK or DMA. */
+		struct vcp_p2a_init_res *pr = &ctx->p2a;
+		if (ctx->lat_cycle && query_rc == VCP_ERR_UNEXPECTED_CB &&
+		    pr->stage == 33u && pr->idr.lat_seen && pr->idr.lat_valid && !pr->idr.lat_rc &&
+		    pr->hw_walked == 348u && pr->hw_slots == 29u && pr->idr.lat_walked[2] == 2822u &&
+		    !ctx->vde_pwr.attempted &&
+		    (ops->mmio_rd(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF) & VCP_MBOX0_RX_VDEC_MASK)) {
+			if (ctx->d5_input) {
+				vcp_sample_translation(ctx, false);
+				vcp_compare_ns(ctx);
+			}
+			uint64_t start = 0;
+			int result = vcp_vde_power_on_checked(ctx, 50000u, &start);
+			if (!result) result = vcp_vde_power_off_checked(ctx, 50000u, start);
+			if (!result && ctx->vde_pwr.cken_probe && (!ctx->vde_pwr.cken_ok ||
+			    !(ctx->vde_pwr.on_vde0_cg_larb & 1u) || !(ctx->vde_pwr.on_vde1_cg_larb & 1u)))
+				result = VCP_ERR_NOT_READY;
+			if (!result && (!(ctx->allow_engine_cb || vcp_ube_vde_off(ops)) ||
+			    !(ops->mmio_rd(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF) & VCP_MBOX0_RX_VDEC_MASK)))
+				result = VCP_ERR_NOT_READY;
+			/* One additional idle domain cycle only after confirmed OFF.
+			 * Preserve the original sample. Probe CORE only. */
+			if (!result && ctx->vde_pwr.engine_reset_sent) {
+				ctx->lat_first = ctx->vde_pwr;
+				result = vcp_vde_power_on_checked(ctx, 50000u, &start);
+				if (!result) result = vcp_vde_power_off_checked(ctx, 50000u, start);
+				ctx->vde_pwr.attempted = true;
+				if (!result && (!ctx->vde_pwr.cken_ok || !ctx->vde_pwr.engine_reset_sent || ctx->vde_pwr.shared[2] ||
+				    !(ctx->vde_pwr.on_vde0_cg_larb & 1u) ||
+				    !(ctx->vde_pwr.on_vde1_cg_larb & 1u) ||
+				    !(ctx->allow_engine_cb || vcp_ube_vde_off(ops)) ||
+				    !(ops->mmio_rd(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF) & VCP_MBOX0_RX_VDEC_MASK)))
+					result = VCP_ERR_NOT_READY;
+			}
+			if (result) pr->rc = query_rc = result;
+		}
 	}
+
+	/* Refresh RO diag snapshot (including VCP pmsg SRAM) after P2a/query while DAPC is still ON */
+	if (ready_rc == VCP_OK && (do_query || do_p2a_init)) {
+		vcp_capture_ro_diag(ctx);
+		if (ctx->enable_disp_iommu) {
+			for (uint32_t li = 0u; li < 8u; li++) {
+				ctx->hw_ro.vcp_log_sram[li] = ops->mmio_rd(ops->ctx,
+				    0x1ea23000ull + (uint64_t)li * 4ull);
+			}
+		}
+	}
+
+	/* Never reset the firmware, remove clocks or retire mappings while
+	 * an engine may own DMA. Even an idle probe can fail to power off. */
+	if (ctx->dma_pending || ((ctx->lat_cycle || ctx->allow_engine_cb) && ctx->vde_pwr.attempted &&
+	    (!ctx->vde_pwr.ok || !vcp_ube_vde_off(ops))))
+		return vcp_hyp_fail_quarantine(ctx, query_rc ? query_rc : VCP_ERR_QUARANTINED);
 
 	/* Immediate bounded PM halt handshake: ONLY stock bit17 (0x20000), NEVER bit16/bit5! */
 	ctx->state = VCP_ST_STOP_REQUESTED;
@@ -2672,6 +4108,9 @@ vcp_p1a_run_hyp_session_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
 	}
 	ctx->hyp_step = VCP_HYP_STEP_HALT_OK;
 
+	if (ctx->dma_pending || (ctx->lat_cycle && ctx->vde_pwr.attempted && !(ctx->allow_engine_cb || vcp_ube_vde_off(ops))))
+		return vcp_hyp_fail_quarantine(ctx, VCP_ERR_QUARANTINED);
+
 	/* Restore core0+0x44/+0x48 while DAPC still ON, then RESET_SET -> DAPC_OFF */
 	ops->mmio_wr(ops->ctx, VCP_CORE0_BASE + VCP_CORE0_SHARE_IOVA_OFF, ctx->orig_core_iova);
 	ops->mmio_wr(ops->ctx, VCP_CORE0_BASE + VCP_CORE0_SHARE_SPAN_OFF, ctx->orig_core_span);
@@ -2693,6 +4132,23 @@ vcp_p1a_run_hyp_session_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
 	ctx->dapc_enabled = false;
 	ctx->state = VCP_ST_QUIESCED;
 	ctx->hyp_step = VCP_HYP_STEP_DAPC_OFF_OK;
+
+	/* Sample only the fixed output allocations after both engines and
+	 * firmware have stopped, before removing any IOVA. */
+	if (ctx->fb_probe && ctx->enable_disp_iommu && ctx->p2a.idr.pages == vcp_idr_pages(ctx) &&
+	    !ctx->engine_held && !ctx->dma_pending && vcp_ube_vde_off(ops)) {
+		uint32_t stride_b = vcp_fb_pages(ctx) * VCP_PAGE_4K;
+		uint32_t vis_b = ctx->fb_probe_bytes ? ctx->fb_probe_bytes : 6144u;
+		ops->dcache_inval(ops->ctx, ctx->fb_probe, (vcp_idr_pages(ctx) - vcp_bs_pages(ctx)) * VCP_PAGE_4K);
+		for (unsigned f = 0; f < 10u; ++f) {
+			const uint8_t *data = ctx->fb_probe + (size_t)stride_b * f;
+			for (unsigned k = 0; k < vis_b; ++k)
+				ctx->fb_changed[f] += data[k] != (0xa0u + f);
+			for (unsigned k = vis_b; k < stride_b; ++k)
+				ctx->fb_tail[f] += data[k] != (0xa0u + f);
+		}
+		ctx->fb_sampled = true;
+	}
 
 	/* ONLY AFTER core is confirmed halted + RESET_SET + DAPC_OFF: hyp unmap + bank0 restore */
 	int urc = vcp_hyp_cleanup_live(ctx, false, map_start, map_span, start_pack, end_pack);
@@ -2717,14 +4173,14 @@ vcp_p1a_run_hyp_ready_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
     bool do_bank_init, bool do_irq_off)
 {
 	return vcp_p1a_run_hyp_session_cold(ctx, ready_timeout_ms, do_bank_init, do_irq_off, false,
-	    false, 0u, 0u, false, false, false, NULL, 0u, NULL, 0u, 0ull, 0u, NULL, 0u);
+	    false, 0u, 0u, false, false, false, false, NULL, 0u, NULL, 0u, 0ull, 0u, NULL, 0u);
 }
 
 int
 vcp_p1a_run_hyp_ready_wsff_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms)
 {
 	return vcp_p1a_run_hyp_session_cold(ctx, ready_timeout_ms, true, true, true,
-	    false, 0u, 0u, false, false, false, NULL, 0u, NULL, 0u, 0ull, 0u, NULL, 0u);
+	    false, 0u, 0u, false, false, false, false, NULL, 0u, NULL, 0u, 0ull, 0u, NULL, 0u);
 }
 
 int
@@ -2739,7 +4195,7 @@ vcp_p1b_run_hyp_query_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
 	}
 	/* Variant B (bank1..4 INIT + IRQ_OFF) + single no-instance QUERY_CAP, cold-reset only */
 	return vcp_p1a_run_hyp_session_cold(ctx, ready_timeout_ms, true, true, false,
-	    true, query_id, query_timeout_ms, allow_c005_type6, false, false,
+	    true, query_id, query_timeout_ms, allow_c005_type6, false, false, false,
 	    (void *)(uintptr_t)shm0_va, shm0_bytes, NULL, 0u, 0ull, 0u, out_buf, out_cap);
 }
 
@@ -2752,7 +4208,7 @@ vcp_p2a_run_hyp_init_deinit_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout
 		return VCP_ERR_BAD_ARG;
 	}
 	return vcp_p1a_run_hyp_session_cold(ctx, ready_timeout_ms, true, true, false,
-	    false, 0u, ipi_timeout_ms, true, true, false,
+	    false, 0u, ipi_timeout_ms, true, true, false, false,
 	    (void *)(uintptr_t)shm0_va, shm0_bytes, d8_page_pas, d8_page_count,
 	    0ull, 0u, NULL, 0u);
 }
@@ -2764,11 +4220,27 @@ vcp_p2a_run_hyp_sps_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
     uint64_t bs_pa, uint32_t bs_bytes)
 {
 	if (ctx == NULL || shm0_va == NULL || bs_pa == 0ull || bs_bytes == 0u ||
-	    bs_bytes > VCP_PAGE_4K) {
+	    bs_bytes > vcp_bs_pages(ctx) * VCP_PAGE_4K) {
 		return VCP_ERR_BAD_ARG;
 	}
 	return vcp_p1a_run_hyp_session_cold(ctx, ready_timeout_ms, true, true, false,
-	    false, 0u, ipi_timeout_ms, true, true, true,
+	    false, 0u, ipi_timeout_ms, true, true, true, ctx->allow_engine_cb,
+	    shm0_va, shm0_bytes, d8_page_pas, d8_page_count,
+	    bs_pa, bs_bytes, NULL, 0u);
+}
+
+int
+vcp_p2a_run_hyp_sps_pwr_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
+    uint32_t ipi_timeout_ms, void *shm0_va, uint32_t shm0_bytes,
+    const uint64_t *d8_page_pas, uint32_t d8_page_count,
+    uint64_t bs_pa, uint32_t bs_bytes)
+{
+	if (ctx == NULL || shm0_va == NULL || bs_pa == 0ull || bs_bytes == 0u ||
+	    bs_bytes > vcp_bs_pages(ctx) * VCP_PAGE_4K) {
+		return VCP_ERR_BAD_ARG;
+	}
+	return vcp_p1a_run_hyp_session_cold(ctx, ready_timeout_ms, true, true, false,
+	    false, 0u, ipi_timeout_ms, true, true, true, true,
 	    shm0_va, shm0_bytes, d8_page_pas, d8_page_count,
 	    bs_pa, bs_bytes, NULL, 0u);
 }
@@ -2913,24 +4385,246 @@ vcp_vde_dom_power_off(const struct vcp_hw_ops *ops, const struct vcp_vde_dom_des
 	return VCP_OK;
 }
 
-int
-vcp_p2a_vde_power_cycle_cold(struct vcp_p1a_ctx *ctx, uint32_t timeout_us)
+/* MT6895 decoder DT: SOC 14:5, LAT 14:1, CORE 13:4. Only CKEN bit 0.
+ * The diagnostic never starts an engine. Preserve inherited gate state. */
+static uint32_t
+vcp_cken_read(const struct vcp_hw_ops *ops, struct vcp_vde_pwr_res *vr, unsigned step)
 {
-	if (ctx == NULL) {
-		return VCP_ERR_BAD_ARG;
+	/* MT6895 common clock IDs 0..3. Record gated bits without changing shared clocks. */
+	uint32_t cg0 = ops->mmio_rd(ops->ctx, VCP_MMINFRA_CFG_BASE + VCP_MMINFRA_CG0_STA_OFF);
+	uint32_t cg1 = ops->mmio_rd(ops->ctx, VCP_MMINFRA_CFG_BASE + VCP_MMINFRA_CG1_STA_OFF);
+	vr->shared[step] = (cg0 & 7u) | ((cg1 >> 14) & 8u);
+	vr->shared_seen |= 1u << step;
+	uint32_t soc = ops->mmio_rd(ops->ctx, VCP_VDE0_CG_BASE + VCP_VDE_CG_CORE_STA_OFF);
+	uint32_t lat = ops->mmio_rd(ops->ctx, VCP_VDE0_CG_BASE + VCP_VDE_CG_LAT_STA_OFF);
+	uint32_t core = ops->mmio_rd(ops->ctx, VCP_VDE1_CG_BASE + VCP_VDE_CG_CORE_STA_OFF);
+	return (soc & 1u) | ((lat & 1u) << 1) | ((core & 1u) << 2);
+}
+
+/* Idle IPM2 probe only. Firmware still awaits D003. A timeout cannot
+ * authorize teardown if this sequence is later used with active DMA. */
+static bool
+vcp_engine_break(const struct vcp_hw_ops *ops, struct vcp_vde_pwr_res *vr, bool core, bool active)
+{
+	const uint64_t req = core ? VCP_CORE_BREAK_REQ : VCP_LAT_BREAK_REQ;
+	const uint64_t status = core ? VCP_CORE_BREAK_STA : VCP_LAT_BREAK_STA;
+	const uint64_t reset = core ? VCP_CORE_VLD_RESET : VCP_LAT_VLD_RESET;
+	vr->engine_requested = false; vr->engine_reset_sent = false;
+	vr->engine_ack = 0u; vr->engine_us = 0u;
+	if (core) {
+		vr->core_ufo = ops->mmio_rd(ops->ctx, VCP_CORE_UFO_CTRL);
+		if (vr->core_ufo == 0xffffffffu || (vr->core_ufo & 1u)) return false;
 	}
-	if (ctx->state == VCP_ST_QUARANTINED) {
-		return VCP_ERR_QUARANTINED;
+	vr->engine_req = ops->mmio_rd(ops->ctx, req);
+	vr->engine_sta = ops->mmio_rd(ops->ctx, status);
+	vr->engine_sampled = vr->engine_req != 0xffffffffu && vr->engine_sta != 0xffffffffu;
+	if (!vr->engine_sampled || (!active && (vr->engine_req || vr->engine_sta))) return false;
+	uint64_t start = ops->now_us(ops->ctx);
+	ops->mmio_wr(ops->ctx, req, 1u);
+	vr->engine_requested = true;
+	for (unsigned i = 0; i < 1000; ++i) {
+		uint32_t sta = ops->mmio_rd(ops->ctx, status);
+		vr->engine_ack = sta;
+		vr->engine_us = (uint32_t)(ops->now_us(ops->ctx) - start);
+		if (sta == 0xffffffffu || vr->engine_us >= 1000u) return false;
+		if ((sta & 0x11u) == 0x11u) {
+			ops->mmio_wr(ops->ctx, reset, 1u); ops->mmio_wr(ops->ctx, reset, 0u);
+			vr->engine_reset_sent = true;
+			vr->engine_after_req = ops->mmio_rd(ops->ctx, req);
+			vr->engine_after_sta = ops->mmio_rd(ops->ctx, status);
+			ops->udelay(ops->ctx, 100u);
+			vr->engine_late_req = ops->mmio_rd(ops->ctx, req);
+			vr->engine_late_sta = ops->mmio_rd(ops->ctx, status);
+			return true;
+		}
+		ops->udelay(ops->ctx, 1u);
 	}
-	if (ctx->vde_pwr.attempted || ctx->p1a2_attempted) {
-		ctx->last_error = VCP_ERR_NOT_READY;
-		return VCP_ERR_NOT_READY;
-	}
+	return false;
+}
+
+static void
+vcp_idle_break(const struct vcp_hw_ops *ops, struct vcp_vde_pwr_res *vr, bool core)
+{
+	(void)vcp_engine_break(ops, vr, core, false);
+}
+
+int
+vcp_engine_quiesce_and_clear(struct vcp_p1a_ctx *ctx, struct vcp_vde_pwr_res *vr, uint32_t engine_bit)
+{
+	if (!ctx || !vr || (engine_bit != VCP_ENGINE_LAT && engine_bit != VCP_ENGINE_CORE)) return VCP_ERR_BAD_ARG;
+	if ((ctx->dma_pending & engine_bit) == 0u) return VCP_ERR_NOT_READY;
 	const struct vcp_hw_ops *ops = &ctx->ops;
-	if (ops->mmio_rd == NULL || ops->mmio_wr == NULL ||
-	    ops->udelay == NULL || ops->now_us == NULL) {
-		return VCP_ERR_BAD_ARG;
+	if (!vr->vde0_on || !vr->vde1_on || !ops->mmio_rd || !ops->mmio_wr || !ops->udelay || !ops->now_us)
+		return vcp_hyp_fail_quarantine(ctx, VCP_ERR_HALT_TIMEOUT);
+	if (!vcp_engine_break(ops, vr, engine_bit == VCP_ENGINE_CORE, true))
+		return vcp_hyp_fail_quarantine(ctx, VCP_ERR_HALT_TIMEOUT);
+	ctx->dma_pending &= ~engine_bit;
+	return VCP_OK;
+}
+
+int
+vcp_engine_dispatch_cb(struct vcp_p1a_ctx *ctx, struct vcp_vde_pwr_res *vr,
+    const uint32_t *rx, uint32_t words, uint64_t cookie, uint32_t *held)
+{
+	if (!ctx || !vr || !rx || !held) return VCP_ERR_BAD_ARG;
+	if (ctx->state == VCP_ST_QUARANTINED) return VCP_ERR_QUARANTINED;
+	struct vcp_engine_plan plan;
+	uint32_t rxn[10]; const uint32_t *rxp = rx;
+	if (ctx->allow_engine_cb && words >= 10u && rx[2] >= 0xc001u && rx[2] <= 0xc004u) {
+		memcpy(rxn, rx, sizeof(rxn)); rxn[8] = (rx[2] == 0xc003u || rx[2] == 0xc004u) ? 1u : 0u; rxp = rxn;
 	}
+	int rc = vcp_engine_plan_rx(rxp, words, cookie, *held, &plan);
+	if (rc != VCP_OK) return rc;
+	const struct vcp_hw_ops *ops = &ctx->ops;
+	const bool is_core = (plan.engine_bit == VCP_ENGINE_CORE);
+	const uint64_t soc = VCP_VDE0_CG_BASE + VCP_VDE_CG_CORE_SET_OFF;
+	const uint64_t eng = is_core ? (VCP_VDE1_CG_BASE + VCP_VDE_CG_CORE_SET_OFF) : (VCP_VDE0_CG_BASE + VCP_VDE_CG_LAT_SET_OFF);
+	const uint32_t bit = is_core ? 4u : 2u;
+	if (!vr->vde0_on || !vr->vde1_on) return VCP_ERR_NOT_READY;
+	if (plan.prepare) {
+		if (ctx->allow_engine_cb ? (((*held | ctx->dma_pending) & plan.engine_bit) != 0u) : (*held != 0u || ctx->dma_pending != 0u)) return VCP_ERR_NOT_READY;
+		ops->mmio_wr(ops->ctx, soc, 1u); ops->mmio_wr(ops->ctx, eng, 1u);
+		if (ctx->enable_disp_iommu) { for (unsigned k=0;k<4u;k++) {
+			if (is_core) ctx->l4_ostdl[k] = ops->mmio_rd(ops->ctx, 0x1602e200ull + k*4ull);
+			else ctx->l5_ostdl[k] = ops->mmio_rd(ops->ctx, 0x1600d200ull + k*4ull);
+		} }
+		if ((vcp_cken_read(ops, vr, 2u) & (1u | bit)) != (1u | bit)) {
+			if (*held == 0u) ops->mmio_wr(ops->ctx, soc + 4u, 1u);
+			ops->mmio_wr(ops->ctx, eng + 4u, 1u); return VCP_ERR_NOT_READY;
+		}
+	} else {
+		if (ctx->enable_disp_iommu) {
+			if (is_core) {
+				ctx->core_irq_sta = ops->mmio_rd(ops->ctx, 0x160250a4ull);
+				ctx->core_vdec_base = ops->mmio_rd(ops->ctx, VCP_VDEC_BASE_REG);
+				ctx->hw_ro.core_bsta = ops->mmio_rd(ops->ctx, VCP_CORE_BREAK_STA);
+				ctx->hw_ro.core_mc[0] = ops->mmio_rd(ops->ctx, 0x16021028ull);
+				ctx->hw_ro.core_mc[1] = ops->mmio_rd(ops->ctx, 0x1602102cull);
+				ctx->hw_ro.core_mc[2] = ops->mmio_rd(ops->ctx, 0x16021224ull);
+				ctx->hw_ro.core_mc[3] = ops->mmio_rd(ops->ctx, 0x16021560ull);
+				ctx->hw_ro.core_vld[0] = ops->mmio_rd(ops->ctx, 0x160200b4ull);
+				ctx->hw_ro.core_vld[1] = ops->mmio_rd(ops->ctx, 0x160200b8ull);
+				ctx->hw_ro.core_vld[2] = ops->mmio_rd(ops->ctx, 0x160200f8ull);
+				ctx->hw_ro.core_vld[3] = ops->mmio_rd(ops->ctx, 0x160200fcull);
+				ctx->hw_ro.core_vld[4] = ops->mmio_rd(ops->ctx, 0x16020818ull);
+				ctx->hw_ro.core_vld[5] = ops->mmio_rd(ops->ctx, 0x16020880ull);
+				ctx->hw_ro.core_avc[0] = ops->mmio_rd(ops->ctx, 0x16022018ull);
+				ctx->hw_ro.core_avc[1] = ops->mmio_rd(ops->ctx, 0x16022270ull);
+				ctx->hw_ro.core_avc[2] = ops->mmio_rd(ops->ctx, 0x16022278ull);
+				ctx->hw_ro.core_avc[3] = ops->mmio_rd(ops->ctx, 0x16022284ull);
+				ctx->hw_ro.core_avc[4] = ops->mmio_rd(ops->ctx, 0x160222e4ull);
+				ctx->hw_ro.core_avc[5] = ops->mmio_rd(ops->ctx, 0x16022248ull);
+				ctx->hw_ro.core_avc[6] = ops->mmio_rd(ops->ctx, 0x16022254ull);
+				ctx->hw_ro.core_avc[7] = ops->mmio_rd(ops->ctx, 0x16022258ull);
+				ctx->hw_ro.core_avc[8] = ops->mmio_rd(ops->ctx, 0x1602225cull);
+				ctx->hw_ro.core_avc[9] = ops->mmio_rd(ops->ctx, 0x16022260ull);
+				ctx->hw_ro.core_avc[10] = ops->mmio_rd(ops->ctx, 0x1602229cull);
+				ctx->hw_ro.core_avc[11] = ops->mmio_rd(ops->ctx, 0x160222a0ull);
+				ctx->hw_ro.core_valid = true;
+			} else {
+				ctx->lat_irq_sta = ops->mmio_rd(ops->ctx, 0x160100a4ull);
+				ctx->lat_vdec_base = ops->mmio_rd(ops->ctx, VCP_VDEC_BASE_REG);
+				ctx->hw_ro.lat_wdma[0] = ops->mmio_rd(ops->ctx, 0x16010824ull);
+				ctx->hw_ro.lat_wdma[1] = ops->mmio_rd(ops->ctx, 0x16010834ull);
+				ctx->hw_ro.lat_wdma[2] = ops->mmio_rd(ops->ctx, 0x16010840ull);
+				ctx->hw_ro.lat_wdma[3] = ops->mmio_rd(ops->ctx, 0x16010860ull);
+				ctx->hw_ro.lat_wdma[4] = ops->mmio_rd(ops->ctx, 0x16010878ull);
+				ctx->hw_ro.lat_valid = true;
+			}
+		}
+		rc = vcp_engine_quiesce_and_clear(ctx, vr, plan.engine_bit);
+		if (rc != VCP_OK) return rc;
+		/* Capture only after the hardware break, before LAT unlock ACK. */
+		if (!is_core && ctx->enable_disp_iommu && ctx->ube_probe &&
+		    !ctx->dma_pending && !plan.next_held && !ctx->lat_sampled) {
+			ops->dcache_inval(ops->ctx, ctx->ube_probe, sizeof(ctx->lat_prefix));
+			memcpy(ctx->lat_prefix, ctx->ube_probe, sizeof(ctx->lat_prefix));
+			ctx->lat_sampled = true;
+		}
+		if (plan.next_held == 0u) ops->mmio_wr(ops->ctx, soc + 4u, 1u);
+		ops->mmio_wr(ops->ctx, eng + 4u, 1u);
+	}
+	uint32_t reply[10]; memcpy(reply, rx, sizeof(reply));
+	reply[2] = plan.reply_id; reply[4] = 0u;
+	ops->mmio_wr(ops->ctx, VCP_CFGREG_BASE + VCP_CFG_CLR_SPM_OFF, 1u);
+	ops->mmio_wr(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF, VCP_MBOX0_RX_VDEC_MASK);
+	rc = vcp_mbox0_send_words(ctx, reply, 10u, 100000u);
+	if (rc != VCP_OK) return rc;
+	*held = plan.next_held;
+	/* Live mid-CORE RO capture: wait <=5000us after D001 for MC Y_FB != 0 before H264CoreDecEndProc resets regs. */
+	if (plan.prepare && is_core && ctx->enable_disp_iommu && !ctx->hw_ro.live_valid) {
+		uint64_t lt0 = ops->now_us(ops->ctx);
+		uint32_t yfb = 0u, done = 0u;
+		for (;;) {
+			yfb = ops->mmio_rd(ops->ctx, 0x16021224ull);
+			done = ops->mmio_rd(ops->ctx, 0x16022278ull);
+			uint32_t el = (uint32_t)(ops->now_us(ops->ctx) - lt0);
+			if (yfb != 0u || done != 0u || el >= 5000u) {
+				ctx->hw_ro.live_wait_us = el;
+				break;
+			}
+			ops->udelay(ops->ctx, 1u);
+		}
+		ctx->hw_ro.live_mc[0] = ops->mmio_rd(ops->ctx, 0x16021208ull);
+		ctx->hw_ro.live_mc[1] = ops->mmio_rd(ops->ctx, 0x1602120cull);
+		ctx->hw_ro.live_mc[2] = ops->mmio_rd(ops->ctx, 0x16021220ull);
+		ctx->hw_ro.live_mc[3] = ops->mmio_rd(ops->ctx, 0x16021224ull);
+		ctx->hw_ro.live_mc[4] = ops->mmio_rd(ops->ctx, 0x16021228ull);
+		ctx->hw_ro.live_mc[5] = ops->mmio_rd(ops->ctx, 0x1602122cull);
+		ctx->hw_ro.live_mc[6] = ops->mmio_rd(ops->ctx, 0x16021260ull);
+		ctx->hw_ro.live_mc[7] = ops->mmio_rd(ops->ctx, 0x16021264ull);
+		ctx->hw_ro.live_mc[8] = ops->mmio_rd(ops->ctx, 0x16021560ull);
+		ctx->hw_ro.live_pp[0] = ops->mmio_rd(ops->ctx, 0x1602400cull);
+		ctx->hw_ro.live_pp[1] = ops->mmio_rd(ops->ctx, 0x16024024ull);
+		ctx->hw_ro.live_pp[2] = ops->mmio_rd(ops->ctx, 0x16024084ull);
+		ctx->hw_ro.live_pp[3] = ops->mmio_rd(ops->ctx, 0x16024088ull);
+		ctx->hw_ro.live_pp[4] = ops->mmio_rd(ops->ctx, 0x1602408cull);
+		ctx->hw_ro.live_vld[0] = ops->mmio_rd(ops->ctx, 0x160200b0ull);
+		ctx->hw_ro.live_vld[1] = ops->mmio_rd(ops->ctx, 0x160200b4ull);
+		ctx->hw_ro.live_vld[2] = ops->mmio_rd(ops->ctx, 0x160200b8ull);
+		ctx->hw_ro.live_vld[3] = ops->mmio_rd(ops->ctx, 0x160200f8ull);
+		ctx->hw_ro.live_vld[4] = ops->mmio_rd(ops->ctx, 0x160200fcull);
+		ctx->hw_ro.live_avc[0] = ops->mmio_rd(ops->ctx, 0x16022084ull);
+		ctx->hw_ro.live_avc[1] = ops->mmio_rd(ops->ctx, 0x1602209cull);
+		ctx->hw_ro.live_avc[2] = ops->mmio_rd(ops->ctx, 0x16022278ull);
+		ctx->hw_ro.live_avc[3] = ops->mmio_rd(ops->ctx, 0x160222e4ull);
+		ctx->hw_ro.live_valid = true;
+	}
+	return VCP_OK;
+}
+
+static void
+vcp_cken_cycle(const struct vcp_hw_ops *ops, struct vcp_vde_pwr_res *vr, bool core_phase)
+{
+	const uint64_t soc = VCP_VDE0_CG_BASE + VCP_VDE_CG_CORE_SET_OFF;
+	const uint64_t lat = VCP_VDE0_CG_BASE + VCP_VDE_CG_LAT_SET_OFF;
+	const uint64_t core = VCP_VDE1_CG_BASE + VCP_VDE_CG_CORE_SET_OFF;
+	uint32_t *s = vr->cken;
+	s[0] = vcp_cken_read(ops, vr, 0);
+	/* Match the single-AU vdec_ipi_recv clock order from both stock
+	 * captures. No active DMA here. No LAT MMIO during the CORE phase. */
+	if (s[0]) return;
+	const uint64_t engine = core_phase ? core : lat;
+	const uint32_t bit = core_phase ? 4u : 2u;
+	ops->mmio_wr(ops->ctx, soc, 1u);
+	s[1] = vcp_cken_read(ops, vr, 1);
+	if (s[1] == 1u) {
+		ops->mmio_wr(ops->ctx, engine, 1u);
+		s[2] = vcp_cken_read(ops, vr, 2);
+		if (s[2] == (1u | bit) && !vr->shared[2])
+			vcp_idle_break(ops, vr, core_phase);
+	}
+	ops->mmio_wr(ops->ctx, soc + 4u, 1u);
+	s[3] = vcp_cken_read(ops, vr, 3);
+	if (s[1] == 1u) ops->mmio_wr(ops->ctx, engine + 4u, 1u);
+	s[4] = vcp_cken_read(ops, vr, 4);
+	vr->cken_ok = s[1] == 1 && s[2] == (1u | bit) && s[3] == bit && !s[4];
+}
+
+static int
+vcp_vde_power_on_checked(struct vcp_p1a_ctx *ctx, uint32_t timeout_us, uint64_t *out_t0)
+{
+	const struct vcp_hw_ops *ops = &ctx->ops;
 	if (timeout_us == 0u || timeout_us > 500000u) {
 		timeout_us = 50000u;
 	}
@@ -2939,6 +4633,7 @@ vcp_p2a_vde_power_cycle_cold(struct vcp_p1a_ctx *ctx, uint32_t timeout_us)
 	memset(vr, 0, sizeof(*vr));
 	vr->e6c_pre = ops->mmio_rd(ops->ctx, VCP_SPM_BASE + VCP_SPM_MM_INFRA_OFF);
 	vr->cg0_pre = ops->mmio_rd(ops->ctx, VCP_MMINFRA_CFG_BASE + VCP_MMINFRA_CG0_STA_OFF);
+	vr->cg1_pre = ops->mmio_rd(ops->ctx, VCP_MMINFRA_CFG_BASE + VCP_MMINFRA_CG1_STA_OFF);
 	vr->cfg16_pre = ops->mmio_rd(ops->ctx, VCP_TOPCKGEN_BASE + VCP_TOPCKGEN_CFG16_OFF);
 	vr->spm_cfg_pre = ops->mmio_rd(ops->ctx, VCP_SPM_BASE + VCP_SPM_PWR_CFG_EN_OFF);
 	vr->pre_e34 = ops->mmio_rd(ops->ctx, VCP_SPM_BASE + VCP_SPM_VDE0_OFF);
@@ -2959,6 +4654,7 @@ vcp_p2a_vde_power_cycle_cold(struct vcp_p1a_ctx *ctx, uint32_t timeout_us)
 
 	/* Latch cold-reset-only & one-shot BEFORE the very first SPM MMIO write! */
 	uint64_t t0 = ops->now_us(ops->ctx);
+	if (out_t0 != NULL) *out_t0 = t0;
 	vr->attempted = true;
 	ctx->cold_reset_only = true;
 	vr->step = 1u;
@@ -2969,6 +4665,26 @@ vcp_p2a_vde_power_cycle_cold(struct vcp_p1a_ctx *ctx, uint32_t timeout_us)
 		vr->unlocked_spm = true;
 	}
 
+	/*
+	 * Live DISP decode: switch TOPCKGEN VDEC_SEL (0x10000110[3:0]) from boot
+	 * imgpll_d2 (13 = 650 MHz OPP4 @ 0.750V) to stock Android 64x64 OPP0
+	 * mainpll_d5_d2 (4 = 218.4 MHz @ 0.575V) while VDE0/VDE1 are cleanly OFF.
+	 * Exact clk-mt6895.ko top_muxes[58]: clr=0x118, set=0x114, upd=0x00c bit2.
+	 */
+	vr->cfg16_on = vr->cfg16_pre;
+	if (ctx->allow_engine_cb && ctx->enable_disp_iommu) {
+		ops->mmio_wr(ops->ctx, VCP_TOPCKGEN_BASE + VCP_TOPCKGEN_CFG16_CLR_OFF, VCP_VDEC_MUX_MASK);
+		ops->mmio_wr(ops->ctx, VCP_TOPCKGEN_BASE + VCP_TOPCKGEN_CFG16_SET_OFF,
+		    VCP_VDEC_PARENT_MAINPLL_D5_D2);
+		ops->mmio_wr(ops->ctx, VCP_TOPCKGEN_BASE + VCP_TOPCKGEN_UPD2_OFF, VCP_VDEC_UPD_BIT);
+		vr->cfg16_on = ops->mmio_rd(ops->ctx, VCP_TOPCKGEN_BASE + VCP_TOPCKGEN_CFG16_OFF);
+		if ((vr->cfg16_on & VCP_VDEC_MUX_MASK) != VCP_VDEC_PARENT_MAINPLL_D5_D2 ||
+		    (vr->cfg16_on & VCP_VDEC_SEL_PDN_BIT) != 0u) {
+			vr->rc = VCP_ERR_NOT_READY;
+			return VCP_ERR_NOT_READY;
+		}
+	}
+
 	int rc = vcp_vde_dom_power_on(ops, &kVdeDomVde0, timeout_us, 10u, &vr->step);
 	if (rc != VCP_OK) {
 		vr->post_e34 = ops->mmio_rd(ops->ctx, VCP_SPM_BASE + VCP_SPM_VDE0_OFF);
@@ -2976,8 +4692,6 @@ vcp_p2a_vde_power_cycle_cold(struct vcp_p1a_ctx *ctx, uint32_t timeout_us)
 		vr->post_e6c = ops->mmio_rd(ops->ctx, VCP_SPM_BASE + VCP_SPM_MM_INFRA_OFF);
 		vr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 		vr->rc = rc;
-		ctx->state = VCP_ST_QUARANTINED;
-		ctx->last_error = rc;
 		return rc;
 	}
 	vr->vde0_on = true;
@@ -2990,11 +4704,70 @@ vcp_p2a_vde_power_cycle_cold(struct vcp_p1a_ctx *ctx, uint32_t timeout_us)
 		vr->post_e6c = ops->mmio_rd(ops->ctx, VCP_SPM_BASE + VCP_SPM_MM_INFRA_OFF);
 		vr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 		vr->rc = rc;
-		ctx->state = VCP_ST_QUARANTINED;
-		ctx->last_error = rc;
 		return rc;
 	}
 	vr->vde1_on = true;
+
+	/* Program stock mtk-smi.ko LARB4 (CORE) & LARB5 (LAT) OSTDL + MISC (< +0x380 ONLY, never NON_SEC_CON). */
+	if (ctx->allow_engine_cb && ctx->enable_disp_iommu) {
+		ctx->hw_ro.l4_pre[0] = ops->mmio_rd(ops->ctx, 0x1602e024ull);
+		ctx->hw_ro.l4_pre[1] = ops->mmio_rd(ops->ctx, 0x1602e040ull);
+		ctx->hw_ro.l4_pre[2] = ops->mmio_rd(ops->ctx, 0x1602e070ull);
+		ctx->hw_ro.l4_pre[3] = ops->mmio_rd(ops->ctx, 0x1602e200ull);
+		ctx->hw_ro.l4_524_pre = ops->mmio_rd(ops->ctx, 0x1602e524ull);
+		ctx->hw_ro.l5_pre[0] = ops->mmio_rd(ops->ctx, 0x1600d024ull);
+		ctx->hw_ro.l5_pre[1] = ops->mmio_rd(ops->ctx, 0x1600d040ull);
+		ctx->hw_ro.l5_pre[2] = ops->mmio_rd(ops->ctx, 0x1600d070ull);
+		ctx->hw_ro.l5_pre[3] = ops->mmio_rd(ops->ctx, 0x1600d200ull);
+		ctx->hw_ro.l5_524_pre = ops->mmio_rd(ops->ctx, 0x1600d524ull);
+		static const uint32_t kLarb4Ostdl[11] = { 0x40u, 0x28u, 0x11u, 1u, 1u, 1u, 1u, 2u, 2u, 5u, 1u };
+		static const uint32_t kLarb5Ostdl[9]  = { 1u, 1u, 5u, 1u, 1u, 2u, 0x17u, 0xcu, 0x24u };
+		for (unsigned p = 0u; p < 11u; ++p)
+			ops->mmio_wr(ops->ctx, 0x1602e200ull + p * 4ull, kLarb4Ostdl[p]);
+		ops->mmio_wr(ops->ctx, 0x1602e024ull, 0x00370256u);
+		ops->mmio_wr(ops->ctx, 0x1602e524ull, 0x00370256u);
+		ops->mmio_wr(ops->ctx, 0x1602e040ull, 1u);
+		ops->mmio_wr(ops->ctx, 0x1602e070ull, 0xffffffffu);
+		for (unsigned p = 0u; p < 9u; ++p)
+			ops->mmio_wr(ops->ctx, 0x1600d200ull + p * 4ull, kLarb5Ostdl[p]);
+		ops->mmio_wr(ops->ctx, 0x1600d024ull, 0x00370256u);
+		ops->mmio_wr(ops->ctx, 0x1600d524ull, 0x00370256u);
+		ops->mmio_wr(ops->ctx, 0x1600d040ull, 1u);
+		ops->mmio_wr(ops->ctx, 0x1600d070ull, 0xffffffffu);
+		ctx->hw_ro.larb_valid = true;
+		/* Stock mtk-smi.ko smi_sysram_comm (0x1e80b000, LARB4 2nd parent) &
+		 * smi_sysram_subcomm2 (0x1e80c000, LARB5 2nd parent); zero Display consumers. */
+		ctx->hw_ro.sys_pre[0] = ops->mmio_rd(ops->ctx, 0x1e80b100ull);
+		ctx->hw_ro.sys_pre[1] = ops->mmio_rd(ops->ctx, 0x1e80b220ull);
+		ctx->hw_ro.sys_pre[2] = ops->mmio_rd(ops->ctx, 0x1e80b300ull);
+		ctx->hw_ro.sys_pre[3] = ops->mmio_rd(ops->ctx, 0x1e80b444ull);
+		ctx->hw_ro.s2_pre[0]  = ops->mmio_rd(ops->ctx, 0x1e80c100ull);
+		ctx->hw_ro.s2_pre[1]  = ops->mmio_rd(ops->ctx, 0x1e80c244ull);
+		ctx->hw_ro.s2_pre[2]  = ops->mmio_rd(ops->ctx, 0x1e80c300ull);
+		ctx->hw_ro.s2_pre[3]  = ops->mmio_rd(ops->ctx, 0x1e80c444ull);
+		ctx->hw_ro.smi_sys_saved = true;
+		ops->mmio_wr(ops->ctx, 0x1e80b100ull, 0x2u);
+		ops->mmio_wr(ops->ctx, 0x1e80b220ull, 0x4444u);
+		ops->mmio_wr(ops->ctx, 0x1e80b300ull, 0x4f1u);
+		ops->mmio_wr(ops->ctx, 0x1e80b444ull, 0x1u);
+		ops->mmio_wr(ops->ctx, 0x1e80c100ull, 0xau);
+		ops->mmio_wr(ops->ctx, 0x1e80c244ull, 0x2105u);
+		ops->mmio_wr(ops->ctx, 0x1e80c300ull, 0x4f1u);
+		ops->mmio_wr(ops->ctx, 0x1e80c444ull, 0x1u);
+	}
+
+	vr->cken_probe = ctx->lat_cycle && ctx->d5_input;
+	if (vr->cken_probe) {
+		vcp_cken_cycle(ops, vr, ctx->lat_first.engine_reset_sent);
+	} else if (!(ctx->allow_engine_cb && ctx->enable_disp_iommu)) {
+		/* The live DISP path enables only CKEN bit 0 per engine callback.
+		 * Preserve the original power-only probe for other commands. */
+		/* Enable VDE0/VDE1 CORE & LAT engine clocks (setclr_inv: SET=ON, bits 0/4/8) */
+		ops->mmio_wr(ops->ctx, VCP_VDE0_CG_BASE + VCP_VDE_CG_CORE_SET_OFF, VCP_VDE_CG_ENG_MASK);
+		ops->mmio_wr(ops->ctx, VCP_VDE0_CG_BASE + VCP_VDE_CG_LAT_SET_OFF, VCP_VDE_CG_ENG_MASK);
+		ops->mmio_wr(ops->ctx, VCP_VDE1_CG_BASE + VCP_VDE_CG_CORE_SET_OFF, VCP_VDE_CG_ENG_MASK);
+		ops->mmio_wr(ops->ctx, VCP_VDE1_CG_BASE + VCP_VDE_CG_LAT_SET_OFF, VCP_VDE_CG_ENG_MASK);
+	}
 
 	/* Strictly read-only snapshot of verified ctl ACK & CG status while ON (zero unknown VLD reads) */
 	vr->step = 30u;
@@ -3002,12 +4775,37 @@ vcp_p2a_vde_power_cycle_cold(struct vcp_p1a_ctx *ctx, uint32_t timeout_us)
 	vr->on_e38 = ops->mmio_rd(ops->ctx, VCP_SPM_BASE + VCP_SPM_VDE1_OFF);
 	vr->on_ifr0 = ops->mmio_rd(ops->ctx, VCP_INFRACFG_BASE + VCP_IFR_MMSYS0_STA_OFF);
 	vr->on_ifr1 = ops->mmio_rd(ops->ctx, VCP_INFRACFG_BASE + VCP_IFR_MMSYS1_STA_OFF);
+	vr->cg1_on = ops->mmio_rd(ops->ctx, VCP_MMINFRA_CFG_BASE + VCP_MMINFRA_CG1_STA_OFF);
 	vr->on_vde0_cg_core = ops->mmio_rd(ops->ctx, VCP_VDE0_CG_BASE + VCP_VDE_CG_CORE_STA_OFF);
 	vr->on_vde0_cg_larb = ops->mmio_rd(ops->ctx, VCP_VDE0_CG_BASE + VCP_VDE_CG_LARB_SET_OFF);
 	vr->on_vde0_cg_lat = ops->mmio_rd(ops->ctx, VCP_VDE0_CG_BASE + VCP_VDE_CG_LAT_STA_OFF);
 	vr->on_vde1_cg_core = ops->mmio_rd(ops->ctx, VCP_VDE1_CG_BASE + VCP_VDE_CG_CORE_STA_OFF);
 	vr->on_vde1_cg_larb = ops->mmio_rd(ops->ctx, VCP_VDE1_CG_BASE + VCP_VDE_CG_LARB_SET_OFF);
 	vr->on_vde1_cg_lat = ops->mmio_rd(ops->ctx, VCP_VDE1_CG_BASE + VCP_VDE_CG_LAT_STA_OFF);
+
+	return VCP_OK;
+}
+
+static int
+vcp_vde_power_off_checked(struct vcp_p1a_ctx *ctx, uint32_t timeout_us, uint64_t t0)
+{
+	const struct vcp_hw_ops *ops = &ctx->ops;
+	struct vcp_vde_pwr_res *vr = &ctx->vde_pwr;
+	int rc = VCP_OK;
+	if (ctx->dma_pending)
+		return vcp_hyp_fail_quarantine(ctx, VCP_ERR_QUARANTINED);
+	const uint32_t release_mask = ctx->allow_engine_cb && ctx->enable_disp_iommu ?
+	    1u : VCP_VDE_CG_ENG_MASK;
+	/* Disable VDE1/VDE0 LAT & CORE engine clocks in reverse order (setclr_inv: CLR=OFF) */
+	if (vr->vde1_on && !vr->cken_probe) {
+		if (release_mask != 1u)
+			ops->mmio_wr(ops->ctx, VCP_VDE1_CG_BASE + VCP_VDE_CG_LAT_CLR_OFF, release_mask);
+		ops->mmio_wr(ops->ctx, VCP_VDE1_CG_BASE + VCP_VDE_CG_CORE_CLR_OFF, release_mask);
+	}
+	if (vr->vde0_on && !vr->cken_probe) {
+		ops->mmio_wr(ops->ctx, VCP_VDE0_CG_BASE + VCP_VDE_CG_LAT_CLR_OFF, release_mask);
+		ops->mmio_wr(ops->ctx, VCP_VDE0_CG_BASE + VCP_VDE_CG_CORE_CLR_OFF, release_mask);
+	}
 
 	/* Reverse power-off: VDE1 (PD22) -> VDE0 (PD21); NEVER touch MM_INFRA */
 	rc = vcp_vde_dom_power_off(ops, &kVdeDomVde1, timeout_us, 40u, &vr->step);
@@ -3019,8 +4817,6 @@ vcp_p2a_vde_power_cycle_cold(struct vcp_p1a_ctx *ctx, uint32_t timeout_us)
 		vr->post_e6c = ops->mmio_rd(ops->ctx, VCP_SPM_BASE + VCP_SPM_MM_INFRA_OFF);
 		vr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 		vr->rc = rc;
-		ctx->state = VCP_ST_QUARANTINED;
-		ctx->last_error = rc;
 		return rc;
 	}
 	vr->vde1_on = false;
@@ -3036,15 +4832,53 @@ vcp_p2a_vde_power_cycle_cold(struct vcp_p1a_ctx *ctx, uint32_t timeout_us)
 	vr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 	if (rc != VCP_OK) {
 		vr->rc = rc;
+		return rc;
+	}
+	vr->vde0_on = false;
+	if (ctx->hw_ro.smi_sys_saved) {
+		ops->mmio_wr(ops->ctx, 0x1e80c444ull, ctx->hw_ro.s2_pre[3]);
+		ops->mmio_wr(ops->ctx, 0x1e80c300ull, ctx->hw_ro.s2_pre[2]);
+		ops->mmio_wr(ops->ctx, 0x1e80c244ull, ctx->hw_ro.s2_pre[1]);
+		ops->mmio_wr(ops->ctx, 0x1e80c100ull, ctx->hw_ro.s2_pre[0]);
+		ops->mmio_wr(ops->ctx, 0x1e80b444ull, ctx->hw_ro.sys_pre[3]);
+		ops->mmio_wr(ops->ctx, 0x1e80b300ull, ctx->hw_ro.sys_pre[2]);
+		ops->mmio_wr(ops->ctx, 0x1e80b220ull, ctx->hw_ro.sys_pre[1]);
+		ops->mmio_wr(ops->ctx, 0x1e80b100ull, ctx->hw_ro.sys_pre[0]);
+	}
+	vr->ok = true;
+	vr->step = 60u;
+	vr->rc = VCP_OK;
+	return VCP_OK;
+}
+
+int
+vcp_p2a_vde_power_cycle_cold(struct vcp_p1a_ctx *ctx, uint32_t timeout_us)
+{
+	if (ctx == NULL) return VCP_ERR_BAD_ARG;
+	if (ctx->state == VCP_ST_QUARANTINED) return VCP_ERR_QUARANTINED;
+	if (ctx->vde_pwr.attempted || ctx->p1a2_attempted) {
+		ctx->last_error = VCP_ERR_NOT_READY;
+		return VCP_ERR_NOT_READY;
+	}
+	const struct vcp_hw_ops *ops = &ctx->ops;
+	if (ops->mmio_rd == NULL || ops->mmio_wr == NULL ||
+	    ops->udelay == NULL || ops->now_us == NULL) {
+		return VCP_ERR_BAD_ARG;
+	}
+	uint64_t t0 = 0ull;
+	int rc = vcp_vde_power_on_checked(ctx, timeout_us, &t0);
+	if (rc != VCP_OK) {
+		if (rc != VCP_ERR_NOT_READY) ctx->state = VCP_ST_QUARANTINED;
+		ctx->last_error = rc;
+		return rc;
+	}
+	rc = vcp_vde_power_off_checked(ctx, timeout_us, t0);
+	if (rc != VCP_OK) {
 		ctx->state = VCP_ST_QUARANTINED;
 		ctx->last_error = rc;
 		return rc;
 	}
-	vr->vde0_on = false;
-	vr->ok = true;
-	vr->step = 60u;
-	vr->rc = VCP_OK;
-	ctx->state = VCP_ST_HYP_RESTORED_COLD; /* keep cold_reset_only=true; block RETURN on first flight */
+	ctx->state = VCP_ST_HYP_RESTORED_COLD;
 	ctx->last_error = VCP_OK;
 	return VCP_OK;
 }

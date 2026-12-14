@@ -136,6 +136,7 @@ int hakios_mali610_timeline_poll_status(struct mali_fence_timeline *tl, uint64_t
 int hakios_mali610_timeline_query_terminal_status(struct mali_fence_timeline *tl,
     uint64_t expected_epoch, uint32_t queue_idx, uint64_t target_seq);
 void hakios_mali610_group_mark_timedout(uint32_t hw_group);
+void hakios_mali610_hw_prof_snapshot(uint64_t out[26]);
 
 void HakiosMali610Start(void);
 void MiniIOMobileFramebufferShow(const uint8_t *pixels, uint32_t width, uint32_t height,
@@ -529,6 +530,7 @@ static_assert(sizeof(struct drm_syncobj_timeline_wait) == 48, "drm_syncobj_timel
 #define PANTHOR_MAX_SYNC_FILES          64u
 #define PANTHOR_SYNCOBJ_POINTS          8u
 #define PANTHOR_MAX_BIND_OPS            256u
+#define PANTHOR_MAX_QUEUE_SUBMITS       256u
 #define PANTHOR_MAX_SYNC_OPS            128u
 #define PANTHOR_MAX_WAIT_HANDLES        64u
 #define PANTHOR_WAIT_CAP_NS             (5ull * NSEC_PER_SEC)
@@ -712,6 +714,82 @@ hakios_mali_surface_release_fences(MiniIOSurface *surface)
 	}
 }
 
+static uint64_t gMaliDrawnCalls, gMaliDrawnRetries, gMaliDrawnLong, gMaliDrawnMaxUs;
+static uint64_t gMaliDrawnLastSid, gMaliDrawnLastUs, gMaliDrawnLastSnap, gMaliDrawnLastLoops;
+static uint64_t gMaliProfSubBatches, gMaliProfSubRecs, gMaliProfSubLastCnt, gMaliProfSubTotUs, gMaliProfSubLastUs;
+static uint64_t gMaliProfSyncWaits, gMaliProfSyncWaitUs, gMaliProfXwaitCnt, gMaliProfXwaitUs;
+static uint64_t gMaliProfPreflushCalls, gMaliProfPreflushDcHits, gMaliProfPreflushUs, gMaliProfHwSubUs;
+static int gMaliL2Cache = -1;
+static uint64_t gMaliProfVmBindCached, gMaliProfVmBindUncached;
+static uint64_t gMaliProfSnapPollUs, gMaliProfSnapPostDcUs, gMaliProfSnapLastQU[3], gMaliProfSnapLastPolls;
+
+extern "C" size_t
+hakios_mali_prof_format(char *buf, size_t sz)
+{
+	if (buf == NULL || sz == 0) return 0;
+	uint64_t hw[26] = {0};
+	hakios_mali610_hw_prof_snapshot(hw);
+	uint64_t batches = __atomic_load_n(&gMaliProfSubBatches, __ATOMIC_RELAXED);
+	uint64_t calls = __atomic_load_n(&gMaliDrawnCalls, __ATOMIC_RELAXED);
+	return (size_t)snprintf(buf, sz,
+	    "mali_prof:\n"
+	    "  submit: batches=%llu recs=%llu last_cnt=%llu avg=%lluus last=%lluus hw_avg=%lluus ring_spins=%llu\n"
+	    "  sub_wait: sync_waits=%llu(%lluus) xwaits=%llu(%lluus) preflush=%llu(dc_hits=%llu,%lluus)\n"
+	    "  snap_wait: calls=%llu poll_avg=%lluus post_dc_avg=%lluus last_q_us=(%llu,%llu,%llu) last_polls=%llu\n"
+	    "  hw: sh_pres=0x%llx sh_rdy=0x%llx l2_rdy=0x%llx til_rdy=0x%llx csgs=%llu l2_vm=%d(c=%llu,nc=%llu)\n"
+	    "  gpueb: opp=(top=%llu,stk=%llu) freq=(top=%llukHz,stk=%llukHz) pll=(gpu=%llukHz,stk=%llukHz)\n"
+	    "  csg0: q=%llu ring=%lluB allow_f=0x%llx ep_req=0x%llx ep_cur=0x%llx\n"
+	    "        q0(s=%llu,c=%llu,inf=%lluB) q1(s=%llu,c=%llu,inf=%lluB) q2(s=%llu,c=%llu,inf=%lluB)",
+	    (unsigned long long)batches,
+	    (unsigned long long)__atomic_load_n(&gMaliProfSubRecs, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gMaliProfSubLastCnt, __ATOMIC_RELAXED),
+	    (unsigned long long)(batches ? __atomic_load_n(&gMaliProfSubTotUs, __ATOMIC_RELAXED) / batches : 0ull),
+	    (unsigned long long)__atomic_load_n(&gMaliProfSubLastUs, __ATOMIC_RELAXED),
+	    (unsigned long long)(batches ? __atomic_load_n(&gMaliProfHwSubUs, __ATOMIC_RELAXED) / batches : 0ull),
+	    (unsigned long long)hw[4],
+	    (unsigned long long)__atomic_load_n(&gMaliProfSyncWaits, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gMaliProfSyncWaitUs, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gMaliProfXwaitCnt, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gMaliProfXwaitUs, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gMaliProfPreflushCalls, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gMaliProfPreflushDcHits, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gMaliProfPreflushUs, __ATOMIC_RELAXED),
+	    (unsigned long long)calls,
+	    (unsigned long long)(calls ? __atomic_load_n(&gMaliProfSnapPollUs, __ATOMIC_RELAXED) / calls : 0ull),
+	    (unsigned long long)(calls ? __atomic_load_n(&gMaliProfSnapPostDcUs, __ATOMIC_RELAXED) / calls : 0ull),
+	    (unsigned long long)__atomic_load_n(&gMaliProfSnapLastQU[0], __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gMaliProfSnapLastQU[1], __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gMaliProfSnapLastQU[2], __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gMaliProfSnapLastPolls, __ATOMIC_RELAXED),
+	    (unsigned long long)hw[0], (unsigned long long)hw[1], (unsigned long long)hw[2],
+	    (unsigned long long)hw[3], (unsigned long long)hw[5],
+	    gMaliL2Cache,
+	    (unsigned long long)__atomic_load_n(&gMaliProfVmBindCached, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gMaliProfVmBindUncached, __ATOMIC_RELAXED),
+	    (unsigned long long)hw[18], (unsigned long long)hw[19],
+	    (unsigned long long)hw[20], (unsigned long long)hw[21],
+	    (unsigned long long)hw[24], (unsigned long long)hw[25],
+	    (unsigned long long)hw[22], (unsigned long long)hw[6], (unsigned long long)hw[23],
+	    (unsigned long long)hw[7], (unsigned long long)hw[8],
+	    (unsigned long long)hw[9], (unsigned long long)hw[12], (unsigned long long)hw[15],
+	    (unsigned long long)hw[10], (unsigned long long)hw[13], (unsigned long long)hw[16],
+	    (unsigned long long)hw[11], (unsigned long long)hw[14], (unsigned long long)hw[17]);
+}
+
+extern "C" void
+hakios_mali_drawn_stats(uint64_t out[8])
+{
+	if (!out) return;
+	out[0] = __atomic_load_n(&gMaliDrawnCalls, __ATOMIC_RELAXED);
+	out[1] = __atomic_load_n(&gMaliDrawnRetries, __ATOMIC_RELAXED);
+	out[2] = __atomic_load_n(&gMaliDrawnLong, __ATOMIC_RELAXED);
+	out[3] = __atomic_load_n(&gMaliDrawnMaxUs, __ATOMIC_RELAXED);
+	out[4] = __atomic_load_n(&gMaliDrawnLastSid, __ATOMIC_RELAXED);
+	out[5] = __atomic_load_n(&gMaliDrawnLastUs, __ATOMIC_RELAXED);
+	out[6] = __atomic_load_n(&gMaliDrawnLastSnap, __ATOMIC_RELAXED);
+	out[7] = __atomic_load_n(&gMaliDrawnLastLoops, __ATOMIC_RELAXED);
+}
+
 bool
 hakios_mali_surface_drawn(MiniIOSurface *surface, uint64_t milliseconds)
 {
@@ -725,8 +803,11 @@ hakios_mali_surface_drawn(MiniIOSurface *surface, uint64_t milliseconds)
 		budget_ns = PANTHOR_WAIT_CAP_NS;
 	}
 	uint64_t deadline_ns = start_ns + budget_ns;
+	uint64_t loops = 0ull;
+	uint64_t total_snaps = 0ull;
 
 	for (;;) {
+		loops++;
 		struct {
 			struct mali_fence_timeline *tl;
 			uint64_t epoch;
@@ -767,10 +848,14 @@ hakios_mali_surface_drawn(MiniIOSurface *surface, uint64_t milliseconds)
 		if (snap_count == 0u) {
 			return true;
 		}
+		if (loops == 1ull) {
+			__atomic_add_fetch(&gMaliDrawnCalls, 1ull, __ATOMIC_RELAXED);
+		}
+		total_snaps += snap_count;
 
 		bool failed = false;
 		bool timed_out = false;
-		for (;;) {
+		for (uint32_t spin = 0u; ; spin++) {
 			bool any_pending = false;
 			for (uint32_t i = 0; i < snap_count; i++) {
 				if (snap[i].done) {
@@ -794,7 +879,15 @@ hakios_mali_surface_drawn(MiniIOSurface *surface, uint64_t milliseconds)
 				timed_out = true;
 				break;
 			}
-			delay(25);
+			if (spin < 8u) {
+				delay(25);
+			} else if (spin < 24u) {
+				delay(50);
+			} else if (spin < 48u) {
+				IOSleep(1);
+			} else {
+				IOSleep(2);
+			}
 		}
 
 		if (failed || timed_out) {
@@ -862,12 +955,226 @@ hakios_mali_surface_drawn(MiniIOSurface *surface, uint64_t milliseconds)
 			hakios_mali610_timeline_release(snap[i].tl);
 		}
 		if (stable_ok) {
+			uint64_t dt_us = (panthor_now_ns() - start_ns) / 1000ull;
+			if (loops > 1ull) {
+				__atomic_add_fetch(&gMaliDrawnRetries, loops - 1ull, __ATOMIC_RELAXED);
+			}
+			if (dt_us >= 20000ull) {
+				__atomic_add_fetch(&gMaliDrawnLong, 1ull, __ATOMIC_RELAXED);
+				__atomic_store_n(&gMaliDrawnLastSid, (uint64_t)surface->sid, __ATOMIC_RELAXED);
+				__atomic_store_n(&gMaliDrawnLastUs, dt_us, __ATOMIC_RELAXED);
+				__atomic_store_n(&gMaliDrawnLastSnap, total_snaps, __ATOMIC_RELAXED);
+				__atomic_store_n(&gMaliDrawnLastLoops, loops, __ATOMIC_RELAXED);
+			}
+			uint64_t prev = __atomic_load_n(&gMaliDrawnMaxUs, __ATOMIC_RELAXED);
+			while (dt_us > prev && !__atomic_compare_exchange_n(&gMaliDrawnMaxUs, &prev, dt_us, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+			}
 			return true;
 		}
 		if (retry_err || panthor_now_ns() >= deadline_ns) {
 			return false;
 		}
 	}
+}
+
+void
+hakios_mali_surface_snapshot_fences(MiniIOSurface *surface, struct minisurf_mali_snap *snap)
+{
+	if (snap == NULL) {
+		return;
+	}
+	memset(snap, 0, sizeof(*snap));
+	if (surface == NULL || gPanthorLock == NULL) {
+		return;
+	}
+	IOLockLock(gPanthorLock);
+	snap->content_error = surface->maliContentError;
+	if (!snap->content_error) {
+		for (uint32_t s = 0; s < MINISURF_MALI_SLOTS; s++) {
+			for (uint32_t q = 0; q < MINISURF_MALI_QUEUES; q++) {
+				struct minisurf_mali_pending *p = &surface->maliPending[s][q];
+				if (p->timeline != NULL && p->target_seq != 0ull) {
+					hakios_mali610_timeline_retain(p->timeline);
+					struct minisurf_mali_snap_entry *e = &snap->entries[snap->count++];
+					e->timeline = p->timeline;
+					e->epoch = p->epoch;
+					e->target_seq = p->target_seq;
+					e->slot = s;
+					e->queue = q;
+				}
+			}
+		}
+	}
+	IOLockUnlock(gPanthorLock);
+}
+
+void
+hakios_mali_surface_drop_snapshot(struct minisurf_mali_snap *snap)
+{
+	if (snap == NULL) {
+		return;
+	}
+	uint32_t n = snap->count;
+	if (n > MINISURF_MALI_SLOTS * MINISURF_MALI_QUEUES) {
+		n = MINISURF_MALI_SLOTS * MINISURF_MALI_QUEUES;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		if (snap->entries[i].timeline != NULL) {
+			hakios_mali610_timeline_release(snap->entries[i].timeline);
+			snap->entries[i].timeline = NULL;
+		}
+	}
+	snap->count = 0u;
+	snap->content_error = false;
+}
+
+bool
+hakios_mali_surface_wait_snapshot(MiniIOSurface *surface, struct minisurf_mali_snap *snap,
+    uint64_t milliseconds)
+{
+	if (snap == NULL) {
+		return hakios_mali_surface_drawn(surface, milliseconds);
+	}
+	if (surface == NULL || gPanthorLock == NULL) {
+		hakios_mali_surface_drop_snapshot(snap);
+		return true;
+	}
+	if (snap->content_error) {
+		hakios_mali_surface_drop_snapshot(snap);
+		return false;
+	}
+	uint32_t snap_count = snap->count;
+	if (snap_count == 0u) {
+		bool content_err = false;
+		IOLockLock(gPanthorLock);
+		content_err = surface->maliContentError;
+		IOLockUnlock(gPanthorLock);
+		hakios_mali_surface_drop_snapshot(snap);
+		return !content_err;
+	}
+	if (snap_count > MINISURF_MALI_SLOTS * MINISURF_MALI_QUEUES) {
+		snap_count = MINISURF_MALI_SLOTS * MINISURF_MALI_QUEUES;
+	}
+
+	uint64_t start_ns = panthor_now_ns();
+	uint64_t budget_ns = milliseconds * 1000000ull;
+	if (budget_ns > PANTHOR_WAIT_CAP_NS) {
+		budget_ns = PANTHOR_WAIT_CAP_NS;
+	}
+	uint64_t deadline_ns = start_ns + budget_ns;
+	__atomic_add_fetch(&gMaliDrawnCalls, 1ull, __ATOMIC_RELAXED);
+
+	bool done[MINISURF_MALI_SLOTS * MINISURF_MALI_QUEUES];
+	memset(done, 0, sizeof(done));
+	uint64_t q_us[3] = { 0ull, 0ull, 0ull };
+	uint64_t poll_iters = 0ull;
+	bool failed = false;
+	bool timed_out = false;
+	for (uint32_t spin = 0u; ; spin++) {
+		poll_iters++;
+		bool any_pending = false;
+		for (uint32_t i = 0; i < snap_count; i++) {
+			if (done[i]) {
+				continue;
+			}
+			int st = hakios_mali610_timeline_poll_status(
+			    snap->entries[i].timeline, snap->entries[i].epoch,
+			    snap->entries[i].queue, snap->entries[i].target_seq);
+			if (st == kMaliPollComplete) {
+				done[i] = true;
+				if (snap->entries[i].queue < 3u) {
+					q_us[snap->entries[i].queue] = (panthor_now_ns() - start_ns) / 1000ull;
+				}
+			} else if (st == kMaliPollPending) {
+				any_pending = true;
+			} else {
+				failed = true;
+				break;
+			}
+		}
+		if (failed || !any_pending) {
+			break;
+		}
+		if (panthor_now_ns() >= deadline_ns) {
+			timed_out = true;
+			break;
+		}
+		if (spin < 8u) {
+			delay(25);
+		} else if (spin < 24u) {
+			delay(50);
+		} else if (spin < 48u) {
+			IOSleep(1);
+		} else {
+			IOSleep(2);
+		}
+	}
+	uint64_t poll_done_ns = panthor_now_ns();
+	__atomic_add_fetch(&gMaliProfSnapPollUs, (poll_done_ns - start_ns) / 1000ull, __ATOMIC_RELAXED);
+	__atomic_store_n(&gMaliProfSnapLastPolls, poll_iters, __ATOMIC_RELAXED);
+	for (uint32_t qi = 0; qi < 3u; qi++) {
+		__atomic_store_n(&gMaliProfSnapLastQU[qi], q_us[qi], __ATOMIC_RELAXED);
+	}
+
+	struct mali_fence_timeline *retired[MINISURF_MALI_SLOTS * MINISURF_MALI_QUEUES];
+	uint32_t retired_count = 0u;
+	bool ok = false;
+	void *flush_kva = NULL;
+	size_t flush_sz = 0;
+
+	IOLockLock(gPanthorLock);
+	if (failed) {
+		surface->maliContentError = true;
+	}
+	for (uint32_t i = 0; i < snap_count; i++) {
+		if (!done[i]) {
+			continue;
+		}
+		struct minisurf_mali_pending *p =
+		    &surface->maliPending[snap->entries[i].slot][snap->entries[i].queue];
+		if (p->timeline == snap->entries[i].timeline &&
+		    p->epoch == snap->entries[i].epoch &&
+		    p->target_seq == snap->entries[i].target_seq) {
+			retired[retired_count++] = p->timeline;
+			p->timeline = NULL;
+			p->epoch = 0ull;
+			p->target_seq = 0ull;
+		}
+	}
+	if (!failed && !timed_out && !surface->maliContentError) {
+		if (surface->kpixels != NULL && surface->info.allocSize != 0u) {
+			flush_kva = surface->kpixels;
+			flush_sz = (size_t)round_page_64(surface->info.allocSize);
+		}
+		ok = true;
+	}
+	IOLockUnlock(gPanthorLock);
+
+	if (ok && flush_kva != NULL && flush_sz != 0) {
+		uint64_t dc0 = panthor_now_ns();
+		hakios_mali610_flush_dcache(flush_kva, flush_sz);
+		__atomic_add_fetch(&gMaliProfSnapPostDcUs, (panthor_now_ns() - dc0) / 1000ull, __ATOMIC_RELAXED);
+	}
+
+	for (uint32_t i = 0; i < retired_count; i++) {
+		hakios_mali610_timeline_release(retired[i]);
+	}
+	hakios_mali_surface_drop_snapshot(snap);
+
+	if (ok) {
+		uint64_t dt_us = (panthor_now_ns() - start_ns) / 1000ull;
+		if (dt_us >= 20000ull) {
+			__atomic_add_fetch(&gMaliDrawnLong, 1ull, __ATOMIC_RELAXED);
+			__atomic_store_n(&gMaliDrawnLastSid, (uint64_t)surface->sid, __ATOMIC_RELAXED);
+			__atomic_store_n(&gMaliDrawnLastUs, dt_us, __ATOMIC_RELAXED);
+			__atomic_store_n(&gMaliDrawnLastSnap, (uint64_t)snap_count, __ATOMIC_RELAXED);
+			__atomic_store_n(&gMaliDrawnLastLoops, 1ull, __ATOMIC_RELAXED);
+		}
+		uint64_t prev = __atomic_load_n(&gMaliDrawnMaxUs, __ATOMIC_RELAXED);
+		while (dt_us > prev && !__atomic_compare_exchange_n(&gMaliDrawnMaxUs, &prev, dt_us, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		}
+	}
+	return ok;
 }
 
 /* Must be called with gPanthorLock held; internally calls VM helpers (gMaliApiLock). */
@@ -1464,6 +1771,7 @@ flushOneSurfaceBackingLocked(struct panthor_bo *meta)
 		return;
 	}
 	hakios_mali610_flush_dcache(meta->kva, (size_t)meta->size);
+	__atomic_add_fetch(&gMaliProfPreflushDcHits, 1ull, __ATOMIC_RELAXED);
 	if (meta->surface->kbase != NULL) {
 		meta->last_clean_seed = meta->surface->shared()->seed;
 		meta->seed_valid = true;
@@ -1962,7 +2270,7 @@ HakiosMali610UserClient::waitSyncTargetsUnlocked(const uint32_t *handles, const 
 	uint64_t deadline_ns = start_ns + budget_ns;
 	uint32_t last_hw_group = 0u;
 
-	for (;;) {
+	for (uint32_t spin = 0u; ; spin++) {
 		struct panthor_sync_fence fences[PANTHOR_MAX_WAIT_HANDLES];
 		bool ready[PANTHOR_MAX_WAIT_HANDLES];
 		uint32_t fence_count = 0u;
@@ -2045,7 +2353,15 @@ HakiosMali610UserClient::waitSyncTargetsUnlocked(const uint32_t *handles, const 
 			}
 			return kIOReturnTimeout;
 		}
-		delay(25);
+		if (spin < 8u) {
+			delay(25);
+		} else if (spin < 24u) {
+			delay(50);
+		} else if (spin < 48u) {
+			IOSleep(1);
+		} else {
+			IOSleep(2);
+		}
 	}
 }
 
@@ -2322,10 +2638,28 @@ HakiosMali610UserClient::vmBind(struct drm_panthor_vm_bind *req)
 				IOLockUnlock(gPanthorLock);
 				return kIOReturnBadArgument;
 			}
-			/* Default BOs are WC on CPU -> map UNCACHED on non-coherent GPU unless WB. */
+			/*
+			 * Match mainline panthor_mmu.c:1092: respect PanVK's own UNCACHED flag
+			 * and leave GPU-private, WC, imported, and host BOs Mali L2/LSC cached
+			 * (IDX_CACHE = 0x88, PTE_SH_IS). hakios_mali610_queue_submit_tl()
+			 * brackets every CALL with FLUSH_CACHE2(L2=CI, LSC=CI, OTHER=INV)
+			 * before SYNC_ADD64 so all GPU writes reach DRAM cleanly.
+			 * Boot-arg mali_l2=0 restores legacy forced-UNCACHED for A/B debug.
+			 */
+			if (gMaliL2Cache < 0) {
+				int v = 1;
+				PE_parse_boot_argn("mali_l2", &v, sizeof(v));
+				gMaliL2Cache = (v != 0) ? 1 : 0;
+				printf("mali: L2 user-VM caching=%d\n", gMaliL2Cache);
+			}
 			uint32_t mflags = low_flags;
-			if (!b->imported && (b->create_flags & DRM_PANTHOR_BO_WB_MMAP) == 0u) {
+			if (!gMaliL2Cache && !b->imported && (b->create_flags & DRM_PANTHOR_BO_WB_MMAP) == 0u) {
 				mflags |= DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED;
+			}
+			if ((mflags & DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED) != 0u) {
+				__atomic_add_fetch(&gMaliProfVmBindUncached, 1ull, __ATOMIC_RELAXED);
+			} else {
+				__atomic_add_fetch(&gMaliProfVmBindCached, 1ull, __ATOMIC_RELAXED);
 			}
 			op_ret = mapBindingLocked(cvm, b, op.va, op.size, op.bo_offset, mflags);
 			panthor_publish_flush_id();
@@ -2434,6 +2768,8 @@ HakiosMali610UserClient::boCreate(struct drm_panthor_bo_create *req)
 		memset(kva, 0, (size_t)alloc_size);
 		if ((req->flags & DRM_PANTHOR_BO_WB_MMAP) != 0u) {
 			hakios_mali610_flush_dcache(kva, (size_t)alloc_size);
+		} else {
+			__asm__ volatile ("dsb sy" ::: "memory");
 		}
 	}
 
@@ -2813,22 +3149,19 @@ HakiosMali610UserClient::groupSubmit(struct drm_panthor_group_submit *req)
 {
 	if (req->pad != 0u || req->group_handle == 0u ||
 	    req->group_handle > PANTHOR_MAX_CLIENT_GROUPS) {
+		IOLog("mali: submit-fail pid=%d line=%d grp=%u count=%u stride=%u rc=%#x\n", fPid, __LINE__, req->group_handle, req->queue_submits.count, req->queue_submits.stride, (unsigned)(kIOReturnBadArgument));
 		return kIOReturnBadArgument;
 	}
 	if (req->queue_submits.count == 0u) {
 		return kIOReturnSuccess;
 	}
-	/*
-	 * The count is a sanity bound, not a hardware limit. Linux's panthor walks the array
-	 * with drm_array_iterator and never caps it; Mesa's panvk packs one entry per queue per
-	 * job, so a busy frame with three queues and several jobs each reaches the high teens.
-	 * 16 was too tight and rejected those with EINVAL, which PanVK reports as DeviceLost --
-	 * a misleading error for what is really "the driver's array bound was smaller than the
-	 * caller's batch". 64 leaves room for the same pattern at higher queue counts.
-	 */
+	/* PanVK packs multiple subqueues per job. CoreAnimation submits at
+	 * least 85 records in a single frame. Each is copied and checked
+	 * separately, so the batch bound does not size any stack array. */
 	if (req->queue_submits.array == 0ull ||
 	    req->queue_submits.stride < sizeof(struct drm_panthor_queue_submit) ||
-	    req->queue_submits.count > 64u) {
+	    req->queue_submits.count > PANTHOR_MAX_QUEUE_SUBMITS) {
+		IOLog("mali: submit-fail pid=%d line=%d grp=%u count=%u stride=%u rc=%#x\n", fPid, __LINE__, req->group_handle, req->queue_submits.count, req->queue_submits.stride, (unsigned)(kIOReturnBadArgument));
 		return kIOReturnBadArgument;
 	}
 
@@ -2836,20 +3169,25 @@ HakiosMali610UserClient::groupSubmit(struct drm_panthor_group_submit *req)
 	uint32_t hw_group = fGroups[req->group_handle - 1u];
 	IOLockUnlock(gPanthorLock);
 	if (hw_group == 0u) {
+		IOLog("mali: submit-fail pid=%d line=%d grp=%u count=%u stride=%u rc=%#x\n", fPid, __LINE__, req->group_handle, req->queue_submits.count, req->queue_submits.stride, (unsigned)(kIOReturnNotFound));
 		return kIOReturnNotFound;
 	}
 
+	uint64_t sub_start_ns = panthor_now_ns();
 	bool batch_xwaited = false;
+	bool batch_flushed = false;
 	for (uint32_t i = 0; i < req->queue_submits.count; i++) {
 		struct drm_panthor_queue_submit qs;
 		int cerr = panthor_copyin_stride(req->queue_submits.array,
 		    req->queue_submits.stride, i, &qs, sizeof(qs));
 		if (cerr != 0) {
+			IOLog("mali: submit-fail pid=%d line=%d grp=%u count=%u stride=%u rc=%#x\n", fPid, __LINE__, req->group_handle, req->queue_submits.count, req->queue_submits.stride, (unsigned)(cerr == EFAULT ? kIOReturnVMError : kIOReturnBadArgument));
 			return cerr == EFAULT ? kIOReturnVMError : kIOReturnBadArgument;
 		}
 		if (qs.pad != 0u || qs.syncs.count > PANTHOR_MAX_SYNC_OPS ||
 		    (qs.syncs.count != 0u &&
 		    (qs.syncs.array == 0ull || qs.syncs.stride < sizeof(struct drm_panthor_sync_op)))) {
+			IOLog("mali: submit-fail pid=%d line=%d grp=%u count=%u stride=%u rc=%#x\n", fPid, __LINE__, req->group_handle, req->queue_submits.count, req->queue_submits.stride, (unsigned)(kIOReturnBadArgument));
 			return kIOReturnBadArgument;
 		}
 
@@ -2859,6 +3197,7 @@ HakiosMali610UserClient::groupSubmit(struct drm_panthor_group_submit *req)
 			cerr = panthor_copyin_stride(qs.syncs.array, qs.syncs.stride, s,
 			    &sop, sizeof(sop));
 			if (cerr != 0) {
+				IOLog("mali: submit-fail pid=%d line=%d grp=%u count=%u stride=%u rc=%#x\n", fPid, __LINE__, req->group_handle, req->queue_submits.count, req->queue_submits.stride, (unsigned)(cerr == EFAULT ? kIOReturnVMError : kIOReturnBadArgument));
 				return cerr == EFAULT ? kIOReturnVMError : kIOReturnBadArgument;
 			}
 			uint32_t htype = sop.flags & DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_MASK;
@@ -2867,6 +3206,7 @@ HakiosMali610UserClient::groupSubmit(struct drm_panthor_group_submit *req)
 			    htype > DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ ||
 			    (htype == DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ &&
 			    sop.timeline_value != 0ull)) {
+				IOLog("mali: submit-fail pid=%d line=%d grp=%u count=%u stride=%u rc=%#x\n", fPid, __LINE__, req->group_handle, req->queue_submits.count, req->queue_submits.stride, (unsigned)(kIOReturnBadArgument));
 				return kIOReturnBadArgument;
 			}
 			if ((sop.flags & DRM_PANTHOR_SYNC_OP_SIGNAL) == 0u) {
@@ -2885,10 +3225,15 @@ HakiosMali610UserClient::groupSubmit(struct drm_panthor_group_submit *req)
 				}
 				IOLockUnlock(gPanthorLock);
 				if (!skip_wait) {
+					uint64_t sw0 = panthor_now_ns();
 					IOReturn wret = waitSyncTargetsUnlocked(&sop.handle,
 					    htype == DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ ? &pt : NULL,
 					    1u, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, 0x7fffffffffffffffll, NULL);
+					__atomic_add_fetch(&gMaliProfSyncWaits, 1ull, __ATOMIC_RELAXED);
+					__atomic_add_fetch(&gMaliProfSyncWaitUs, (panthor_now_ns() - sw0) / 1000ull, __ATOMIC_RELAXED);
+					batch_flushed = false;
 					if (wret != kIOReturnSuccess) {
+						IOLog("mali: submit-fail pid=%d line=%d grp=%u count=%u stride=%u rc=%#x\n", fPid, __LINE__, req->group_handle, req->queue_submits.count, req->queue_submits.stride, (unsigned)(wret));
 						return wret;
 					}
 				}
@@ -2915,6 +3260,7 @@ HakiosMali610UserClient::groupSubmit(struct drm_panthor_group_submit *req)
 			if (__atomic_load_n(&fClosing, __ATOMIC_ACQUIRE) ||
 			    fGroups[req->group_handle - 1u] != hw_group) {
 				IOLockUnlock(gPanthorLock);
+				IOLog("mali: submit-fail pid=%d line=%d grp=%u count=%u stride=%u rc=%#x\n", fPid, __LINE__, req->group_handle, req->queue_submits.count, req->queue_submits.stride, (unsigned)(kIOReturnNotFound));
 				return kIOReturnNotFound;
 			}
 			submit_vm = findClientVmLocked(fGroupVms[req->group_handle - 1u]);
@@ -2982,6 +3328,9 @@ HakiosMali610UserClient::groupSubmit(struct drm_panthor_group_submit *req)
 				}
 			}
 			uint64_t waited_us = (panthor_now_ns() - t0_ns) / 1000ull;
+			__atomic_add_fetch(&gMaliProfXwaitCnt, 1ull, __ATOMIC_RELAXED);
+			__atomic_add_fetch(&gMaliProfXwaitUs, waited_us, __ATOMIC_RELAXED);
+			batch_flushed = false;
 			for (uint32_t xi = 0u; xi < xcount; xi++) {
 				hakios_mali610_timeline_release(xsnap[xi].tl);
 			}
@@ -3005,6 +3354,7 @@ HakiosMali610UserClient::groupSubmit(struct drm_panthor_group_submit *req)
 				}
 				if (gMaliXwaitStrict != 0u) {
 					/* Fail-closed (Sol R17-8 §5.4): abort submit before enqueuing hardware job. */
+					IOLog("mali: submit-fail pid=%d line=%d grp=%u count=%u stride=%u rc=%#x\n", fPid, __LINE__, req->group_handle, req->queue_submits.count, req->queue_submits.stride, (unsigned)(kIOReturnAborted));
 					return kIOReturnAborted;
 				}
 			}
@@ -3017,6 +3367,7 @@ HakiosMali610UserClient::groupSubmit(struct drm_panthor_group_submit *req)
 				}
 				if (gMaliXwaitStrict != 0u) {
 					/* Fail-closed (Sol R17-8 §5.4): refuse to sample/clear mid-draw surface. */
+					IOLog("mali: submit-fail pid=%d line=%d grp=%u count=%u stride=%u rc=%#x\n", fPid, __LINE__, req->group_handle, req->queue_submits.count, req->queue_submits.stride, (unsigned)(kIOReturnTimeout));
 					return kIOReturnTimeout;
 				}
 				batch_xwaited = true;
@@ -3024,6 +3375,7 @@ HakiosMali610UserClient::groupSubmit(struct drm_panthor_group_submit *req)
 				if (__atomic_load_n(&fClosing, __ATOMIC_ACQUIRE) ||
 				    fGroups[req->group_handle - 1u] != hw_group) {
 					IOLockUnlock(gPanthorLock);
+					IOLog("mali: submit-fail pid=%d line=%d grp=%u count=%u stride=%u rc=%#x\n", fPid, __LINE__, req->group_handle, req->queue_submits.count, req->queue_submits.stride, (unsigned)(kIOReturnNotFound));
 					return kIOReturnNotFound;
 				}
 				submit_vm = findClientVmLocked(fGroupVms[req->group_handle - 1u]);
@@ -3055,27 +3407,39 @@ HakiosMali610UserClient::groupSubmit(struct drm_panthor_group_submit *req)
 			if (panthor_copyin_stride(qs.syncs.array, qs.syncs.stride, s,
 			    &sop, sizeof(sop)) != 0) {
 				IOLockUnlock(gPanthorLock);
+				IOLog("mali: submit-fail pid=%d line=%d grp=%u count=%u stride=%u rc=%#x\n", fPid, __LINE__, req->group_handle, req->queue_submits.count, req->queue_submits.stride, (unsigned)(kIOReturnVMError));
 				return kIOReturnVMError;
 			}
 			if ((sop.flags & DRM_PANTHOR_SYNC_OP_SIGNAL) != 0u &&
 			    syncobjLocked(sop.handle) == NULL) {
 				IOLockUnlock(gPanthorLock);
+				IOLog("mali: submit-fail pid=%d line=%d grp=%u count=%u stride=%u rc=%#x\n", fPid, __LINE__, req->group_handle, req->queue_submits.count, req->queue_submits.stride, (unsigned)(kIOReturnBadArgument));
 				return kIOReturnBadArgument;
 			}
 		}
 
-		/* 3. Flush CPU-cached MiniIOSurface pixels (VM bindings + handles) before enqueuing GPU job. */
-		flushImportedSurfacesPreSubmitLocked(submit_vm);
+		/* 3. Flush CPU-cached MiniIOSurface pixels once per batch (or after any wait) before enqueuing GPU job. */
+		if (!batch_flushed && qs.stream_size != 0u) {
+			uint64_t pf0 = panthor_now_ns();
+			flushImportedSurfacesPreSubmitLocked(submit_vm);
+			__atomic_add_fetch(&gMaliProfPreflushCalls, 1ull, __ATOMIC_RELAXED);
+			__atomic_add_fetch(&gMaliProfPreflushUs, (panthor_now_ns() - pf0) / 1000ull, __ATOMIC_RELAXED);
+			batch_flushed = true;
+		}
 
 		uint64_t gpu_seq = 0ull;
 		struct mali_fence_timeline *submit_tl = NULL;
+		uint64_t hs0 = panthor_now_ns();
 		int serr = hakios_mali610_queue_submit_tl(hw_group, qs.queue_index,
 		    qs.stream_addr, qs.stream_size, qs.latest_flush, &gpu_seq, &submit_tl);
+		__atomic_add_fetch(&gMaliProfHwSubUs, (panthor_now_ns() - hs0) / 1000ull, __ATOMIC_RELAXED);
 		if (serr != 0) {
 			IOLockUnlock(gPanthorLock);
+			IOLog("mali: submit-hw pid=%d idx=%u q=%u bytes=%u errno=%d\n", fPid, i, qs.queue_index, qs.stream_size, serr);
 			if (submit_tl != NULL) {
 				hakios_mali610_timeline_release(submit_tl);
 			}
+			IOLog("mali: submit-fail pid=%d line=%d grp=%u count=%u stride=%u rc=%#x\n", fPid, __LINE__, req->group_handle, req->queue_submits.count, req->queue_submits.stride, (unsigned)(panthor_errno_to_ior(serr)));
 			return panthor_errno_to_ior(serr);
 		}
 		struct mali_fence_timeline *deferred_tls[64];
@@ -3127,6 +3491,19 @@ HakiosMali610UserClient::groupSubmit(struct drm_panthor_group_submit *req)
 		for (uint32_t d = 0; d < deferred_tl_count; d++) {
 			hakios_mali610_timeline_release(deferred_tls[d]);
 		}
+	}
+	uint64_t sub_us = (panthor_now_ns() - sub_start_ns) / 1000ull;
+	__atomic_add_fetch(&gMaliProfSubBatches, 1ull, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&gMaliProfSubRecs, (uint64_t)req->queue_submits.count, __ATOMIC_RELAXED);
+	__atomic_store_n(&gMaliProfSubLastCnt, (uint64_t)req->queue_submits.count, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&gMaliProfSubTotUs, sub_us, __ATOMIC_RELAXED);
+	__atomic_store_n(&gMaliProfSubLastUs, sub_us, __ATOMIC_RELAXED);
+	if (req->queue_submits.count > 64u) {
+		static uint32_t large_batches;
+		uint32_t n = __atomic_add_fetch(&large_batches, 1u, __ATOMIC_RELAXED);
+		if (n <= 8u || (n & 255u) == 0u)
+			IOLog("mali: large-submit pid=%d grp=%u count=%u total=%u\n",
+			    fPid, hw_group, req->queue_submits.count, n);
 	}
 	return kIOReturnSuccess;
 }

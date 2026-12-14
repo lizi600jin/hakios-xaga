@@ -38,6 +38,10 @@
 #include <vm/vm_kern.h>
 
 #include "hakios.mt6895_vcp_core.h"
+#include "vdec_vectors_720p.h"
+#include "vdec_vectors_hevc_320.h"
+#include "vdec_vectors_1080p.h"
+#include "vdec_vectors_hevc_720p_hdr10.h"
 
 SYSCTL_DECL(_kern_hakios);
 
@@ -52,13 +56,23 @@ extern void delay(int usec);
 #define VCP_WIMG_IO             0x7u    /* VM_WIMG_IO = COHERENT | NOT_CACHEABLE | GUARDED */
 
 #define VCP_DEV_NAME            "hakios-vcp"
-/* 0x90200000..0x90223fff (144 KiB = 64 KiB PGD + 16 KiB L2 + 48 KiB pad/16K align + 16 KiB scratch) */
+/* 0x90200000..0x90233fff (208 KiB = 64 KiB PGD + 128 KiB L2 + 16 KiB scratch) */
 #define VCP_LOW_POOL_PA         0x90200000ull
 #define VCP_LOW_POOL_PGD_OFF    0x00000u   /* 64 KiB, 64 KiB aligned */
-#define VCP_LOW_POOL_L2_OFF     0x10000u   /* 16 KiB (16 x 1 KiB L2 tables) */
-#define VCP_LOW_POOL_SCR_OFF    0x20000u   /* 16 KiB (4 KiB scratch, 16 KiB aligned) */
-#define VCP_LOW_POOL_BYTES      0x24000u   /* multiple of 16 KiB PAGE_SIZE */
+#define VCP_LOW_POOL_L2_OFF     0x10000u   /* 128 KiB (up to 128 x 1 KiB L2 tables) */
+#define VCP_LOW_POOL_SCR_OFF    0x30000u   /* 16 KiB (4 KiB scratch, 16 KiB aligned) */
+#define VCP_LOW_POOL_BYTES      0x34000u   /* multiple of 16 KiB PAGE_SIZE */
 #define VCP_TOTAL_4K_PAGES      0x304u     /* 772 x 4 KiB pages across 8 regions */
+
+_Static_assert(VCP_LOW_POOL_L2_OFF + VCP_MAX_L2_TABLES * VCP_L2_BYTES <= VCP_LOW_POOL_SCR_OFF,
+    "VCP L2 tables overlap scratch");
+_Static_assert((VCP_TOTAL_4K_PAGES + VCP_L2_ENTRIES - 1u) / VCP_L2_ENTRIES +
+    (VCP_D8_WORK_PAGES + VCP_L2_ENTRIES - 1u) / VCP_L2_ENTRIES +
+    (VCP_D1_UBE_PAGES + VCP_L2_ENTRIES - 1u) / VCP_L2_ENTRIES + 1u <= VCP_MAX_L2_TABLES,
+    "VCP L2 pool too small for d7, d8, UBE and IDR");
+_Static_assert(VCP_D1_UBE_IOVA + VCP_D1_UBE_SPAN <= 0x32c00000ull, "UBE outside d1");
+_Static_assert(VCP_DOM8_BS_IOVA + VCP_PAGE_4K <= VCP_DOM8_IOVA_END,
+    "VCP bitstream page outside d8");
 
 struct vcp_mmio_win {
 	uint64_t phys;
@@ -75,28 +89,177 @@ static int gVcpMajor = -1;
 static char gVcpStatusBuf[1024] = "state=OFF unprobed";
 static char gVcpReplyBuf[1024] = "state=OFF unprobed";
 static bool gVcpReplyCustom;
+static const uint8_t *gVcpBinPtr;
+static size_t gVcpBinLen;
 static uint32_t gVcpGicdIsen13, gVcpGicdIgrp13, gVcpGicdIgrpmod13;
 static bool gVcpGicdValid;
 
 /* Persistent single-page/block IO mappings created lazily on demand */
 static struct vcp_mmio_win gWinTopck = { VCP_TOPCKGEN_BASE, 0, 0x4000u };
 static struct vcp_mmio_win gWinInfracfg = { VCP_INFRACFG_BASE, 0, 0x4000u };
+static struct vcp_mmio_win gWinCoreBase = { 0x16000000ull, 0, 0x4000u };
+static struct vcp_mmio_win gWinCoreMisc = { 0x16025000ull, 0, 0x4000u };
+static struct vcp_mmio_win gWinCoreVld = { 0x16020000ull, 0, 0x4000u };
+static struct vcp_mmio_win gWinCoreMc  = { 0x16021000ull, 0, 0x4000u };
+static struct vcp_mmio_win gWinCoreAvc = { 0x16022000ull, 0, 0x4000u };
+static struct vcp_mmio_win gWinCorePp  = { 0x16024000ull, 0, 0x4000u };
+static struct vcp_mmio_win gWinSmiSys  = { 0x1e80b000ull, 0, 0x4000u };
+static struct vcp_mmio_win gWinSmiSub2 = { 0x1e80c000ull, 0, 0x4000u };
+static struct vcp_mmio_win gWinLatMisc = { VCP_LAT_MISC_BASE, 0, 0x4000u };
 static struct vcp_mmio_win gWinVde0Cg = { VCP_VDE0_CG_BASE, 0, 0x4000u };
 static struct vcp_mmio_win gWinVde1Cg = { VCP_VDE1_CG_BASE, 0, 0x4000u };
 static struct vcp_mmio_win gWinSpm = { VCP_SPM_BASE, 0, 0x4000u };
 static struct vcp_mmio_win gWinMminfra = { VCP_MMINFRA_CFG_BASE, 0, 0x4000u };
+static uint32_t gDispPtWhenMdpActive = 0u, gMdpPtWhenActive = 0u;
+static bool gDispPtSampledActive = false;
+static uint32_t gLarb4Nsc[12], gLarb5Nsc[8];
+static bool gLarbSampledActive = false;
 static struct vcp_mmio_win gWinMdpMmu = { VCP_MDP_IOMMU_BASE, 0, 0x4000u };
+static struct vcp_mmio_win gWinDispMmu = { VCP_DISP_IOMMU_BASE, 0, 0x4000u };
+static struct vcp_mmio_win gWinLarb4 = { 0x1602e000ull, 0, 0x4000u };
+static struct vcp_mmio_win gWinLarb5 = { 0x1600d000ull, 0, 0x4000u };
 static struct vcp_mmio_win gWinVcpCfg = { VCP_CFGREG_BASE, 0, 0x4000u };
 static struct vcp_mmio_win gWinVcpCore0 = { VCP_CORE0_BASE, 0, 0x4000u };
 static struct vcp_mmio_win gWinMbox0 = { VCP_MBOX0_BASE, 0, 0x4000u };
 static struct vcp_mmio_win gWinMbox1 = { VCP_MBOX1_BASE, 0, 0x4000u };
 static struct vcp_mmio_win gWinMbox3 = { VCP_MBOX3_BASE, 0, 0x4000u };
+static struct vcp_mmio_win gWinVcpSramPmsg = { 0x1ea1f000ull, 0, 0x4000u };
+static struct vcp_mmio_win gWinVcpSramLog = { 0x1ea23000ull, 0, 0x4000u };
 static uint8_t gVcpQcapBuf[VCP_QCAP_QUERY9_BYTES];
-#define VCP_D8_WORK_PAGES 256u /* 1 MiB MDP domain8 arena (1 L2 table) */
+_Static_assert(VCP_DOM0_BS_IOVA >= 0x1000ull && VCP_DOM0_BS_IOVA + VCP_IDR_SPAN + VCP_PAGE_4K <= VCP_D1_UBE_IOVA &&
+    (VCP_DOM0_BS_IOVA & 0xfffffull) == 0 && VCP_IDR_SPAN + VCP_PAGE_4K <= 0x100000u,
+    "d0 AU range must fit a single unreserved L2 below d1");
+_Static_assert(VCP_IDR_IOVA + VCP_IDR_SPAN <= VCP_DOM8_IOVA_END, "IDR outside d8");
+static vm_offset_t gIdrKva;
+static uint64_t gIdrPas[VCP_IDR_MAX_PAGES];
+/* One Annex B IDR, 64x64 quadrants, using kVcpH264SpsPps64; no SEI. */
+static const uint8_t kVcpH264Idr64[] = {
+	0x00u, 0x00u, 0x00u, 0x01u, 0x65u, 0x88u, 0x84u, 0x0au,
+	0xf1u, 0x18u, 0xa0u, 0x00u, 0x24u, 0x03u, 0x1cu, 0x00u,
+	0x04u, 0x3au, 0xe3u, 0x80u, 0x00u, 0x97u, 0xc4u, 0x9cu,
+	0x46u, 0x28u, 0x00u, 0x09u, 0x63u, 0x47u, 0x00u, 0x01u,
+	0x0du, 0xd8u, 0xe0u, 0x00u, 0x2bu, 0x2bu, 0x27u, 0x5du,
+	0x74u, 0xf5u, 0xcdu, 0x8au, 0x00u, 0x02u, 0x36u, 0x31u,
+	0xc0u, 0x00u, 0x50u, 0x1au, 0x38u, 0x00u, 0x09u, 0xbcu,
+	0xdau, 0xccu, 0xe2u, 0x80u, 0x00u, 0x96u, 0x94u, 0x70u,
+	0x00u, 0x10u, 0xebu, 0x8eu, 0x00u, 0x02u, 0x5fu, 0x16u,
+	0xb5u, 0xd7u, 0x4fu, 0x5eu,
+};
+_Static_assert(sizeof(kVcpH264Idr64) == VCP_IDR_BYTES, "wrong IDR length");
+static const uint8_t kVcpMulti320Au0[301] = {
+	0x00u,0x00u,0x00u,0x01u,0x67u,0x42u,0xc0u,0x1eu,0xd9u,0x01u,0x41u,0x9fu,0x9eu,0x10u,0x00u,0x00u,
+	0x03u,0x00u,0x10u,0x00u,0x00u,0x03u,0x03u,0x20u,0xf1u,0x62u,0xe4u,0x80u,0x00u,0x00u,0x00u,0x01u,
+	0x68u,0xcbu,0x82u,0x4bu,0x20u,0x00u,0x00u,0x00u,0x01u,0x65u,0x88u,0x84u,0x3fu,0x11u,0x8au,0x00u,
+	0x02u,0x1bu,0xf1u,0xc0u,0x00u,0x40u,0x5eu,0x38u,0x00u,0x08u,0x0bu,0x44u,0x7eu,0x93u,0x93u,0x93u,
+	0x93u,0x93u,0x93u,0x93u,0x93u,0x93u,0x14u,0x00u,0x04u,0x0du,0xa4u,0xe4u,0xe4u,0xe4u,0xe4u,0xe4u,
+	0xe4u,0xe4u,0xe4u,0xe6u,0xfdu,0x5fu,0xffu,0xfcu,0x60u,0x87u,0x81u,0xc0u,0x00u,0xa0u,0x00u,0x08u,
+	0x01u,0x80u,0x53u,0x2du,0xf7u,0xffu,0xf8u,0xf0u,0xc8u,0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,
+	0xebu,0xaeu,0xbau,0xebu,0xaeu,0xb2u,0xf7u,0xdfu,0x59u,0xfau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,
+	0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,
+	0xaeu,0xbau,0xebu,0xaeu,0xbfu,0xc3u,0xfeu,0x21u,0x04u,0x3cu,0x1cu,0x00u,0x0au,0x80u,0x00u,0x80u,
+	0x11u,0x1bu,0xefu,0xfcu,0x3eu,0x3fu,0x91u,0x75u,0xd7u,0x5du,0x75u,0xd7u,0x5du,0x75u,0xd7u,0x5du,
+	0x75u,0xffu,0xf1u,0xfeu,0x08u,0x20u,0x72u,0x01u,0x84u,0x65u,0xf7u,0xdfu,0x7du,0xf7u,0xdfu,0x7du,
+	0xf7u,0xe1u,0xfcu,0x00u,0x20u,0x1cu,0x10u,0x45u,0x00u,0x02u,0x9eu,0xfbu,0xefu,0xbeu,0xfbu,0xefu,
+	0xbeu,0xfau,0xddu,0xf7u,0xdfu,0x7du,0xf7u,0xdfu,0x7du,0xf5u,0xbbu,0xefu,0xbeu,0xfbu,0xefu,0xbeu,
+	0xfbu,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,
+	0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,
+	0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,
+	0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,
+	0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xebu,0xaeu,0xbau,0xf0u
+};
+static const uint8_t kVcpMulti320Au1[347] = {
+	0x00u,0x00u,0x00u,0x01u,0x41u,0x9au,0x39u,0xfeu,0xa3u,0x80u,0x01u,0x08u,0xe0u,0x00u,0x4fu,0x13u,
+	0xe2u,0x7cu,0x4fu,0x89u,0xf1u,0x3eu,0x27u,0xc4u,0xf8u,0x9fu,0x13u,0xfdu,0x47u,0x00u,0x02u,0x51u,
+	0xc0u,0x00u,0x9eu,0x27u,0xc4u,0xf8u,0x9fu,0x13u,0xe2u,0x7cu,0x4fu,0x89u,0xf1u,0x3eu,0x27u,0xcfu,
+	0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,
+	0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,
+	0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,
+	0xfcu,0xfeu,0x7fu,0x37u,0xffu,0xe3u,0x82u,0x0fu,0x14u,0x00u,0x04u,0x0eu,0xb1u,0x1eu,0x23u,0xcdu,
+	0xffu,0x88u,0x7cu,0x93u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,
+	0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xebu,0x11u,0xe2u,0x3cu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,
+	0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0xf5u,0x1cu,0x00u,0x09u,0x47u,0x00u,0x02u,0x78u,0x8fu,0x11u,
+	0xe2u,0x3cu,0x47u,0x88u,0xf3u,0x43u,0xf1u,0xffu,0x24u,0xfeu,0x7fu,0x34u,0x3fu,0xf0u,0x0eu,0x08u,
+	0x30u,0x3cu,0x19u,0x99u,0x7fu,0x51u,0xc0u,0x00u,0x94u,0x70u,0x00u,0x27u,0x88u,0xf1u,0x1eu,0x23u,
+	0xc4u,0x78u,0x8fu,0x11u,0xe2u,0x3cu,0x47u,0x88u,0xf3u,0xefu,0x11u,0xe2u,0x3cu,0x47u,0x88u,0xf1u,
+	0x1eu,0x6fu,0xfeu,0x18u,0x04u,0x91u,0x1eu,0x23u,0xcdu,0xffu,0x8fu,0xe4u,0x9fu,0x78u,0x8fu,0x11u,
+	0xe2u,0x3cu,0x47u,0x88u,0xf1u,0x1eu,0x23u,0xc4u,0x78u,0x8fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,
+	0xfcu,0xfeu,0x7fu,0x3fu,0x88u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,
+	0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,
+	0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,
+	0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,
+	0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,
+	0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,
+	0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu
+};
+static const uint8_t kVcpMulti320Au2[545] = {
+	0x00u,0x00u,0x00u,0x01u,0x41u,0x9au,0x54u,0x7fu,0xd4u,0x70u,0x00u,0x10u,0x06u,0x8eu,0x00u,0x02u,
+	0x00u,0xf8u,0xdfu,0xd8u,0xdfu,0x58u,0xdfu,0xd8u,0xdfu,0x58u,0xdfu,0xd8u,0xdfu,0x58u,0xdfu,0xd8u,
+	0xdfu,0x58u,0xdfu,0xdfu,0xa8u,0xe0u,0x00u,0x20u,0x0du,0x1cu,0x00u,0x04u,0x01u,0xf1u,0xbfu,0xb1u,
+	0xbeu,0xb1u,0xbfu,0xb1u,0xbeu,0xb1u,0xbfu,0xb1u,0xbeu,0xb1u,0xbfu,0xb1u,0xbeu,0xb1u,0xbfu,0xb1u,
+	0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,
+	0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,
+	0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,
+	0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,
+	0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,
+	0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,
+	0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,
+	0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,
+	0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,
+	0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb1u,0x7eu,0xb1u,0x7fu,0xb3u,
+	0x7fu,0xc7u,0xf8u,0x24u,0x81u,0xe0u,0xccu,0xcbu,0xfdu,0x8cu,0xf5u,0x8cu,0xfdu,0x8cu,0xf5u,0x8cu,
+	0xfdu,0x8cu,0xf5u,0x8cu,0xfdu,0x8cu,0xf5u,0x8cu,0xfdu,0x8cu,0xf5u,0x98u,0x3fu,0x80u,0x04u,0x03u,
+	0x86u,0x60u,0x70u,0x81u,0x41u,0x0cu,0xbbu,0x7du,0xdfu,0xb1u,0x9eu,0xb1u,0x9fu,0xb3u,0x7fu,0xc4u,
+	0x3fu,0x04u,0x90u,0x3cu,0x1au,0xb2u,0xfdu,0x63u,0x32u,0xe7u,0x63u,0x3du,0x63u,0x3fu,0x63u,0x3du,
+	0x63u,0x3fu,0x63u,0x3du,0x62u,0xf5u,0xacu,0x67u,0xecu,0x67u,0xacu,0x67u,0xecu,0x67u,0xacu,0x67u,
+	0xecu,0x67u,0xacu,0x67u,0xecu,0x67u,0xacu,0x67u,0xecu,0x5eu,0xb5u,0x8cu,0xfdu,0x8cu,0xf5u,0x8bu,
+	0xc5u,0x7du,0x8bu,0xf5u,0x8bu,0xfdu,0x8bu,0xf5u,0x8bu,0xfdu,0x8bu,0xf5u,0x8bu,0xfdu,0x8bu,0xfdu,
+	0x8bu,0xf5u,0x8bu,0xfdu,0x8bu,0xf5u,0x8bu,0xfdu,0x8bu,0xf5u,0x8bu,0xfdu,0x8bu,0xf5u,0x8bu,0xfdu,
+	0x8bu,0xf5u,0x8bu,0xfdu,0x8bu,0xf5u,0x8bu,0xfdu,0x8bu,0xf5u,0x8bu,0xfdu,0x8bu,0xf5u,0x8bu,0xfdu,
+	0x8bu,0xf5u,0x8bu,0xfdu,0x8bu,0xf5u,0x8bu,0xf5u,0x8bu,0xfdu,0x8bu,0xf5u,0x8bu,0xfdu,0x8bu,0xf5u,
+	0x8bu,0xfdu,0x8bu,0xf5u,0x8bu,0xfdu,0x8bu,0xf5u,0x8bu,0xfdu,0x98u,0x3fu,0x88u,0x04u,0x03u,0x82u,
+	0x48u,0x1cu,0x10u,0x27u,0x32u,0xfdu,0x63u,0x3fu,0x63u,0x3du,0x62u,0xffu,0x62u,0xfdu,0x62u,0xffu,
+	0x62u,0xfdu,0x62u,0xffu,0x62u,0xfdu,0x62u,0xffu,0x62u,0xffu,0x62u,0xfdu,0x62u,0xffu,0x62u,0xfdu,
+	0x62u,0xffu,0x62u,0xfdu,0x62u,0xffu,0x62u,0xfdu,0x62u,0xffu,0x62u,0xfdu,0x62u,0xf5u,0xecu,0x67u,
+	0xacu,0x67u,0xecu,0x5fu,0xacu,0x5fu,0xecu,0x5fu,0xacu,0x5fu,0xecu,0x5fu,0xacu,0x5fu,0xecu,0x5fu,
+	0xacu,0x5fu,0xacu,0x5fu,0xecu,0x5fu,0xacu,0x5fu,0xecu,0x5fu,0xacu,0x5fu,0xecu,0x5fu,0xacu,0x5fu,
+	0xecu,0x5fu,0xacu,0x5fu,0xecu,0x5fu,0xacu,0x5fu,0xecu,0x5fu,0xacu,0x5fu,0xecu,0x5fu,0xacu,0x5fu,
+	0xecu,0x5fu,0xacu,0x5fu,0xecu,0x5fu,0xacu,0x5fu,0xecu,0x5fu,0xecu,0x5fu,0xacu,0x5fu,0xecu,0x5fu,
+	0xacu,0x5fu,0xecu,0x5fu,0xacu,0x5fu,0xecu,0x5fu,0xacu,0x5fu,0xecu,0x5fu,0xacu,0x5fu,0xecu,0x5fu,
+	0xacu,0x5fu,0xecu,0x5fu,0xacu,0x5fu,0xecu,0x5fu,0xacu,0x5fu,0xecu,0x5fu,0xacu,0x5fu,0xecu,0x5fu,
+	0xacu
+};
+static const uint8_t kVcpMulti320Au3[340] = {
+	0x00u,0x00u,0x00u,0x01u,0x41u,0x9au,0x63u,0xfeu,0xa3u,0x80u,0x01u,0x08u,0xe0u,0x00u,0x4fu,0x13u,
+	0xe2u,0x7cu,0x4fu,0x89u,0xf1u,0x3eu,0x27u,0xc4u,0xf8u,0x9fu,0x13u,0xfeu,0xa3u,0x80u,0x01u,0x08u,
+	0xe0u,0x00u,0x4fu,0x13u,0xe2u,0x7cu,0x4fu,0x89u,0xf1u,0x3eu,0x27u,0xc4u,0xf8u,0x9fu,0x13u,0xe7u,
+	0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,
+	0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,
+	0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,
+	0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,
+	0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,
+	0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xfeu,0xa3u,0x80u,0x01u,0x28u,0xe0u,0x00u,
+	0x4fu,0x11u,0xe2u,0x3cu,0x47u,0x88u,0xf1u,0x1eu,0x23u,0xc4u,0x78u,0x8fu,0x11u,0xe6u,0x0fu,0xe0u,
+	0x01u,0x00u,0xe0u,0x82u,0x28u,0x00u,0x7eu,0x23u,0xc4u,0x78u,0x8fu,0x11u,0xe2u,0x3cu,0x47u,0x88u,
+	0xf1u,0x1eu,0x23u,0xcfu,0xacu,0x47u,0x88u,0xf1u,0x1eu,0x23u,0xc4u,0x78u,0x8fu,0x11u,0xe2u,0x3cu,
+	0x47u,0x9fu,0x78u,0x8fu,0x11u,0xe2u,0x3cu,0x47u,0x88u,0xf1u,0x1eu,0x23u,0xc4u,0x78u,0x8fu,0x3fu,
+	0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xbfu,0xffu,
+	0x84u,0x10u,0xe2u,0x80u,0x00u,0x80u,0x97u,0x88u,0xf1u,0x1eu,0x6fu,0xf1u,0xf0u,0xe4u,0x9fu,0xcfu,
+	0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,
+	0x9fu,0xcfu,0xacu,0x47u,0x9fu,0x59u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,
+	0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,
+	0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9bu,0xe1u,
+	0xfcu,0x39u,0x22u,0x3cu,0x47u,0x9bu,0xe1u,0x8fu,0xf9u,0x27u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,
+	0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0xfeu,0x7fu,0x3fu,0x9fu,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu,0x47u,
+	0x9fu,0xcfu,0xe7u,0xf0u
+};
+static vm_offset_t gUbeKva;
+static uint64_t gUbePas[VCP_D1_UBE_PAGES];
 static vm_offset_t gD8WorkKva;
 static uint64_t gD8WorkPagePas[VCP_D8_WORK_PAGES];
-static vm_offset_t gD0BsKva; /* 16 KiB kernel page holding 36B H.264 64x64 Baseline SPS+PPS */
+static uint32_t gD8Probe[6];
+static vm_offset_t gD0BsKva; /* 32 KiB (8x4K) kernel buffer holding SPS/AU0 bitstream */
 static uint64_t gD0BsPa;
+static uint64_t gD0BsPas[VCP_IDR_MAX_BS_PAGES];
 /* Verified ffmpeg libx264 64x64 yuv420p Baseline L3.0 Annex-B SPS (27B) + PPS (9B) = 36B */
 static const uint8_t kVcpH264SpsPps64[36] = {
 	0x00u, 0x00u, 0x00u, 0x01u, 0x67u, 0x42u, 0xc0u, 0x1eu,
@@ -104,6 +267,42 @@ static const uint8_t kVcpH264SpsPps64[36] = {
 	0x00u, 0x04u, 0x00u, 0x00u, 0x03u, 0x00u, 0xc8u, 0x3cu,
 	0x58u, 0xb9u, 0x20u, 0x00u, 0x00u, 0x00u, 0x01u, 0x68u,
 	0xcbu, 0x83u, 0xcbu, 0x20u,
+};
+
+/* DISP only: short baseline IDR plus filler, preserving the AU length. */
+static const uint8_t kVcpDispSlice[] = {0x0,0x0,0x0,0x1,0x65,0x88,0x84,0xa,0xf2,0x62,0x80,0x32,0x72,0x72,0x75,0xd7,0x5d,0x75,0xd7,0x5d,0x75,0xd7,0x5d,0x78,0x0,0x0,0x0,0x1,0xc,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x80};
+_Static_assert(sizeof(kVcpH264SpsPps64) + sizeof(kVcpDispSlice) == VCP_DISP_AU_BYTES &&
+    VCP_DISP_AU_BYTES <= VCP_PAGE_4K, "invalid DISP fixture");
+_Static_assert(sizeof(kVcpH264SpsPps64) + sizeof(kVcpH264Idr64) == VCP_AU_BYTES &&
+    VCP_AU_BYTES <= VCP_PAGE_4K, "invalid single-AU fixture");
+
+static const uint8_t kVcpMultiAu0[90] = {
+	0x00u,0x00u,0x00u,0x01u,0x67u,0x42u,0xc0u,0x1eu,0xd9u,0x04u,0x26u,0x84u,0x00u,0x00u,0x03u,0x00u,
+	0x04u,0x00u,0x00u,0x03u,0x00u,0xc8u,0x3cu,0x58u,0xb9u,0x20u,0x00u,0x00u,0x00u,0x01u,0x68u,0xcbu,
+	0x8cu,0xb2u,0x00u,0x00u,0x00u,0x01u,0x65u,0x88u,0x84u,0x3fu,0x11u,0x8au,0x00u,0x02u,0x24u,0xd1u,
+	0xc0u,0x00u,0x40u,0xa6u,0x38u,0x00u,0x08u,0x13u,0x49u,0x8au,0x00u,0x02u,0x4bu,0xf2u,0x62u,0x80u,
+	0x00u,0x82u,0x44u,0x9du,0x62u,0x80u,0x00u,0x92u,0xfdu,0x75u,0xd7u,0x58u,0xa0u,0x00u,0x21u,0x69u,
+	0x7du,0xe2u,0x80u,0x00u,0x82u,0x45u,0xf5u,0xd7u,0x5du,0x78u
+};
+static const uint8_t kVcpMultiAu1[63] = {
+	0x00u,0x00u,0x00u,0x01u,0x41u,0x9au,0x39u,0xf5u,0x01u,0x01u,0xa8u,0xe0u,0x00u,0x62u,0x38u,0x00u,
+	0x19u,0xc4u,0xffu,0x51u,0xc0u,0x00u,0xc4u,0x70u,0x00u,0x33u,0x89u,0xf3u,0xf9u,0xa2u,0x1fu,0xffu,
+	0x87u,0xa2u,0x80u,0x00u,0x82u,0x67u,0xcfu,0xe7u,0xfeu,0xa3u,0x80u,0x01u,0x88u,0xe0u,0x00u,0x67u,
+	0x11u,0xfdu,0x47u,0x00u,0x03u,0x11u,0xc0u,0x00u,0xceu,0x23u,0xcfu,0xe7u,0xf3u,0xf9u,0xfcu
+};
+static const uint8_t kVcpMultiAu2[70] = {
+	0x00u,0x00u,0x00u,0x01u,0x41u,0x9au,0x54u,0x7fu,0xd4u,0x70u,0x00u,0x10u,0x12u,0x8eu,0x00u,0x02u,
+	0x02u,0x78u,0xdfu,0xd9u,0xb0u,0xffu,0xfcu,0x3du,0x14u,0x00u,0x08u,0x7cu,0x4eu,0xb1u,0x7fu,0xb3u,
+	0xf9u,0xf5u,0x9fu,0xcdu,0x1fu,0xffu,0xe1u,0xe8u,0xa0u,0x00u,0x20u,0x05u,0xf1u,0x1au,0xc4u,0x62u,
+	0x80u,0x00u,0x88u,0x36u,0x27u,0x14u,0x00u,0x04u,0x00u,0xf3u,0xebu,0x3fu,0x9au,0x21u,0xffu,0xf8u,
+	0x7au,0x28u,0x00u,0x11u,0xf9u,0xfcu
+};
+static const uint8_t kVcpMultiAu3[65] = {
+	0x00u,0x00u,0x00u,0x01u,0x41u,0x9au,0x63u,0xfeu,0xa3u,0x80u,0x01u,0x68u,0xe0u,0x00u,0x67u,0x13u,
+	0xe6u,0xc3u,0xffu,0xf0u,0xf4u,0x50u,0x00u,0x21u,0xf1u,0x3au,0xcfu,0xe7u,0xf3u,0xebu,0x3fu,0xfau,
+	0x8eu,0x00u,0x06u,0x23u,0x80u,0x01u,0x9cu,0x46u,0xb3u,0x0cu,0x3fu,0xffu,0x0fu,0x45u,0x00u,0x02u,
+	0x1fu,0x11u,0xacu,0xfau,0xcfu,0xe7u,0xd6u,0x68u,0x87u,0xffu,0xe1u,0xe8u,0xa0u,0x00u,0x20u,0x2du,
+	0xf0u
 };
 
 /* Borrowed low-4GiB pool + backup + 8-region pinned high-RAM backing */
@@ -154,12 +353,19 @@ static volatile uint32_t *
 vcp_resolve_mmio(uint64_t phys)
 {
 	struct vcp_mmio_win *wins[] = {
-		&gWinTopck, &gWinInfracfg, &gWinVde0Cg, &gWinVde1Cg,
-		&gWinSpm, &gWinMminfra, &gWinMdpMmu,
-		&gWinVcpCfg, &gWinVcpCore0, &gWinMbox0, &gWinMbox1, &gWinMbox3,
+		&gWinCoreBase, &gWinCoreMisc, &gWinCoreVld, &gWinCoreMc, &gWinCoreAvc, &gWinCorePp, &gWinSmiSys, &gWinSmiSub2, &gWinLatMisc, &gWinTopck, &gWinInfracfg, &gWinVde0Cg, &gWinVde1Cg,
+		&gWinSpm, &gWinMminfra, &gWinMdpMmu, &gWinDispMmu, &gWinLarb4, &gWinLarb5,
+		&gWinVcpCfg, &gWinVcpCore0, &gWinMbox0, &gWinMbox1, &gWinMbox3, &gWinVcpSramPmsg, &gWinVcpSramLog,
 	};
 	for (unsigned i = 0; i < sizeof(wins) / sizeof(wins[0]); i++) {
 		struct vcp_mmio_win *w = wins[i];
+		if ((w == &gWinDispMmu || w == &gWinLarb4 || w == &gWinLarb5 || w == &gWinCoreMc || w == &gWinCoreAvc || w == &gWinCorePp || w == &gWinSmiSys || w == &gWinSmiSub2) && !gVcpCtx.enable_disp_iommu) continue;
+		if (w == &gWinCoreBase && phys != VCP_CORE_UFO_CTRL && phys != VCP_VDEC_BASE_REG) continue;
+		if (w == &gWinCoreVld && phys != VCP_CORE_VLD_RESET && !gVcpCtx.enable_disp_iommu) continue;
+		if (w == &gWinCoreMisc && phys != VCP_CORE_BREAK_REQ && phys != VCP_CORE_BREAK_STA && phys != 0x160250a4ull) continue;
+		if (w == &gWinLatMisc && phys != VCP_LAT_BREAK_REQ && phys != VCP_LAT_BREAK_STA && phys != 0x160100a4ull &&
+		    !(gVcpCtx.enable_disp_iommu && phys >= 0x16010800ull && phys < 0x16010900ull))
+			continue;
 		uint64_t aligned = w->phys & ~(uint64_t)(PAGE_SIZE - 1u);
 		if (phys >= w->phys && phys + 4ull <= w->phys + 0x1000ull &&
 		    phys + 4ull <= aligned + w->size) {
@@ -174,6 +380,7 @@ vcp_resolve_mmio(uint64_t phys)
 static uint32_t
 xnu_vcp_mmio_rd(__unused void *ctx, uint64_t phys)
 {
+	if (phys == VCP_CORE_UFO_CTRL && !vcp_map_win(&gWinCoreVld)) return 0xffffffffu;
 	volatile uint32_t *p = vcp_resolve_mmio(phys);
 	if (p == NULL) {
 		printf("vcp: BUG/refused mmio_rd %#llx\n", (unsigned long long)phys);
@@ -181,6 +388,26 @@ xnu_vcp_mmio_rd(__unused void *ctx, uint64_t phys)
 	}
 	uint32_t v = *p;
 	__asm__ volatile ("dsb sy" ::: "memory");
+	if (phys == VCP_MDP_IOMMU_BASE + MDP_MMU_PT_BASE && v != 0u && !gDispPtSampledActive) {
+		vm_offset_t dkva = ml_io_map_unmappable((vm_offset_t)0x1e802000ull, 0x1000u, VCP_WIMG_IO);
+		if (dkva != 0) {
+			gDispPtWhenMdpActive = *(const volatile uint32_t *)dkva;
+			__asm__ volatile ("dsb sy" ::: "memory");
+			gMdpPtWhenActive = v;
+			gDispPtSampledActive = true;
+		}
+	}
+	if (phys == VCP_VDE1_CG_BASE + VCP_VDE_CG_LARB_SET_OFF && v != 0u && !gLarbSampledActive) {
+		vm_offset_t k4 = ml_io_map_unmappable((vm_offset_t)0x1602e000ull, 0x1000u, VCP_WIMG_IO);
+		vm_offset_t k5 = ml_io_map_unmappable((vm_offset_t)0x1600d000ull, 0x1000u, VCP_WIMG_IO);
+		if (k4 != 0 && k5 != 0) {
+			const volatile uint32_t *l4 = (const volatile uint32_t *)k4, *l5 = (const volatile uint32_t *)k5;
+			for (uint32_t i = 0; i < 12u; i++) gLarb4Nsc[i] = l4[224u + i];
+			for (uint32_t i = 0; i < 8u; i++) gLarb5Nsc[i] = l5[224u + i];
+			__asm__ volatile ("dsb sy" ::: "memory");
+			gLarbSampledActive = true;
+		}
+	}
 	return v;
 }
 
@@ -188,16 +415,30 @@ static void
 xnu_vcp_mmio_wr(__unused void *ctx, uint64_t phys, uint32_t val)
 {
 	/* Hard driver-level guard: NEVER touch DISP IOMMU, SPM e6c/e70/f08, LARB NON_SEC_CON! */
-	if ((phys >= 0x1e802000ull && phys < 0x1e807000ull) ||
+	if (phys == VCP_CORE_UFO_CTRL || phys == VCP_VDEC_BASE_REG || phys == VCP_CORE_BREAK_STA ||
+	    (phys == VCP_CORE_BREAK_REQ && val != 1u) ||
+	    (phys >= 0x16020000ull && phys < 0x16025000ull && !(phys == VCP_CORE_VLD_RESET && val <= 1u)) ||
+	    (phys >= VCP_LAT_MISC_BASE && phys < VCP_LAT_MISC_BASE + 0x4000ull &&
+	    !(phys == VCP_LAT_BREAK_REQ && val == 1u) &&
+	    !(phys == VCP_LAT_VLD_RESET && val <= 1u)) ||
+	    ((phys >= 0x1e802000ull && phys < 0x1e803000ull && !gVcpCtx.enable_disp_iommu) || (phys >= 0x1e803000ull && phys < 0x1e807000ull)) ||
 	    phys == 0x1c001e6cull || phys == 0x1c001e70ull || phys == 0x1c001f08ull ||
-	    (phys >= 0x1600d380ull && phys < 0x1600e000ull) ||
-	    (phys >= 0x1602e380ull && phys < 0x1602f000ull) ||
-	    phys == VCP_MDP_IOMMU_BASE + MDP_MMU_WR_LEN_CTRL) {
+	    (phys >= 0x1600d380ull && phys < 0x1600e000ull && phys != 0x1600d524ull) ||
+	    (phys >= 0x1602e380ull && phys < 0x1602f000ull && phys != 0x1602e524ull) ||
+	    phys == VCP_MDP_IOMMU_BASE + MDP_MMU_WR_LEN_CTRL ||
+	    (phys >= 0x1ea1c000ull && phys < 0x1ea24000ull)) {
 		printf("vcp: BLOCKED forbidden mmio_wr %#llx = %#x\n",
 		    (unsigned long long)phys, val);
 		return;
 	}
-	volatile uint32_t *p = vcp_resolve_mmio(phys);
+	volatile uint32_t *p;
+	if (phys == VCP_LAT_VLD_RESET) {
+		/* Write-only LAT VLD pulse shares the 16K LAT MISC mapping. */
+		vm_offset_t kva = vcp_map_win(&gWinLatMisc);
+		p = kva ? (volatile uint32_t *)(kva + (phys - VCP_LAT_MISC_BASE)) : NULL;
+	} else {
+		p = vcp_resolve_mmio(phys);
+	}
 	if (p == NULL) {
 		printf("vcp: BUG/refused mmio_wr %#llx\n", (unsigned long long)phys);
 		return;
@@ -481,6 +722,27 @@ vcp_format_diag_ro_locked(void)
 	    d->mmu_pt, d->mmu_ctrl, d->mmu_int0, d->mmu_intm,
 	    d->mmu_fst0, d->mmu_fst1, d->mmu_fva0, d->mmu_fva1,
 	    d->mmu_ipa0, d->mmu_ipa1, d->mmu_fid0, d->mmu_fid1);
+	if (d->pmsg_valid) {
+		char pbuf[97];
+		const uint8_t *pb = (const uint8_t *)d->pmsg_words;
+		size_t plen = 0;
+		for (size_t i = 0; i < 96; i++) {
+			uint8_t ch = pb[i];
+			if (ch == 0) break;
+			pbuf[plen++] = (ch >= 0x20 && ch <= 0x7e) ? (char)ch : '.';
+		}
+		pbuf[plen] = '\0';
+		size_t cur = strlen(gVcpReplyBuf);
+		if (cur < sizeof(gVcpReplyBuf)) {
+			snprintf(gVcpReplyBuf + cur, sizeof(gVcpReplyBuf) - cur,
+			    "pmsg=\"%s\" w0=%#x w1=%#x\n"
+			    "mbox0=(%#x,%#x) lhdr=(%#x,%#x,%#x,%#x,%#x,%#x)\n",
+			    pbuf, d->pmsg_words[0], d->pmsg_words[1],
+			    d->mbox0_st, d->mbox0_tx,
+			    d->log_hdr[0], d->log_hdr[1], d->log_hdr[2],
+			    d->log_hdr[3], d->log_hdr[4], d->log_hdr[5]);
+		}
+	}
 	gVcpReplyCustom = true;
 }
 
@@ -661,7 +923,8 @@ vcp_format_diag_p2a_locked(void)
 	    "ist=%d dst=%d vsi=%#x off=%#x dpb=%u err=%#x fcc=%#x indrv=%u\n"
 	    "irx0=(%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x)\n"
 	    "lrx0=(%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x)\n"
-	    "lrx9=(%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x)\n",
+	    "lrx9=(%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x)\n"
+	    "c5t0_sz=(%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x) d8p=(%#x,%#x,%#x,%#x,%#x,%#x)\n",
 	    p->attempted ? 1u : 0u, p->stage, p->init_ok ? 1u : 0u,
 	    p->deinit_sent ? 1u : 0u, p->deinit_ok ? 1u : 0u,
 	    p->rc, p->elapsed_us, p->rx_count, p->c005_count,
@@ -671,7 +934,10 @@ vcp_format_diag_p2a_locked(void)
 	    p->vsi_dpb, p->vsi_err_map, p->vsi_fourcc, p->vsi_input_driven,
 	    irx[0], irx[1], irx[2], irx[3], irx[4], irx[5], irx[6], irx[7], irx[8],
 	    rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6], rx[7], rx[8],
-	    rx[9], rx[10], rx[11], rx[12], rx[13], rx[14], rx[15], rx[16], rx[17]);
+	    rx[9], rx[10], rx[11], rx[12], rx[13], rx[14], rx[15], rx[16], rx[17],
+	    p->d8_slot_bytes[0], p->d8_slot_bytes[1], p->d8_slot_bytes[2], p->d8_slot_bytes[3],
+	    p->d8_slot_bytes[4], p->d8_slot_bytes[5], p->d8_slot_bytes[6], p->d8_slot_bytes[7],
+	    gD8Probe[0], gD8Probe[1], gD8Probe[2], gD8Probe[3], gD8Probe[4], gD8Probe[5]);
 	gVcpReplyCustom = true;
 }
 
@@ -729,6 +995,29 @@ vcp_release_buffers_locked(void)
 		gVcpCtx.regions[i].page_pas = NULL;
 	}
 	memset(&gVcpCtx.pool, 0, sizeof(gVcpCtx.pool));
+}
+
+/* Pinned for the cold session. Each 4 KiB page can have an independent PA. */
+static int
+vcp_alloc_pages_locked(vm_offset_t *kva, uint64_t *pas, uint32_t count)
+{
+	if (*kva != 0) return VCP_OK;
+	vm_size_t size = ((vm_size_t)count * VCP_PAGE_4K + PAGE_MASK) & ~(vm_size_t)PAGE_MASK;
+	vm_offset_t va = 0;
+	if (kmem_alloc(kernel_map, &va, size, KMA_KOBJECT | KMA_DATA | KMA_ZERO,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) return VCP_ERR_NOMEM;
+	for (uint32_t p = 0; p < count; ++p) {
+		uint64_t pa = kvtophys(va + (vm_offset_t)p * VCP_PAGE_4K);
+		if (!pa || pa >= VCP_DATA_PA_MAX_35BIT || (pa & (VCP_PAGE_4K - 1u))) {
+			kmem_free(kernel_map, va, size);
+			return VCP_ERR_RANGE;
+		}
+		pas[p] = pa;
+	}
+	FlushPoC_DcacheRegion(va, (unsigned)size);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	*kva = va;
+	return VCP_OK;
 }
 
 static int
@@ -813,6 +1102,97 @@ vcp_acquire_buffers_locked(void)
 	return VCP_OK;
 }
 
+static uint8_t gM2csStrip[120u * 64u];
+
+static uint32_t
+vcp_m2cs_take(const uint8_t *raw, uint32_t *pos, uint32_t end, uint32_t bits)
+{
+	uint32_t cursor = *pos;
+	if (cursor + bits > end) {
+		*pos = end + 1u;
+		return 0u;
+	}
+	*pos = cursor + bits;
+	uint32_t b = cursor >> 3;
+	uint32_t pair = (uint32_t)raw[b ^ 15u] << 8;
+	uint32_t offset = cursor & 7u;
+	if (offset + bits > 8u) pair |= raw[(b + 1u) ^ 15u];
+	return (pair >> (16u - offset - bits)) & ((1u << bits) - 1u);
+}
+
+static int
+vcp_m2cs_delta(const uint8_t *raw, uint32_t *pos, uint32_t end, uint32_t k)
+{
+	uint32_t q = 0u;
+	while (q < k + 7u && vcp_m2cs_take(raw, pos, end, 1u)) ++q;
+	if (!q) {
+		int m = (int)vcp_m2cs_take(raw, pos, end, k - 1u);
+		return (m && vcp_m2cs_take(raw, pos, end, 1u)) ? -m : m;
+	}
+	uint32_t rest = (q == k + 7u) ? (k >= 4u ? 7u : 8u) : k;
+	uint32_t n = (q << k) + vcp_m2cs_take(raw, pos, end, rest);
+	int mag = (int)(n >> 1);
+	return (n & 1u) ? -mag : mag;
+}
+
+static uint32_t
+vcp_m2cs_comp(const uint8_t *raw, uint8_t *dst64, uint32_t pos, uint32_t end,
+    uint32_t base, uint32_t step)
+{
+	uint32_t k = 1u + vcp_m2cs_take(raw, &pos, end, 3u);
+	int seed = (int)vcp_m2cs_take(raw, &pos, end, 8u);
+	uint32_t a = 0u, b = 0u, c = 0u, d = 0u;
+	uint32_t width = 16u / step;
+	for (uint32_t row = 0u; row < 4u; ++row) {
+		int upperRight = 0, right = 0;
+		for (uint32_t j = 0u; j < width; ++j) {
+			uint32_t prev = (step == 1u) ? d : b;
+			int up = (int)(prev >> 24);
+			int value = seed;
+			if (k != 8u && (row || j)) {
+				int pred = row ? up : right;
+				if (row && j) {
+					int low = up < right ? up : right;
+					int high = up + right - low;
+					int corner = upperRight;
+					if (j + 1u < width && (corner < low || corner > high))
+						corner = (int)((prev >> 16) & 255u);
+					pred = corner < low ? low : (corner > high ? high : up + right - corner);
+				}
+				value = (pred + vcp_m2cs_delta(raw, &pos, end, k)) & 255;
+			}
+			dst64[base + row * 16u + (width - 1u - j) * step] = (uint8_t)value;
+			upperRight = up;
+			right = value;
+			d = (d << 8) | (c >> 24);
+			c = (c << 8) | (b >> 24);
+			b = (b << 8) | (a >> 24);
+			a = (a << 8) | (uint32_t)value;
+		}
+	}
+	return pos;
+}
+
+static uint32_t
+vcp_m2cs_expand_blk(const uint8_t *raw, uint8_t *dst64, uint32_t idx)
+{
+	bool chroma = idx >= 32640u;
+	uint32_t table = chroma ? 3141760u : 3133440u;
+	uint32_t n = chroma ? (idx - 32640u) : idx;
+	uint32_t code = (uint32_t)raw[table + n / 4u] >> ((n & 2u) * 2u);
+	uint32_t first = 16u + 16u * (code & 3u);
+	uint32_t len = (idx & 1u) ? (16u + 16u * ((code >> 2u) & 3u)) : first;
+	uint32_t src = (idx / 2u) * 128u + ((idx & 1u) ? first : 0u);
+	if (len == 64u) {
+		memcpy(dst64, raw + src, 64u);
+		return 0u;
+	}
+	uint32_t bit = src * 8u, end = bit + len * 8u;
+	if (chroma) bit = vcp_m2cs_comp(raw, dst64, bit, end, 1u, 2u);
+	bit = vcp_m2cs_comp(raw, dst64, bit, end, 0u, chroma ? 2u : 1u);
+	return bit > end ? 1u : 0u;
+}
+
 static void
 vcp_init_ops_locked(void)
 {
@@ -850,6 +1230,34 @@ vcp_cdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	char snap[1024];
 	lck_mtx_lock(&gVcpLock);
 	vcp_init_ops_locked();
+	if (gVcpBinPtr != NULL && gVcpBinLen > 0u) {
+		const uint8_t *bptr = gVcpBinPtr;
+		size_t blen = gVcpBinLen;
+		lck_mtx_unlock(&gVcpLock);
+		user_ssize_t boff = uio_offset(uio);
+		if (boff < 0 || (size_t)boff >= blen) {
+			return 0;
+		}
+		uint8_t chunk[2048];
+		while (uio_resid(uio) > 0) {
+			user_ssize_t cur = uio_offset(uio);
+			if (cur < 0 || (size_t)cur >= blen) break;
+			size_t avail = blen - (size_t)cur;
+			user_ssize_t res = uio_resid(uio);
+			size_t n = (res > 0 && (size_t)res < avail) ? (size_t)res : avail;
+			if (n > sizeof(chunk)) n = sizeof(chunk);
+			lck_mtx_lock(&gVcpLock);
+			if (gVcpBinPtr != bptr || gVcpBinLen != blen) {
+				lck_mtx_unlock(&gVcpLock);
+				return EIO;
+			}
+			memcpy(chunk, bptr + (size_t)cur, n);
+			lck_mtx_unlock(&gVcpLock);
+			int err = uiomove((char *)chunk, (int)n, uio);
+			if (err != 0) return err;
+		}
+		return 0;
+	}
 	const char *src;
 	if (gVcpReplyCustom) {
 		src = gVcpReplyBuf;
@@ -871,6 +1279,53 @@ vcp_cdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	return uiomove(snap + off, (int)n, uio);
 }
 
+/* Explicit test-device reboot via /dev/hakios-vcp (root, 0600).
+ * xaga DT watchdog@1c007000/reboot-mode: offset 0x24 mask 0xf,
+ * mode-bootloader 3. Reset the SoC, never resume LK with live mappings.
+ * Neither loader_return() nor its quarantine checks are changed. */
+extern int sync_internal(void);
+extern void hakios_mt6895_ufs_twoblock_stop(void);
+extern void hakios_mt6895_headset_stop(void);
+extern void hakios_mali610_stop(void);
+
+static int
+xaga_reboot_bootloader(void)
+{
+	vm_offset_t win = ml_io_map_unmappable(0x1c004000ull, 0x4000u, VCP_WIMG_IO);
+	if (!win) return ENOMEM;
+	volatile uint32_t *rgu = (volatile uint32_t *)(win + 0x3000u);
+	uint32_t old = rgu[0x24u / 4u];
+	if (old == 0xffffffffu) {
+		ml_io_unmap(win, 0x4000u);
+		return EIO;
+	}
+	(void)sync_internal();
+	hakios_mt6895_headset_stop();
+	hakios_mali610_stop();
+	hakios_mt6895_ufs_twoblock_stop();
+	old = rgu[0x24u / 4u];
+	if (old == 0xffffffffu) goto failed;
+	rgu[0x24u / 4u] = (old & ~0xfu) | 3u;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	if ((rgu[0x24u / 4u] & 0xfu) != 3u) goto failed;
+	(void)xnu_vcp_smc4(NULL, 0x84000009u, 0, 0, 0, NULL); /* PSCI SYSTEM_RESET */
+	/* If PSCI returns, use the MT6895 Linux mtk_wdt_restart sequence.
+	 * No counter is armed. Do not change the watchdog timeout. */
+	uint32_t mode = rgu[0];
+	if (mode != 0xffffffffu) {
+		rgu[0] = (mode & ~8u) | 0x22000000u;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		for (unsigned i = 0; i < 20; i++) {
+			rgu[0x14u / 4u] = 0x1209u;
+			__asm__ volatile ("dsb sy" ::: "memory");
+			delay(5000);
+		}
+	}
+failed:
+	ml_io_unmap(win, 0x4000u);
+	return EIO;
+}
+
 static int
 vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
@@ -890,7 +1345,29 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	lck_mtx_lock(&gVcpLock);
 	vcp_init_ops_locked();
 	gVcpReplyCustom = false;
+	gVcpBinPtr = NULL;
+	gVcpBinLen = 0u;
 
+	if (strncmp(cmd, "read-fb", 7) == 0 && cmd[7] >= '0' && cmd[7] <= '9' && cmd[8] == '\0') {
+		unsigned f = (unsigned)(cmd[7] - '0');
+		uint32_t stride_b = (gVcpCtx.fb_pages_per_buf ? gVcpCtx.fb_pages_per_buf : 2u) * VCP_PAGE_4K;
+		uint32_t vis_b = gVcpCtx.fb_probe_bytes ? gVcpCtx.fb_probe_bytes : 6144u;
+		if (!gVcpCtx.fb_sampled || !gVcpCtx.fb_probe || !gVcpCtx.p2a.idr.retired ||
+		    gVcpCtx.dma_pending || gVcpCtx.engine_held || !gVcpCtx.fb_changed[f] || vis_b > stride_b) {
+			lck_mtx_unlock(&gVcpLock);
+			return ENOENT;
+		}
+		gVcpBinPtr = gVcpCtx.fb_probe + (size_t)stride_b * f;
+		gVcpBinLen = vis_b;
+		lck_mtx_unlock(&gVcpLock);
+		return 0;
+	}
+
+	if (strcmp(cmd, "reboot-bootloader") == 0) {
+		int rc = xaga_reboot_bootloader();
+		lck_mtx_unlock(&gVcpLock);
+		return rc;
+	}
 	if (strcmp(cmd, "diag-settle") == 0) {
 		vcp_format_diag_settle_locked();
 		lck_mtx_unlock(&gVcpLock);
@@ -916,6 +1393,214 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		lck_mtx_unlock(&gVcpLock);
 		return 0;
 	}
+	if (strcmp(cmd, "diag-work") == 0) {
+		const struct vcp_p2a_init_res *p = &gVcpCtx.p2a;
+		size_t pos = 0;
+		for (uint32_t i = 0; i < p->c005_t0_count && i < VCP_P2A_MAX_D8_SLOTS; i++) {
+			if (sizeof(gVcpReplyBuf) - pos < 16u) break;
+			int len = snprintf(gVcpReplyBuf + pos, sizeof(gVcpReplyBuf) - pos,
+			    "%u%c%x ", (unsigned)p->d8_slot_type[i],
+			    p->d8_slot_active[i] ? '+' : '-', p->d8_slot_bytes[i]);
+			if (len <= 0 || (size_t)len >= sizeof(gVcpReplyBuf) - pos) break;
+			pos += (size_t)len;
+		}
+		gVcpReplyBuf[pos++] = '\n';
+		gVcpReplyBuf[pos] = 0;
+		gVcpReplyCustom = true;
+		lck_mtx_unlock(&gVcpLock);
+		return 0;
+	}
+	/* Same six OVL blocks and primary layers as MiniIOMobileFramebuffer.
+	 * Read only on explicit diagnostic request while the panel is active.
+	 * Report raw low words, never infer a physical address or MMU mode. */
+	if (strcmp(cmd, "diag-ovl") == 0) {
+		static const uint32_t base[] = {0x14002000, 0x14402000, 0x14003000,
+		    0x14004000, 0x14403000, 0x14404000};
+		size_t pos = 0;
+		for (unsigned i = 0; i < 6; ++i) {
+			vm_offset_t win = ml_io_map_unmappable(base[i] & ~0x3fffu, 0x4000u, VCP_WIMG_IO);
+			if (!win) break;
+			const volatile uint32_t *reg = (const volatile uint32_t *)(win + (base[i] & 0x3fffu));
+			uint32_t src = reg[0x2c/4];
+			pos += snprintf(gVcpReplyBuf + pos, sizeof(gVcpReplyBuf) - pos,
+			    "ovl=%x src=%x", base[i], src);
+			for (unsigned l = 0; l < 4; ++l) {
+				if (!(src & (1u << l))) continue;
+				unsigned step = 8 * l;
+				uint32_t addr = reg[0xf40/4 + step], size = reg[0x38/4 + step];
+				uint32_t pitch = reg[0x44/4 + step];
+				if (pos + 64 < sizeof(gVcpReplyBuf))
+					pos += snprintf(gVcpReplyBuf + pos, sizeof(gVcpReplyBuf) - pos,
+					    " l%u=%x,%x,%x", l, addr, size, pitch);
+			}
+			uint32_t end = reg[0x2c/4];
+			__asm__ volatile ("dsb sy" ::: "memory");
+			ml_io_unmap(win, 0x4000u);
+			if (pos + 64 >= sizeof(gVcpReplyBuf)) break;
+			pos += snprintf(gVcpReplyBuf + pos, sizeof(gVcpReplyBuf) - pos, " end=%x\n", end);
+		}
+		if (!pos) snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf), "ovl unavailable\n");
+		gVcpReplyCustom = true;
+		lck_mtx_unlock(&gVcpLock);
+		return 0;
+	}
+	if (strcmp(cmd, "diag-param") == 0) {
+		/* Slot 7 is the initial frame-size ACK. Slots 8..17 follow SET_FB. */
+		size_t n = 0;
+		for (unsigned k = 0; k <= VCP_IDR_FB_COUNT && n + 96 < sizeof(gVcpReplyBuf); ++k) {
+			const uint8_t *msg = (const uint8_t *)gVcpCtx.p2a.idr.stage_text[7u + k];
+			n += snprintf(gVcpReplyBuf + n, sizeof(gVcpReplyBuf) - n, "param%u=", k);
+			for (unsigned j = 0; j < 80 && msg[j]; ++j)
+				gVcpReplyBuf[n++] = msg[j] >= 32 && msg[j] < 127 ? (char)msg[j] : '.';
+			gVcpReplyBuf[n++] = '\n';
+		}
+		gVcpReplyBuf[n] = 0;
+		gVcpReplyCustom = true;
+		lck_mtx_unlock(&gVcpLock);
+		return 0;
+	}
+	if (strcmp(cmd, "diag-rings") == 0) {
+        const struct vcp_p2a_init_res *p = &gVcpCtx.p2a;
+        const struct vcp_ring_snapshot *s = p->idr.pending;
+        const struct vcp_ring_snapshot *d = &p->idr.final_rings[2];
+        const struct vcp_ring_snapshot *fr = &p->idr.final_rings[1];
+        const uint64_t *entry = p->idr.display_entry;
+        snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
+            "start sent=%u ack=%u un=%#x put_seen=%u put_sent=%u (rd,wr,n,owners,faults) bs=(%u,%u,%u,%#x,%#x) "
+            "free=(%u,%u,%u,%#x,%#x) display=(%u,%u,%u,%#x,%#x)\n"
+            "async_free=(%u,%u,%u,%#x,%#x) async_display=(%u,%u,%u,%#x,%#x) fb_base=%#llx entry=%#llx/%#llx/%#llx/%#llx/%#llx/%#llx\n",
+            p->idr.sent ? 1u : 0u, p->idr.acked ? 1u : 0u, p->unexpected_msg_id,
+            p->idr.put_seen, p->idr.put_sent,
+            s[0].rd,s[0].wr,s[0].count,s[0].owners,s[0].faults,
+            s[1].rd,s[1].wr,s[1].count,s[1].owners,s[1].faults,
+            s[2].rd,s[2].wr,s[2].count,s[2].owners,s[2].faults,
+            fr->rd,fr->wr,fr->count,fr->owners,fr->faults,
+            d->rd,d->wr,d->count,d->owners,d->faults,p->idr.fb_iova,
+            entry[0],entry[1],entry[2],entry[3],entry[4],entry[5]);
+        size_t used = strlen(gVcpReplyBuf);
+        for (unsigned k = 0; k < 7 && used + 90 < sizeof(gVcpReplyBuf); ++k) {
+            const uint8_t *sram = (const uint8_t *)p->idr.stage_text[k];
+            used += snprintf(gVcpReplyBuf + used, sizeof(gVcpReplyBuf) - used, "fw%u=", k);
+            for (unsigned b = 0; b < 80 && sram[b]; ++b)
+                gVcpReplyBuf[used++] = sram[b] >= 32 && sram[b] < 127 ? (char)sram[b] : '.';
+            gVcpReplyBuf[used++] = '\n';
+            gVcpReplyBuf[used] = 0;
+        }
+        gVcpReplyCustom = true;
+        lck_mtx_unlock(&gVcpLock);
+        return 0;
+    }
+	if (strcmp(cmd, "diag-translation") == 0) {
+		const struct vcp_idr_result *r = &gVcpCtx.p2a.idr;
+		const uint32_t *m = r->ns_meta;
+		snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
+		    "ube_pre=%u pre_us=%u early=%u pending=%u\n"
+		    "ns_complete=%u ns_verified=%u ns_timeout=%u retire_d8=%u post(seen,empty,present,unknown)=(%#x,%#x,%#x,%#x) table0 ns_walk=%u equal=%u meta_diff=%u bad=%#llx us=%u samples=%#x match=%#x empty=%#x unknown=%#x meta(d7,sps/au,fb,ube,hw,d8)="
+		    "%x/%x %x/%x %x/%x %x/%x %x/%x %x/%x\n",
+		    r->ube_pre_pages, r->ube_pre_us, r->ns_early, r->ns_walk - r->ns_early,
+		    r->ns_complete ? 1u : 0u, r->ns_verified ? 1u : 0u, r->ns_timeout ? 1u : 0u,
+		    r->retired_work, r->post_seen, r->post_empty, r->post_present, r->post_unknown,
+		    r->ns_walk, r->ns_equal, r->ns_different, (unsigned long long)r->ns_bad, r->ns_us,
+		    r->translated, r->ns_match, r->ns_empty, r->ns_unknown,
+		    m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10],m[11]);
+		gVcpReplyCustom = true;
+		lck_mtx_unlock(&gVcpLock);
+		return 0;
+	}
+    if (strcmp(cmd, "diag-lat") == 0) {
+		const struct vcp_p2a_init_res *p = &gVcpCtx.p2a;
+		const struct vcp_idr_result *r = &p->idr;
+		uint32_t hw = 0, live = 0, pages = 0;
+		uint64_t mask = 0;
+		for (uint32_t i = 0; i < p->c005_t0_count && i < VCP_P2A_MAX_D8_SLOTS; i++) {
+			if (p->d8_slot_type[i] != VCP_VDEC_MEM_TYPE_HW) continue;
+			hw++;
+			if (i < 64u) mask |= 1ull << i;
+			if (p->d8_slot_active[i]) {
+				live++;
+				pages += (p->d8_slot_bytes[i] + VCP_PAGE_4K - 1u) / VCP_PAGE_4K;
+			}
+		}
+		snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
+		    "lat stg=%u rc=%d dma_pending=%#x base=%#llx seen=%u valid=%u walk_rc=%d "
+		    "walk(au,ube,d8)=(%u,%u,%u) bad=%#llx hw(total,live,pages)=(%u,%u,%u) "
+		    "hw_mask=%#llx vde_attempt=%u fb=%#llx fb_sync=(%#llx,%#llx) "
+		    "d0hw(slots,pages,walk,rc,retired)=(%u,%u,%u,%d,%u) "
+		    "ap(tables,leaves,expected)=(%u,%u,%u) sps(iova,checked,rc,retired)=(%#llx,%u,%d,%u)\n",
+		    p->stage, p->rc, gVcpCtx.dma_pending, (unsigned long long)r->iova, r->lat_seen ? 1u : 0u,
+		    r->lat_valid ? 1u : 0u, r->lat_rc, r->lat_walked[0], r->lat_walked[1],
+		    r->lat_walked[2], (unsigned long long)r->lat_bad_iova, hw, live, pages,
+		    (unsigned long long)mask, gVcpCtx.vde_pwr.attempted ? 1u : 0u,
+		    (unsigned long long)r->fb_iova, (unsigned long long)r->fb_map.r0,
+		    (unsigned long long)r->fb_unmap.r0, p->hw_slots,
+		    p->hw_pages, p->hw_walked, p->hw_rc, p->hw_retired ? 1u : 0u, r->ap_tables, r->ap_leaves, r->ap_expected, (unsigned long long)p->sps_iova,
+		    p->sps_checked ? 1u : 0u, p->sps_sync, p->sps_retired ? 1u : 0u);
+		gVcpReplyCustom = true;
+		lck_mtx_unlock(&gVcpLock);
+		return 0;
+	}
+	if (strcmp(cmd, "diag-async") == 0) {
+		const struct vcp_p2a_init_res *p = &gVcpCtx.p2a;
+		const struct vcp_idr_result *r = &p->idr;
+		const struct vcp_idr_rings *a = &r->before, *b = &r->at_ack, *c = &r->last;
+		snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
+		    "async stg=%u rc=%d count10=%u/%u/%d blocked_before=%u wait_us=%u un=%#x\n"
+		    "timeline_us async=%u core_stop=%u drain=%u ack=%u put=%u deinit=%u\n"
+		    "input=%u checked=%u drain=%u/%u/%d drain_us=%u pre_drain=(%u,%u,%u,%#x,%u,%u,%#x,%u)\n"
+		    "rings(rd,wr,bs,tags,free,display,err,blocked) pre=(%u,%u,%u,%#x,%u,%u,%#x,%u) "
+		    "ack=(%u,%u,%u,%#x,%u,%u,%#x,%u) last=(%u,%u,%u,%#x,%u,%u,%#x,%u)\n"
+		    "samples=%u pc=(%#x,%#x,%#x,%#x) h1=(%#x,%#x,%#x,%#x)\n",
+		    p->stage, p->rc, r->count_sent ? 1u : 0u, r->count_acked ? 1u : 0u,
+		    r->count_status, r->blocked_before, r->wait_us, p->unexpected_msg_id,
+		    r->async_start_us, r->core_stop_us, r->drain_sent ? r->async_start_us + r->drain_us : 0u,
+		    r->drain_ack_us, r->put_us, r->deinit_us,
+		    r->input_bytes, r->drain_checked ? 1u : 0u, r->drain_sent ? 1u : 0u,
+		    r->drain_acked ? 1u : 0u, r->drain_status, r->drain_us,
+		    r->pre_drain.rd, r->pre_drain.wr, r->pre_drain.bs, r->pre_drain.tags,
+		    r->pre_drain.free_fb, r->pre_drain.display, r->pre_drain.err, r->pre_drain.blocked,
+		    a->rd, a->wr, a->bs, a->tags, a->free_fb, a->display, a->err, a->blocked,
+		    b->rd, b->wr, b->bs, b->tags, b->free_fb, b->display, b->err, b->blocked,
+		    c->rd, c->wr, c->bs, c->tags, c->free_fb, c->display, c->err, c->blocked,
+		    r->samples, r->pc[0], r->pc[1], r->pc[2], r->pc[3],
+		    r->h1[0], r->h1[1], r->h1[2], r->h1[3]);
+		gVcpReplyCustom = true;
+		lck_mtx_unlock(&gVcpLock);
+		return 0;
+	}
+	if (strcmp(cmd, "diag-idr") == 0) {
+		const struct vcp_p2a_init_res *p = &gVcpCtx.p2a;
+		const struct vcp_idr_result *r = &p->idr;
+		snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
+		    "idr stg=%u rc=%d sent=%u ack=%u status=%d un=%#x res=%#x err=%#x "
+		    "indrv=%u post=%u fb_sent=%u fb_acked=%u fb_status=%d "
+		    "bs_free=%u fb_free=%u fb_display=%u pages=%u sync=%d retired=%u "
+		    "map=(%#llx,%#llx,%#llx) unmap=%#llx vde_attempt=%u\n",
+		    p->stage, p->rc, r->sent ? 1u : 0u, r->acked ? 1u : 0u, r->status,
+		    p->unexpected_msg_id, r->result, r->error_map,
+		    p->vsi_input_driven, p->vsi_post_input_driven, r->fb_sent, r->fb_acked,
+		    r->fb_status, r->bs_free, r->fb_free,
+		    r->fb_display, r->pages, r->sync_rc, r->retired ? 1u : 0u,
+		    (unsigned long long)r->map.r0, (unsigned long long)r->map.r1,
+		    (unsigned long long)r->map.r2, (unsigned long long)r->unmap.r0,
+		    gVcpCtx.vde_pwr.attempted ? 1u : 0u);
+		gVcpReplyCustom = true;
+		lck_mtx_unlock(&gVcpLock);
+		return 0;
+	}
+	if (strcmp(cmd, "diag-ube") == 0) {
+		const struct vcp_p2a_init_res *p = &gVcpCtx.p2a;
+		snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
+		    "ube pages=%u l2=%u active=%u sync_attempt=%u sync_rc=%d map=(%#llx,%#llx,%#llx) "
+		    "retired=%u unmap=%#llx vde_attempt=%u stg=%u rc=%d un=%#x\n",
+		    p->ube_pages, p->ube_l2_used, p->ube_active ? 1u : 0u, p->ube_sync_attempted ? 1u : 0u, p->ube_sync_rc,
+		    (unsigned long long)p->ube_map.r0, (unsigned long long)p->ube_map.r1,
+		    (unsigned long long)p->ube_map.r2, p->ube_retired ? 1u : 0u,
+		    (unsigned long long)p->ube_unmap.r0, gVcpCtx.vde_pwr.attempted ? 1u : 0u,
+		    p->stage, p->rc, p->unexpected_msg_id);
+		gVcpReplyCustom = true;
+		lck_mtx_unlock(&gVcpLock);
+		return 0;
+	}
 	if (strcmp(cmd, "diag-p2a") == 0) {
 		vcp_format_diag_p2a_locked();
 		lck_mtx_unlock(&gVcpLock);
@@ -926,7 +1611,7 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		const uint32_t *lr = p->last_rx_words;
 		snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
 		    "sps on=%u stg=%u rc=%d us=%u a5=%u/%d d0=%u ffa7=(%#llx,%#llx,%#llx,%#llx) a1=%u/%d dok=%u un=%#x\n"
-		    "pic=(%ux%u) buf=(%ux%u) y/c=(%u,%u) bd=%u dpb=%u res=%#x err=%#x fcc=%#x indrv=%u\n"
+		    "pic=(%ux%u) buf=(%ux%u) y/c=(%u,%u) bd=%u dpb=%u res=%#x err=%#x fcc=%#x indrv=%u post=%u\n"
 		    "lrx0=(%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x)\n"
 		    "lrx9=(%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x)\n",
 		    p->do_sps_parse ? 1u : 0u, p->stage, p->rc, p->elapsed_us,
@@ -936,7 +1621,7 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		    p->a001_ok ? 1u : 0u, p->a001_status, p->deinit_ok ? 1u : 0u, p->unexpected_msg_id,
 		    p->vsi_pic_w, p->vsi_pic_h, p->vsi_buf_w, p->vsi_buf_h,
 		    p->vsi_y_sz, p->vsi_c_sz, p->vsi_bitdepth, p->vsi_dpb,
-		    p->vsi_result, p->vsi_err_map, p->vsi_fourcc, p->vsi_input_driven,
+		    p->vsi_result, p->vsi_err_map, p->vsi_fourcc, p->vsi_input_driven, p->vsi_post_input_driven,
 		    lr[0], lr[1], lr[2], lr[3], lr[4], lr[5], lr[6], lr[7], lr[8],
 		    lr[9], lr[10], lr[11], lr[12], lr[13], lr[14], lr[15], lr[16], lr[17]);
 		gVcpReplyCustom = true;
@@ -962,17 +1647,38 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	}
 	if (strcmp(cmd, "diag-vde-pwr") == 0) {
 		const struct vcp_vde_pwr_res *vr = &gVcpCtx.vde_pwr;
+		bool repeat = gVcpCtx.lat_first.engine_reset_sent;
+		const struct vcp_vde_pwr_res *first = repeat ? &gVcpCtx.lat_first : vr;
 		snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
 		    "vde-pwr att=%u ok=%u rc=%d stp=%u us=%u unlk=%u on=(%u,%u)\n"
-		    "pre=(cfg0=%#x,cfg16=%#x,e6c=%#x,cg0=%#x,e34=%#x,e38=%#x,ifr=%#x/%#x)\n"
-		    "on=(e34=%#x,e38=%#x,ifr=%#x/%#x) cg0=(%#x,%#x,%#x) cg1=(%#x,%#x,%#x)\n"
+		    "lat_baseline=%u req=%#x sta=%#x\n"
+		    "lat_break=%u ack=%#x us=%u pulse=%u post=%#x/%#x\n"
+		    "late100=%#x/%#x core_cycle=%u\n"
+		    "core_ufo=%#x sampled=%u pre=%#x/%#x break=%u ack=%#x us=%u pulse=%u late=%#x/%#x\n"
+		    "lat_seq=%u/%u/%u/%u/%u verified=%u gated=%x\n"
+		    "core_seq=%u/%u/%u/%u/%u verified=%u gated=%x\n"
+		    "pre=(cfg0=%#x,cfg16=%#x,e6c=%#x,cg0=%#x,cg1=%#x,e34=%#x,e38=%#x,ifr=%#x/%#x)\n"
+		    "on=(e34=%#x,e38=%#x,ifr=%#x/%#x,cg1=%#x,cfg16=%#x) cg0=(%#x,%#x,%#x) cg1=(%#x,%#x,%#x)\n"
 		    "post=(e34=%#x,e38=%#x,ifr=%#x/%#x,e6c=%#x,f34=%#x,f38=%#x)\n",
 		    vr->attempted ? 1u : 0u, vr->ok ? 1u : 0u, vr->rc, vr->step,
 		    vr->elapsed_us, vr->unlocked_spm ? 1u : 0u,
 		    vr->vde0_on ? 1u : 0u, vr->vde1_on ? 1u : 0u,
-		    vr->spm_cfg_pre, vr->cfg16_pre, vr->e6c_pre, vr->cg0_pre,
+		    first->engine_sampled ? 1u : 0u, first->engine_req, first->engine_sta,
+		    first->engine_requested ? 1u : 0u, first->engine_ack, first->engine_us,
+		    first->engine_reset_sent ? 1u : 0u, first->engine_after_req, first->engine_after_sta,
+		    first->engine_late_req, first->engine_late_sta, repeat ? 1u : 0u,
+		    repeat ? vr->core_ufo : 0u, repeat && vr->engine_sampled ? 1u : 0u,
+		    repeat ? vr->engine_req : 0u, repeat ? vr->engine_sta : 0u, repeat && vr->engine_requested ? 1u : 0u,
+		    repeat ? vr->engine_ack : 0u, repeat ? vr->engine_us : 0u, repeat && vr->engine_reset_sent ? 1u : 0u,
+		    repeat ? vr->engine_late_req : 0u, repeat ? vr->engine_late_sta : 0u,
+		    first->cken[0],first->cken[1],first->cken[2],first->cken[3],first->cken[4],
+		    first->cken_ok ? 1u : 0u, first->shared[2],
+		    repeat ? vr->cken[0] : 0u, repeat ? vr->cken[1] : 0u, repeat ? vr->cken[2] : 0u,
+		    repeat ? vr->cken[3] : 0u, repeat ? vr->cken[4] : 0u,
+		    repeat && vr->cken_ok ? 1u : 0u, repeat ? vr->shared[2] : 0u,
+		    vr->spm_cfg_pre, vr->cfg16_pre, vr->e6c_pre, vr->cg0_pre, vr->cg1_pre,
 		    vr->pre_e34, vr->pre_e38, vr->pre_ifr0, vr->pre_ifr1,
-		    vr->on_e34, vr->on_e38, vr->on_ifr0, vr->on_ifr1,
+		    vr->on_e34, vr->on_e38, vr->on_ifr0, vr->on_ifr1, vr->cg1_on, vr->cfg16_on,
 		    vr->on_vde0_cg_core, vr->on_vde0_cg_larb, vr->on_vde0_cg_lat,
 		    vr->on_vde1_cg_core, vr->on_vde1_cg_larb, vr->on_vde1_cg_lat,
 		    vr->post_e34, vr->post_e38, vr->post_ifr0, vr->post_ifr1,
@@ -980,6 +1686,610 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		gVcpReplyCustom = true;
 		lck_mtx_unlock(&gVcpLock);
 		return 0;
+	}
+	if (strcmp(cmd, "diag-disp-iommu-ro") == 0) {
+			uint32_t e6c = xnu_vcp_mmio_rd(NULL, VCP_SPM_BASE + VCP_SPM_MM_INFRA_OFF);
+			uint32_t cg0 = xnu_vcp_mmio_rd(NULL, VCP_MMINFRA_CFG_BASE + VCP_MMINFRA_CG0_STA_OFF);
+			uint32_t cg1 = xnu_vcp_mmio_rd(NULL, VCP_MMINFRA_CFG_BASE + VCP_MMINFRA_CG1_STA_OFF);
+			if (!vcp_spm_mminfra_is_on(e6c) || !vcp_bclk_is_on(cg0)) {
+				snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
+				    "disp-iommu-ro refused e6c=%#x cg0=%#x cg1=%#x\n", e6c, cg0, cg1);
+			} else {
+				uint32_t mdp_pt = xnu_vcp_mmio_rd(NULL, VCP_MDP_IOMMU_BASE + MDP_MMU_PT_BASE);
+				uint32_t mdp_misc = xnu_vcp_mmio_rd(NULL, VCP_MDP_IOMMU_BASE + MDP_MMU_MISC_CTRL);
+				uint32_t mdp_ctrl = xnu_vcp_mmio_rd(NULL, VCP_MDP_IOMMU_BASE + MDP_MMU_CTRL);
+				uint32_t mdp_ivrp = xnu_vcp_mmio_rd(NULL, VCP_MDP_IOMMU_BASE + MDP_MMU_IVRP_PADDR);
+				uint32_t mdp_fst0 = xnu_vcp_mmio_rd(NULL, VCP_MDP_IOMMU_BASE + MDP_MMU_FAULT_ST0);
+				uint32_t mdp_fst1 = xnu_vcp_mmio_rd(NULL, VCP_MDP_IOMMU_BASE + MDP_MMU_FAULT_ST1);
+				vm_offset_t kva = ml_io_map_unmappable((vm_offset_t)0x1e802000ull,
+				    0x1000u, VCP_WIMG_IO);
+				if (kva == 0) {
+					snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf), "disp-iommu-ro map failed\n");
+				} else {
+					const volatile uint32_t *d = (const volatile uint32_t *)kva;
+					uint32_t disp_pt = d[MDP_MMU_PT_BASE >> 2];
+					uint32_t disp_misc = d[MDP_MMU_MISC_CTRL >> 2];
+					uint32_t disp_ctrl = d[MDP_MMU_CTRL >> 2];
+					uint32_t disp_ivrp = d[MDP_MMU_IVRP_PADDR >> 2];
+					uint32_t disp_fst0 = d[MDP_MMU_FAULT_ST0 >> 2];
+					uint32_t disp_fst1 = d[MDP_MMU_FAULT_ST1 >> 2];
+					__asm__ volatile ("dsb sy" ::: "memory");
+					snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
+					    "disp_iommu pt=%#x misc=%#x ctrl=%#x ivrp=%#x fst=%#x/%#x\n"
+					    "mdp_iommu  pt=%#x misc=%#x ctrl=%#x ivrp=%#x fst=%#x/%#x\n"
+					    "same_pt=%u active=(%u,disp=%#x,mdp=%#x) cg0=%#x cg1=%#x\n",
+					    disp_pt, disp_misc, disp_ctrl, disp_ivrp, disp_fst0, disp_fst1,
+					    mdp_pt, mdp_misc, mdp_ctrl, mdp_ivrp, mdp_fst0, mdp_fst1,
+					    (disp_pt == mdp_pt && disp_pt != 0u) ? 1u : 0u, gDispPtSampledActive ? 1u : 0u, gDispPtWhenMdpActive, gMdpPtWhenActive, cg0, cg1);
+				}
+			}
+			gVcpReplyCustom = true;
+			lck_mtx_unlock(&gVcpLock);
+			return 0;
+		}
+		if (strcmp(cmd, "diag-larb-ro") == 0) {
+		uint32_t l0[10] = {0}; int ok = 0;
+		vm_offset_t k0 = ml_io_map_unmappable((vm_offset_t)0x14021000ull, 0x1000u, VCP_WIMG_IO);
+		if (k0 != 0) {
+			const volatile uint32_t *p0 = (const volatile uint32_t *)k0;
+			for (uint32_t i = 0; i < 10u; i++) l0[i] = p0[224u + i];
+			__asm__ volatile ("dsb sy" ::: "memory"); ok = 1;
+		}
+		snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
+		    "larb0_ok=%d l0=[%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x]\n"
+		    "vde_larb_ok=%u l4=[%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x]\n"
+		    "l5=[%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x]\n", ok,
+		    l0[0],l0[1],l0[2],l0[3],l0[4],l0[5],l0[6],l0[7],l0[8],l0[9],
+		    gLarbSampledActive ? 1u : 0u,
+		    gLarb4Nsc[0],gLarb4Nsc[1],gLarb4Nsc[2],gLarb4Nsc[3],gLarb4Nsc[4],gLarb4Nsc[5],
+		    gLarb4Nsc[6],gLarb4Nsc[7],gLarb4Nsc[8],gLarb4Nsc[9],gLarb4Nsc[10],gLarb4Nsc[11],
+		    gLarb5Nsc[0],gLarb5Nsc[1],gLarb5Nsc[2],gLarb5Nsc[3],gLarb5Nsc[4],gLarb5Nsc[5],gLarb5Nsc[6],gLarb5Nsc[7]);
+		gVcpReplyCustom = true; lck_mtx_unlock(&gVcpLock); return 0;
+	}
+	if (strcmp(cmd, "diag-disp-sec-init") == 0) {
+		uint32_t e6c = xnu_vcp_mmio_rd(NULL, VCP_SPM_BASE + VCP_SPM_MM_INFRA_OFF);
+		uint32_t cg0 = xnu_vcp_mmio_rd(NULL, VCP_MMINFRA_CFG_BASE + VCP_MMINFRA_CG0_STA_OFF);
+		int byp = 0;
+		vm_offset_t k0 = ml_io_map_unmappable((vm_offset_t)0x14021000ull, 0x1000u, VCP_WIMG_IO);
+		vm_offset_t kd = ml_io_map_unmappable((vm_offset_t)0x1e802000ull, 0x1000u, VCP_WIMG_IO);
+		if (k0 != 0) {
+			const volatile uint32_t *p0 = (const volatile uint32_t *)k0;
+			uint32_t m = (p0[226]|p0[227]|p0[228]|p0[231]|p0[232]|p0[233]) & 1u;
+			__asm__ volatile ("dsb sy" ::: "memory"); byp = (m == 0u);
+		}
+		if (!vcp_spm_mminfra_is_on(e6c) || !vcp_bclk_is_on(cg0) || !byp || !kd) {
+			snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
+			    "disp-sec-init refused e6c=%#x cg0=%#x byp=%d\n", e6c, cg0, byp);
+		} else {
+			const volatile uint32_t *d = (const volatile uint32_t *)kd;
+			uint32_t pt_pre = d[MDP_MMU_PT_BASE>>2], f0_pre = d[MDP_MMU_FAULT_ST0>>2];
+			struct vcp_smc_res r_init = {0}, r_irq = {0};
+			int64_t rc1 = xnu_vcp_smc4(NULL, VCP_SMC_IOMMU_SEC_CTRL, 0x00400ull, 0ull, 0ull, &r_init);
+			int64_t rc2 = xnu_vcp_smc4(NULL, VCP_SMC_IOMMU_SEC_CTRL, 0x00401ull, 0ull, 0ull, &r_irq);
+			__asm__ volatile ("dsb sy" ::: "memory");
+			uint32_t pt_post = d[MDP_MMU_PT_BASE>>2], f0_post = d[MDP_MMU_FAULT_ST0>>2], f1_post = d[MDP_MMU_FAULT_ST1>>2];
+			snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
+			    "disp-sec-init byp=1 init=(%lld,%#llx,%#llx) irq0=(%lld,%#llx,%#llx) "
+			    "pt=%#x->%#x fst=%#x->%#x/%#x\n",
+			    (long long)rc1, (unsigned long long)r_init.r0, (unsigned long long)r_init.r1,
+			    (long long)rc2, (unsigned long long)r_irq.r0, (unsigned long long)r_irq.r1,
+			    pt_pre, pt_post, f0_pre, f0_post, f1_post);
+		}
+		gVcpReplyCustom = true; lck_mtx_unlock(&gVcpLock); return 0;
+	}
+	if (strcmp(cmd, "diag-ubepair") == 0) {
+		if (!gVcpCtx.lat_sampled || !gVcpCtx.fb_sampled || !gVcpCtx.p2a.idr.retired ||
+		    gVcpCtx.engine_held || gVcpCtx.dma_pending || !gUbeKva || !gIdrKva) {
+			lck_mtx_unlock(&gVcpLock); return VCP_ERR_NOT_READY;
+		}
+		uint8_t *bs = (uint8_t *)gIdrKva;
+		xnu_vcp_dcache_clean(NULL, bs, VCP_DISP_AU_BYTES);
+		xnu_vcp_dcache_clean(NULL, (void *)gUbeKva, sizeof(gVcpCtx.lat_prefix));
+		bool same = !memcmp(bs, kVcpH264SpsPps64, sizeof(kVcpH264SpsPps64)) &&
+		    !memcmp(bs+sizeof(kVcpH264SpsPps64), kVcpDispSlice, sizeof(kVcpDispSlice));
+		unsigned n = snprintf(gVcpReplyBuf,sizeof(gVcpReplyBuf),"au_match=%u",same ? 1u : 0u);
+		static const char hex[] = "0123456789abcdef";
+		for (unsigned j=0;j<2;++j) {
+			const uint8_t *p = j ? (const uint8_t *)gUbeKva : gVcpCtx.lat_prefix;
+			gVcpReplyBuf[n++] = ' ';
+			for (unsigned i=0;i<sizeof(gVcpCtx.lat_prefix);++i) {
+				gVcpReplyBuf[n++] = hex[p[i]>>4];
+				gVcpReplyBuf[n++] = hex[p[i]&15];
+			}
+		}
+		gVcpReplyBuf[n]=0;
+		gVcpReplyCustom=true; lck_mtx_unlock(&gVcpLock); return 0;
+	}
+	if (strcmp(cmd, "diag-pixels") == 0) {
+		unsigned n = snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf), "verified=%u sampled=%u changed/tail", gVcpCtx.fb_verified,
+		    gVcpCtx.fb_sampled ? 1u : 0u);
+		for (unsigned f = 0; f < 10u && n < sizeof(gVcpReplyBuf); ++f)
+			n += snprintf(gVcpReplyBuf+n, sizeof(gVcpReplyBuf)-n, " %u/%u",
+			    gVcpCtx.fb_changed[f], gVcpCtx.fb_tail[f]);
+		gVcpReplyCustom = true;
+		lck_mtx_unlock(&gVcpLock);
+		return 0;
+	}
+	if (strcmp(cmd, "diag-fbhash") == 0) {
+		static uint32_t kCrcTbl[256];
+		static bool kCrcReady;
+		if (!kCrcReady) {
+			for (uint32_t i = 0; i < 256u; ++i) {
+				uint32_t c = i;
+				for (unsigned b = 0; b < 8u; ++b)
+					c = (c & 1u) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+				kCrcTbl[i] = c;
+			}
+			kCrcReady = true;
+		}
+		if (!gVcpCtx.fb_sampled || !gVcpCtx.fb_probe || !gVcpCtx.p2a.idr.retired ||
+		    gVcpCtx.dma_pending || gVcpCtx.engine_held) {
+			snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf), "fbhash unavail\n");
+			gVcpReplyCustom = true;
+			lck_mtx_unlock(&gVcpLock);
+			return 0;
+		}
+		uint32_t stride_b = (gVcpCtx.fb_pages_per_buf ? gVcpCtx.fb_pages_per_buf : 2u) * VCP_PAGE_4K;
+		uint32_t vis_b = gVcpCtx.fb_probe_bytes ? gVcpCtx.fb_probe_bytes : 6144u;
+		uint32_t bw = gVcpCtx.p2a.vsi_buf_w, bh = gVcpCtx.p2a.vsi_buf_h;
+		uint32_t cw = gVcpCtx.p2a.vsi_pic_w;
+		uint32_t bd = gVcpCtx.p2a.vsi_bitdepth ? gVcpCtx.p2a.vsi_bitdepth : 8u;
+		uint32_t fcc = gVcpCtx.p2a.vsi_fourcc;
+		uint32_t ch = (cw == 1920u) ? 1080u : ((cw == 1280u) ? 720u : ((cw == 320u) ? 180u : gVcpCtx.p2a.vsi_pic_h));
+		bool is10 = (bd == 10u);
+		bool can_m2cs = (!is10 && fcc == 0x5343324du && bw == 1920u && bh == 1088u &&
+		    cw == 1920u && ch == 1080u && vis_b >= 3146048u);
+		bool can_detile = (!is10 && !can_m2cs && bw >= cw && bh >= ch && cw >= 16u && ch >= 2u &&
+		    (bw & 15u) == 0u && (cw & 15u) == 0u && (ch & 1u) == 0u &&
+		    (uint64_t)bw * bh + (uint64_t)bw * (bh / 2u) <= vis_b);
+		bool can_detile10 = (is10 && bw >= cw && bh >= ch && cw >= 16u && ch >= 2u &&
+		    (bw & 15u) == 0u && (cw & 15u) == 0u && (ch & 1u) == 0u &&
+		    ((uint64_t)bw * bh * 15u) / 8u <= vis_b);
+		size_t n = (size_t)snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
+		    "fbhash codec=%u bd=%u fcc=%#x pic=%ux%u buf=%ux%u vis=%u y/c=(%u,%u) crop=%ux%u detile=%u\n",
+		    gVcpCtx.codec_id ? gVcpCtx.codec_id : 1u, bd, fcc,
+		    gVcpCtx.p2a.vsi_pic_w, gVcpCtx.p2a.vsi_pic_h, bw, bh, vis_b,
+		    gVcpCtx.p2a.vsi_y_sz, gVcpCtx.p2a.vsi_c_sz, cw, ch,
+		    can_m2cs ? 2u : (can_detile ? 1u : (can_detile10 ? 10u : 0u)));
+		for (unsigned f = 0; f < 10u && n + 100u < sizeof(gVcpReplyBuf); ++f) {
+			if (!gVcpCtx.fb_changed[f]) continue;
+			const uint8_t *d = gVcpCtx.fb_probe + (size_t)stride_b * f;
+			uint32_t c_all = 0xffffffffu, c_y = 0xffffffffu, c_u = 0xffffffffu, c_v = 0xffffffffu;
+			if (can_m2cs) {
+				uint32_t m2_err = 0u;
+				for (uint32_t s = 0u; s < ch / 4u; ++s) {
+					uint32_t ty = s >> 3, sub = s & 7u;
+					for (uint32_t tx = 0u; tx < 120u; ++tx) {
+						uint32_t idx = (ty * 120u + tx) * 8u + sub;
+						m2_err |= vcp_m2cs_expand_blk(d, gM2csStrip + tx * 64u, idx);
+					}
+					for (uint32_t r4 = 0u; r4 < 4u; ++r4) {
+						for (uint32_t tx = 0u; tx < 120u; ++tx) {
+							const uint8_t *p = gM2csStrip + tx * 64u + r4 * 16u;
+							for (uint32_t k = 0u; k < 16u; ++k) {
+								uint8_t v = p[k];
+								c_all = kCrcTbl[(c_all ^ v) & 0xffu] ^ (c_all >> 8);
+								c_y = kCrcTbl[(c_y ^ v) & 0xffu] ^ (c_y >> 8);
+							}
+						}
+					}
+				}
+				for (uint32_t s = 0u; s < (ch / 2u) / 4u; ++s) {
+					uint32_t ty = s >> 2, sub = s & 3u;
+					for (uint32_t tx = 0u; tx < 120u; ++tx) {
+						uint32_t idx = 32640u + (ty * 120u + tx) * 4u + sub;
+						m2_err |= vcp_m2cs_expand_blk(d, gM2csStrip + tx * 64u, idx);
+					}
+					for (uint32_t r4 = 0u; r4 < 4u; ++r4) {
+						for (uint32_t tx = 0u; tx < 120u; ++tx) {
+							const uint8_t *p = gM2csStrip + tx * 64u + r4 * 16u;
+							for (uint32_t k = 0u; k < 16u; k += 2u) {
+								uint8_t v = p[k];
+								c_all = kCrcTbl[(c_all ^ v) & 0xffu] ^ (c_all >> 8);
+								c_u = kCrcTbl[(c_u ^ v) & 0xffu] ^ (c_u >> 8);
+							}
+						}
+					}
+				}
+				for (uint32_t s = 0u; s < (ch / 2u) / 4u; ++s) {
+					uint32_t ty = s >> 2, sub = s & 3u;
+					for (uint32_t tx = 0u; tx < 120u; ++tx) {
+						uint32_t idx = 32640u + (ty * 120u + tx) * 4u + sub;
+						m2_err |= vcp_m2cs_expand_blk(d, gM2csStrip + tx * 64u, idx);
+					}
+					for (uint32_t r4 = 0u; r4 < 4u; ++r4) {
+						for (uint32_t tx = 0u; tx < 120u; ++tx) {
+							const uint8_t *p = gM2csStrip + tx * 64u + r4 * 16u;
+							for (uint32_t k = 1u; k < 16u; k += 2u) {
+								uint8_t v = p[k];
+								c_all = kCrcTbl[(c_all ^ v) & 0xffu] ^ (c_all >> 8);
+								c_v = kCrcTbl[(c_v ^ v) & 0xffu] ^ (c_v >> 8);
+							}
+						}
+					}
+				}
+				n += (size_t)snprintf(gVcpReplyBuf + n, sizeof(gVcpReplyBuf) - n,
+				    "fb%u chg=%u tail=%u err=%u i420=%08x y=%08x u=%08x v=%08x\n",
+				    f, gVcpCtx.fb_changed[f], gVcpCtx.fb_tail[f], m2_err,
+				    c_all ^ 0xffffffffu, c_y ^ 0xffffffffu, c_u ^ 0xffffffffu, c_v ^ 0xffffffffu);
+			} else if (can_detile) {
+				uint32_t tx_cnt = bw / 16u, y_plane = bw * bh, c_tx = cw / 16u;
+				for (uint32_t row = 0; row < ch; ++row) {
+					uint32_t ty = row / 32u, ry = row & 31u;
+					for (uint32_t tx = 0; tx < c_tx; ++tx) {
+						const uint8_t *p = d + ((ty * tx_cnt + tx) * 512u) + ry * 16u;
+						for (uint32_t k = 0; k < 16u; ++k) {
+							uint8_t v = p[k];
+							c_all = kCrcTbl[(c_all ^ v) & 0xffu] ^ (c_all >> 8);
+							c_y = kCrcTbl[(c_y ^ v) & 0xffu] ^ (c_y >> 8);
+						}
+					}
+				}
+				for (uint32_t row = 0; row < ch / 2u; ++row) {
+					uint32_t ty = row / 16u, ry = row & 15u;
+					for (uint32_t tx = 0; tx < c_tx; ++tx) {
+						const uint8_t *p = d + y_plane + ((ty * tx_cnt + tx) * 256u) + ry * 16u;
+						for (uint32_t k = 0; k < 16u; k += 2u) {
+							uint8_t v = p[k];
+							c_all = kCrcTbl[(c_all ^ v) & 0xffu] ^ (c_all >> 8);
+							c_u = kCrcTbl[(c_u ^ v) & 0xffu] ^ (c_u >> 8);
+						}
+					}
+				}
+				for (uint32_t row = 0; row < ch / 2u; ++row) {
+					uint32_t ty = row / 16u, ry = row & 15u;
+					for (uint32_t tx = 0; tx < c_tx; ++tx) {
+						const uint8_t *p = d + y_plane + ((ty * tx_cnt + tx) * 256u) + ry * 16u;
+						for (uint32_t k = 1u; k < 16u; k += 2u) {
+							uint8_t v = p[k];
+							c_all = kCrcTbl[(c_all ^ v) & 0xffu] ^ (c_all >> 8);
+							c_v = kCrcTbl[(c_v ^ v) & 0xffu] ^ (c_v >> 8);
+						}
+					}
+				}
+				n += (size_t)snprintf(gVcpReplyBuf + n, sizeof(gVcpReplyBuf) - n,
+				    "fb%u chg=%u tail=%u i420=%08x y=%08x u=%08x v=%08x\n",
+				    f, gVcpCtx.fb_changed[f], gVcpCtx.fb_tail[f],
+				    c_all ^ 0xffffffffu, c_y ^ 0xffffffffu, c_u ^ 0xffffffffu, c_v ^ 0xffffffffu);
+			} else if (can_detile10) {
+				/* MTST (0x5453544d): 16x32 Y (640B) / 16x16 UV (320B), each 16x4 sub-block = 80B:
+				 * bytes [0..15] = col-major 2-bit LSBs (lsb_r0), bytes [16..79] = 4x16 8-bit MSBs -> P010LE. */
+				uint32_t tx_cnt = bw / 16u, c_tx = cw / 16u;
+				uint32_t y_plane_10 = (bw * bh * 5u) / 4u;
+				uint32_t c_raw = 0xffffffffu, c_p010 = 0xffffffffu;
+				for (uint32_t k = 0; k < vis_b; ++k) {
+					c_raw = kCrcTbl[(c_raw ^ d[k]) & 0xffu] ^ (c_raw >> 8);
+				}
+				for (uint32_t row = 0; row < ch; ++row) {
+					uint32_t ty = row / 32u, ry = row & 31u;
+					uint32_t sub_i = ry >> 2, r4 = ry & 3u, sh = r4 * 2u;
+					for (uint32_t tx = 0; tx < c_tx; ++tx) {
+						const uint8_t *sub = d + ((ty * tx_cnt + tx) * 640u) + sub_i * 80u;
+						const uint8_t *msb = sub + 16u + r4 * 16u;
+						for (uint32_t c = 0; c < 16u; ++c) {
+							uint16_t p010 = (uint16_t)((((uint32_t)msb[c] << 2) | (((uint32_t)sub[c] >> sh) & 3u)) << 6);
+							uint8_t lo = (uint8_t)(p010 & 0xffu), hi = (uint8_t)(p010 >> 8);
+							c_p010 = kCrcTbl[(c_p010 ^ lo) & 0xffu] ^ (c_p010 >> 8);
+							c_p010 = kCrcTbl[(c_p010 ^ hi) & 0xffu] ^ (c_p010 >> 8);
+						}
+					}
+				}
+				const uint8_t *uv_10 = gVcpCtx.p2a.vsi_c_sz
+				    ? (d + (((size_t)gVcpCtx.p2a.vsi_y_sz + 4095u) & ~(size_t)4095u))
+				    : (d + y_plane_10);
+				for (uint32_t row = 0; row < ch / 2u; ++row) {
+					uint32_t ty = row / 16u, ry = row & 15u;
+					uint32_t sub_i = ry >> 2, r4 = ry & 3u, sh = r4 * 2u;
+					for (uint32_t tx = 0; tx < c_tx; ++tx) {
+						const uint8_t *sub = uv_10 + ((ty * tx_cnt + tx) * 320u) + sub_i * 80u;
+						const uint8_t *msb = sub + 16u + r4 * 16u;
+						for (uint32_t c = 0; c < 16u; ++c) {
+							uint16_t p010 = (uint16_t)((((uint32_t)msb[c] << 2) | (((uint32_t)sub[c] >> sh) & 3u)) << 6);
+							uint8_t lo = (uint8_t)(p010 & 0xffu), hi = (uint8_t)(p010 >> 8);
+							c_p010 = kCrcTbl[(c_p010 ^ lo) & 0xffu] ^ (c_p010 >> 8);
+							c_p010 = kCrcTbl[(c_p010 ^ hi) & 0xffu] ^ (c_p010 >> 8);
+						}
+					}
+				}
+				n += (size_t)snprintf(gVcpReplyBuf + n, sizeof(gVcpReplyBuf) - n,
+				    "fb%u chg=%u tail=%u raw=%08x p010=%08x\n",
+				    f, gVcpCtx.fb_changed[f], gVcpCtx.fb_tail[f],
+				    c_raw ^ 0xffffffffu, c_p010 ^ 0xffffffffu);
+			} else {
+				for (uint32_t k = 0; k < vis_b; ++k) {
+					uint8_t v = d[k];
+					c_all = kCrcTbl[(c_all ^ v) & 0xffu] ^ (c_all >> 8);
+				}
+				n += (size_t)snprintf(gVcpReplyBuf + n, sizeof(gVcpReplyBuf) - n,
+				    "fb%u chg=%u tail=%u raw=%08x h0=%02x%02x%02x%02x\n",
+				    f, gVcpCtx.fb_changed[f], gVcpCtx.fb_tail[f],
+				    c_all ^ 0xffffffffu, d[0], d[1], d[2], d[3]);
+			}
+		}
+		gVcpReplyCustom = true;
+		lck_mtx_unlock(&gVcpLock);
+		return 0;
+	}
+	if (strncmp(cmd, "diag-pxq", 8) == 0 && strlen(cmd) == 13 &&
+	    cmd[8] >= '0' && cmd[8] <= '9' && cmd[9] >= '0' && cmd[9] <= '9' &&
+	    cmd[10] >= '0' && cmd[10] <= '9' && cmd[11] >= '0' && cmd[11] <= '9' &&
+	    cmd[12] >= '0' && cmd[12] <= '9') {
+		unsigned f = (unsigned)(cmd[8] - '0');
+		uint32_t part = (uint32_t)(cmd[9] - '0') * 1000u + (uint32_t)(cmd[10] - '0') * 100u +
+		    (uint32_t)(cmd[11] - '0') * 10u + (uint32_t)(cmd[12] - '0');
+		uint32_t stride_b = (gVcpCtx.fb_pages_per_buf ? gVcpCtx.fb_pages_per_buf : 2u) * VCP_PAGE_4K;
+		uint32_t vis_b = gVcpCtx.fb_probe_bytes ? gVcpCtx.fb_probe_bytes : 6144u;
+		uint64_t off = (uint64_t)part * 480u;
+		if (off >= vis_b || !gVcpCtx.fb_sampled || !gVcpCtx.fb_changed[f] ||
+		    !gVcpCtx.fb_probe || !gVcpCtx.p2a.idr.retired || gVcpCtx.dma_pending || gVcpCtx.engine_held) {
+			lck_mtx_unlock(&gVcpLock); return EINVAL;
+		}
+		uint32_t take = (vis_b - (uint32_t)off >= 480u) ? 480u : (vis_b - (uint32_t)off);
+		const uint8_t *data = gVcpCtx.fb_probe + (size_t)stride_b * f + (size_t)off;
+		static const char hex[] = "0123456789abcdef";
+		for (uint32_t k = 0; k < take; ++k) {
+			gVcpReplyBuf[2u * k] = hex[data[k] >> 4];
+			gVcpReplyBuf[2u * k + 1u] = hex[data[k] & 15u];
+		}
+		gVcpReplyBuf[2u * take] = 0; gVcpReplyCustom = true;
+		lck_mtx_unlock(&gVcpLock); return 0;
+	}
+	/* Exactly one of 16 chunks per 64x64 output. No physical addresses
+	 * or arbitrary lengths accepted. */
+	if (strncmp(cmd, "diag-pxw", 8) == 0 && strlen(cmd) == 12 &&
+	    cmd[8] >= '0' && cmd[8] <= '9' && cmd[9] >= '0' && cmd[9] <= '2' &&
+	    cmd[10] >= '0' && cmd[10] <= '9' && cmd[11] >= '0' && cmd[11] <= '9') {
+		unsigned f = cmd[8]-'0', part = (cmd[9]-'0')*100u + (cmd[10]-'0')*10u + cmd[11]-'0';
+		uint32_t stride_b = (gVcpCtx.fb_pages_per_buf ? gVcpCtx.fb_pages_per_buf : 2u) * VCP_PAGE_4K;
+		uint32_t vis_b = gVcpCtx.fb_probe_bytes ? gVcpCtx.fb_probe_bytes : 6144u;
+		if ((uint64_t)(part + 1u) * 384u > vis_b || !gVcpCtx.fb_sampled || !gVcpCtx.fb_changed[f] ||
+		    !gVcpCtx.fb_probe || !gVcpCtx.p2a.idr.retired || gVcpCtx.dma_pending || gVcpCtx.engine_held) {
+			lck_mtx_unlock(&gVcpLock); return EINVAL;
+		}
+		const uint8_t *data = gVcpCtx.fb_probe + (size_t)stride_b * f + 384u * part;
+		static const char hex[] = "0123456789abcdef";
+		for (unsigned k = 0; k < 384u; ++k) {
+			gVcpReplyBuf[2*k] = hex[data[k] >> 4];
+			gVcpReplyBuf[2*k+1] = hex[data[k] & 15];
+		}
+		gVcpReplyBuf[768] = 0; gVcpReplyCustom = true;
+		lck_mtx_unlock(&gVcpLock); return 0;
+	}
+	if (strncmp(cmd, "diag-px", 7) == 0 && strlen(cmd) == 10 &&
+	    cmd[7] >= '0' && cmd[7] <= '9' && cmd[8] >= '0' && cmd[8] <= '1' &&
+	    cmd[9] >= '0' && cmd[9] <= '9') {
+		unsigned f = cmd[7]-'0', part = (cmd[8]-'0')*10u + cmd[9]-'0';
+		if (part >= 16 || !gVcpCtx.fb_sampled || !gVcpCtx.fb_changed[f] ||
+		    !gVcpCtx.fb_probe || !gVcpCtx.p2a.idr.retired || gVcpCtx.dma_pending || gVcpCtx.engine_held) {
+			lck_mtx_unlock(&gVcpLock);
+			return EINVAL;
+		}
+		const uint8_t *data = gVcpCtx.fb_probe + 8192u*f + 384u*part;
+		static const char hex[] = "0123456789abcdef";
+		for (unsigned k = 0; k < 384u; ++k) {
+			gVcpReplyBuf[2*k] = hex[data[k] >> 4];
+			gVcpReplyBuf[2*k+1] = hex[data[k] & 15];
+		}
+		gVcpReplyBuf[768] = 0;
+		gVcpReplyCustom = true;
+		lck_mtx_unlock(&gVcpLock);
+		return 0;
+	}
+	if (strcmp(cmd, "diag-engine") == 0) {
+		const struct vcp_p2a_init_res *p2 = &gVcpCtx.p2a;
+		const struct vcp_idr_result *ir = &p2->idr;
+		uint32_t fb_nz = 0, w0 = 0, w1 = 0;
+		uint32_t fbnz[10] = {0};
+		int first_fb = -1;
+		if (gIdrKva != 0) {
+			uint32_t bsp = gVcpCtx.bs_pages ? gVcpCtx.bs_pages : 1u;
+			uint32_t fbp = gVcpCtx.fb_pages_per_buf ? gVcpCtx.fb_pages_per_buf : 2u;
+			uint32_t vs_b = gVcpCtx.fb_probe_bytes ? gVcpCtx.fb_probe_bytes : 6144u;
+			FlushPoC_DcacheRegion(gIdrKva + (vm_offset_t)bsp * VCP_PAGE_4K, 10u * fbp * VCP_PAGE_4K);
+			for (uint32_t f = 0; f < 10u; f++) {
+				const uint8_t *fb = (const uint8_t *)(gIdrKva + (vm_offset_t)(bsp + fbp * f) * VCP_PAGE_4K);
+				for (uint32_t i = 0; i < vs_b; i++) if (fb[i] && (!gVcpCtx.fb_probe || fb[i] != 0xa0u+f)) fbnz[f]++;
+				fb_nz += fbnz[f];
+				if (first_fb < 0 && fbnz[f] > 0u) {
+					first_fb = (int)f;
+					memcpy(&w0, fb, 4u); memcpy(&w1, fb + 4u, 4u);
+				}
+			}
+		}
+		snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
+		    "engine cb_mask=%#x cb_cnt=%u last=%#x held=%#x dma_pend=%#x stg=%u rc=%d "
+		    "acked=%u st=%d err=%#x disp=%u free=(%u,%u) put=%u/%u dr=%u/%u un=%#x fb_nz=%u w=(%#x,%#x) seq=[%x,%x,%x,%x,%x,%x] dpt=%#x fb=%d nz=[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u]\n",
+		    gVcpCtx.engine_cb_mask, gVcpCtx.engine_cb_count, gVcpCtx.engine_last_msg,
+		    gVcpCtx.engine_held, gVcpCtx.dma_pending, p2->stage, p2->rc,
+		    ir->acked ? 1u : 0u, ir->status, ir->error_map, ir->fb_display,
+		    ir->bs_free, ir->fb_free, ir->put_seen, ir->put_sent, ir->drain_sent ? 1u : 0u, ir->drain_acked ? 1u : 0u, p2->unexpected_msg_id, fb_nz, w0, w1, gVcpCtx.engine_seq[0], gVcpCtx.engine_seq[1], gVcpCtx.engine_seq[2], gVcpCtx.engine_seq[3], gVcpCtx.engine_seq[4], gVcpCtx.engine_seq[5], gVcpCtx.disp_pt_rb, first_fb, fbnz[0], fbnz[1], fbnz[2], fbnz[3], fbnz[4], fbnz[5], fbnz[6], fbnz[7], fbnz[8], fbnz[9]);
+		gVcpReplyCustom = true; lck_mtx_unlock(&gVcpLock); return 0;
+	}
+	if (strcmp(cmd, "diag-hw-ro") == 0) {
+		const struct vcp_hw_ro_snap *h = &gVcpCtx.hw_ro;
+		uint32_t sd[4] = {0}, sm[4] = {0}, sy[4] = {0}, s2[4] = {0};
+		uint32_t e6c = xnu_vcp_mmio_rd(NULL, VCP_SPM_BASE + VCP_SPM_MM_INFRA_OFF);
+		uint32_t cg0 = xnu_vcp_mmio_rd(NULL, VCP_MMINFRA_CFG_BASE + VCP_MMINFRA_CG0_STA_OFF);
+		int smi_ok = 0;
+		if (vcp_spm_mminfra_is_on(e6c) && vcp_bclk_is_on(cg0)) {
+			vm_offset_t k0 = ml_io_map_unmappable(0x1e800000ull, 0x4000u, VCP_WIMG_IO);
+			vm_offset_t k8 = ml_io_map_unmappable(0x1e808000ull, 0x4000u, VCP_WIMG_IO);
+			vm_offset_t kc = ml_io_map_unmappable(0x1e80c000ull, 0x4000u, VCP_WIMG_IO);
+			if (k0 && k8 && kc) {
+				const volatile uint32_t *dc = (const volatile uint32_t *)(k0 + 0x1000u);
+				const volatile uint32_t *yc = (const volatile uint32_t *)(k8 + 0x3000u);
+				const volatile uint32_t *c2 = (const volatile uint32_t *)(kc + 0x0000u);
+				const volatile uint32_t *mc = (const volatile uint32_t *)(kc + 0x3000u);
+				sd[0]=dc[0x100>>2]; sd[1]=dc[0x220>>2]; sd[2]=dc[0x300>>2]; sd[3]=dc[0x444>>2];
+				sm[0]=mc[0x100>>2]; sm[1]=mc[0x220>>2]; sm[2]=mc[0x300>>2]; sm[3]=mc[0x444>>2];
+				sy[0]=yc[0x100>>2]; sy[1]=yc[0x220>>2]; sy[2]=yc[0x300>>2]; sy[3]=yc[0x444>>2];
+				s2[0]=c2[0x100>>2]; s2[1]=c2[0x244>>2]; s2[2]=c2[0x300>>2]; s2[3]=c2[0x444>>2];
+				__asm__ volatile ("dsb sy" ::: "memory");
+				smi_ok = 1;
+			}
+			if (k0) ml_io_unmap(k0, 0x4000u);
+			if (k8) ml_io_unmap(k8, 0x4000u);
+			if (kc) ml_io_unmap(kc, 0x4000u);
+		}
+		snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
+		    "lat(%u)=(%#x,%#x,%#x,%#x,%#x) core(%u) bsta=%#x mc=(%u,%u,y=%#x,c=%#x)\n"
+		    "vld=(vs=%#x,ve=%#x,wp=%#x,rp=%#x,lim=%#x,cyc=%#x)\n"
+		    "avc=(bit=%#x,emsg=%#x,done=%#x,eacc=%#x,ferr=%#x)\n"
+		    "fsm=(%#x,%#x,%#x,%#x,%#x) crc=(res=%#x,bs=%#x)\n"
+		    "lpre(%u) l4=(%#x,%#x,%#x,%#x) l5=(%#x,%#x,%#x,%#x)\n"
+		    "smi(%d) disp=(%#x,%#x,%#x,%#x) mdp=(%#x,%#x,%#x,%#x) sys=(%#x,%#x,%#x,%#x) s2=(%#x,%#x,%#x,%#x)\n",
+		    h->lat_valid?1u:0u, h->lat_wdma[0],h->lat_wdma[1],h->lat_wdma[2],h->lat_wdma[3],h->lat_wdma[4],
+		    h->core_valid?1u:0u, h->core_bsta, h->core_mc[0],h->core_mc[1],h->core_mc[2],h->core_mc[3],
+		    h->core_vld[0],h->core_vld[1],h->core_vld[2],h->core_vld[3],h->core_vld[4],h->core_vld[5],
+		    h->core_avc[0],h->core_avc[1],h->core_avc[2],h->core_avc[3],h->core_avc[4],
+		    h->core_avc[5],h->core_avc[6],h->core_avc[7],h->core_avc[8],h->core_avc[9],
+		    h->core_avc[10],h->core_avc[11],
+		    h->larb_valid?1u:0u, h->l4_pre[0],h->l4_pre[1],h->l4_pre[2],h->l4_pre[3],
+		    h->l5_pre[0],h->l5_pre[1],h->l5_pre[2],h->l5_pre[3],
+		    smi_ok, sd[0],sd[1],sd[2],sd[3], sm[0],sm[1],sm[2],sm[3],
+		    sy[0],sy[1],sy[2],sy[3], s2[0],s2[1],s2[2],s2[3]);
+		gVcpReplyCustom = true; lck_mtx_unlock(&gVcpLock); return 0;
+	}
+	if (strcmp(cmd, "diag-core-live") == 0) {
+		const struct vcp_hw_ro_snap *h = &gVcpCtx.hw_ro;
+		const struct vcp_p2a_init_res *pr = &gVcpCtx.p2a;
+		uint64_t hws[6] = {0}; uint32_t hwb[6] = {0}, hn = 0u;
+		for (uint32_t k = 0; k < pr->c005_t0_count && hn < 6u; k++) {
+			if (pr->d8_slot_type[k] == VCP_VDEC_MEM_TYPE_HW) {
+				hws[hn] = pr->d8_slot_iova[k]; hwb[hn] = pr->d8_slot_bytes[k]; hn++;
+			}
+		}
+		snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
+		    "live(%u) wait=%uus hw_cur=%u/%u\n"
+		    "mc=(w=%#x,h=%#x,r88=%#x,y=%#x,c=%#x,p=%#x,mbw=%#x,mbh=%#x,y64=%#x)\n"
+		    "pp=(r3=%#x,r9=%#x,y=%#x,c=%#x,fmt=%#x)\n"
+		    "vld=(rp=%#x,vs=%#x,ve=%#x,wp=%#x,rpc=%#x)\n"
+		    "avc=(r21=%#x,r27=%#x,done=%#x,ferr=%#x)\n"
+		    "smi_pre(%u) sys=(%#x,%#x,%#x,%#x) s2=(%#x,%#x,%#x,%#x)\n"
+		    "hw0..5=(%#llx:%u,%#llx:%u,%#llx:%u,%#llx:%u,%#llx:%u,%#llx:%u)\n",
+		    h->live_valid?1u:0u, h->live_wait_us, pr->hw_pages, pr->hw_iova_cursor,
+		    h->live_mc[0],h->live_mc[1],h->live_mc[2],h->live_mc[3],h->live_mc[4],
+		    h->live_mc[5],h->live_mc[6],h->live_mc[7],h->live_mc[8],
+		    h->live_pp[0],h->live_pp[1],h->live_pp[2],h->live_pp[3],h->live_pp[4],
+		    h->live_vld[0],h->live_vld[1],h->live_vld[2],h->live_vld[3],h->live_vld[4],
+		    h->live_avc[0],h->live_avc[1],h->live_avc[2],h->live_avc[3],
+		    h->smi_sys_saved?1u:0u, h->sys_pre[0],h->sys_pre[1],h->sys_pre[2],h->sys_pre[3],
+		    h->s2_pre[0],h->s2_pre[1],h->s2_pre[2],h->s2_pre[3],
+		    (unsigned long long)hws[0],hwb[0],(unsigned long long)hws[1],hwb[1],
+		    (unsigned long long)hws[2],hwb[2],(unsigned long long)hws[3],hwb[3],
+		    (unsigned long long)hws[4],hwb[4],(unsigned long long)hws[5],hwb[5]);
+		gVcpReplyCustom = true; lck_mtx_unlock(&gVcpLock); return 0;
+	}
+	if (strcmp(cmd, "diag-vcplog") == 0 || strncmp(cmd, "diag-vcplog-", 12) == 0) {
+		const struct vcp_hw_ro_snap *h = &gVcpCtx.hw_ro;
+		if (!gDataKva[2]) {
+			snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
+			    "vcplog unavail init_rc=%d en_rc=%d l524=(%#x,%#x)\n",
+			    h->vcp_log_init_rc, h->vcp_log_en_rc, h->l4_524_pre, h->l5_524_pre);
+			gVcpReplyCustom = true; lck_mtx_unlock(&gVcpLock); return 0;
+		}
+		FlushPoC_DcacheRegion(gDataKva[2], 0x100040u);
+		__asm__ volatile ("dsb sy" ::: "memory");
+		const uint32_t *hdr = (const uint32_t *)gDataKva[2];
+		uint32_t rpos = hdr[8], wpos = hdr[9];
+		const uint8_t *buf = (const uint8_t *)gDataKva[2] + 0x40u;
+		uint32_t blen = 0x100000u;
+		uint32_t avail = (wpos <= blen) ? wpos : blen;
+		if (strcmp(cmd, "diag-vcplog") == 0) {
+			snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
+			    "vcplog init_rc=%d en_rc=%d l524=(%#x,%#x) "
+			    "hdr=(%#x,%#x,%#x,%#x,%#x) pos=(w=%u,r=%u) "
+			    "sram=(%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x) "
+			    "ffa4=(chk=%u,fail=%u,va=%#llx,ns=%#x,d8max=%#llx)\n",
+			    h->vcp_log_init_rc, h->vcp_log_en_rc, h->l4_524_pre, h->l5_524_pre,
+			    hdr[0], hdr[1], hdr[3], hdr[4], hdr[5], wpos, rpos,
+			    h->vcp_log_sram[0], h->vcp_log_sram[1], h->vcp_log_sram[2], h->vcp_log_sram[3],
+			    h->vcp_log_sram[4], h->vcp_log_sram[5], h->vcp_log_sram[6], h->vcp_log_sram[7],
+			    h->ffa4_checked, h->ffa4_fail_cnt,
+			    (unsigned long long)h->ffa4_fail_iova, h->ffa4_fail_ns,
+			    (unsigned long long)h->d8_max_iova);
+		} else {
+			uint32_t chunk = 0u;
+			for (const char *q = cmd + 12; *q >= '0' && *q <= '9'; q++)
+				chunk = chunk * 10u + (uint32_t)(*q - '0');
+			uint32_t start = chunk * 900u;
+			if (start >= avail) {
+				snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf), "EOF w=%u\n", wpos);
+			} else {
+				uint32_t n = avail - start;
+				if (n > 900u) n = 900u;
+				uint32_t pos = 0u;
+				for (uint32_t k = 0u; k < n && pos + 2u < sizeof(gVcpReplyBuf); k++) {
+					uint8_t c = buf[start + k];
+					if (c == '\n' || c == '\t' || (c >= 32u && c < 127u))
+						gVcpReplyBuf[pos++] = (char)c;
+					else if (c != '\r' && c != 0u)
+						gVcpReplyBuf[pos++] = '.';
+				}
+				gVcpReplyBuf[pos] = '\0';
+			}
+		}
+		gVcpReplyCustom = true; lck_mtx_unlock(&gVcpLock); return 0;
+	}
+	if (strcmp(cmd, "diag-dump") == 0) {
+		const struct vcp_p2a_init_res *p2 = &gVcpCtx.p2a;
+		const struct vcp_idr_result *ir = &p2->idr;
+		uint32_t y_hits=0, y_off=0, fb_refs=0, fb_off=0, fb_mask=0;
+		uint32_t u_nz=0,u_o=0,u0=0,u1=0,d_nz=0,d_o=0,d0=0,d1=0,au_nz=0;
+		if (gUbeKva) {
+			FlushPoC_DcacheRegion(gUbeKva, VCP_D1_UBE_BYTES);
+			const uint8_t *u = (const uint8_t *)gUbeKva;
+			for (uint32_t i=0; i<VCP_D1_UBE_BYTES; i++) if (u[i]) { if (!u_nz) { u_o=i; uint32_t a=i&~3u; if (a+8u<=VCP_D1_UBE_BYTES) { memcpy(&u0,u+a,4); memcpy(&u1,u+a+4,4); } } u_nz++; }
+		}
+		if (gD8WorkKva && p2->d8_pages_used) {
+			uint32_t nb = p2->d8_pages_used * VCP_PAGE_4K;
+			if (nb > VCP_D8_WORK_PAGES * VCP_PAGE_4K) nb = VCP_D8_WORK_PAGES * VCP_PAGE_4K;
+			FlushPoC_DcacheRegion(gD8WorkKva, nb);
+			const uint8_t *d = (const uint8_t *)gD8WorkKva;
+			/* Look for aligned copies of the known test pattern and DMA addresses.
+			 * Never dereference a value found in firmware memory. */
+			if (ir->retired && ir->fb_iova && !gVcpCtx.dma_pending && !gVcpCtx.engine_held) {
+				for (uint32_t i=0; i+4u<=nb; i+=4u) {
+					uint32_t word;
+					memcpy(&word,d+i,4);
+					uint64_t delta = (uint64_t)word - ir->fb_iova;
+					if (delta < 81920u && !(delta & 8191u)) {
+						if (!fb_refs++) fb_off=i;
+						fb_mask |= 1u << (delta >> 13);
+					}
+					if (word == (gVcpCtx.enable_disp_iommu ? 0x7f7f7f7fu : 0x51515151u) && !(i & 63u) && i+64u<=nb) {
+						unsigned j=4;
+						while (j<64u && d[i+j]==d[i]) ++j;
+						if (j==64u && !y_hits++) y_off=i;
+					}
+				}
+			}
+			for (uint32_t i=0; i<nb; i++) if (d[i]) { if (!d_nz) { d_o=i; uint32_t a=i&~3u; if (a+8u<=nb) { memcpy(&d0,d+a,4); memcpy(&d1,d+a+4,4); } } d_nz++; }
+		}
+		if (gIdrKva) { const uint8_t *a=(const uint8_t *)gIdrKva; for (uint32_t i=0;i<256u;i++) if (a[i]) au_nz++; }
+		uint32_t dr[12]={0}, rd=0, wr=0, cnt=0;
+		if (gDataKva[0] && p2->vsi_offset + VCP_VDEC_VSI_BYTES <= gVcpCtx.regions[0].payload_bytes) {
+			const uint8_t *vsi = (const uint8_t *)gDataKva[0] + p2->vsi_offset;
+			FlushPoC_DcacheRegion((vm_offset_t)vsi, VCP_VDEC_VSI_BYTES);
+			memcpy(&rd,vsi+0x1a20u,4); memcpy(&wr,vsi+0x1a24u,4); memcpy(&cnt,vsi+0x1a28u,4);
+			memcpy(dr,vsi+0xe20u,sizeof(dr));
+		}
+		snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
+		    "dump fb_map=(%#llx,%#llx,%#llx) fb_iova=%#llx pa0=%#llx pa1=%#llx au_nz=%u\n"
+		    "ube_nz=%u@%#x(%#x,%#x) d8_nz=%u@%#x(%#x,%#x)\n"
+		    "d8_y64=%u@%#x fb_refs=%u@%#x mask=%#x\n"
+		    "disp=(%u,%u,%u) e0=[%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x,%#x]\n"
+		    "eus=[%u,%u,%u,%u] irq=(lat=%#x,core=%#x) vb=(%#x,%#x) dmmu=(%#x,%#x,%#x,%#x) l4o=(%#x,%#x,%#x,%#x) l5o=(%#x,%#x,%#x,%#x)\n",
+		    (unsigned long long)ir->fb_map.r0,(unsigned long long)ir->fb_map.r1,(unsigned long long)ir->fb_map.r2,
+		    (unsigned long long)ir->fb_iova,(unsigned long long)gIdrPas[1],(unsigned long long)gIdrPas[2],au_nz,
+		    u_nz,u_o,u0,u1,d_nz,d_o,d0,d1,y_hits,y_off,fb_refs,fb_off,fb_mask,rd,wr,cnt,
+		    dr[0],dr[1],dr[2],dr[3],dr[4],dr[5],dr[6],dr[7],dr[8],dr[9],dr[10],dr[11],
+		    gVcpCtx.engine_us[0],gVcpCtx.engine_us[1],gVcpCtx.engine_us[2],gVcpCtx.engine_us[3],
+		    gVcpCtx.lat_irq_sta,gVcpCtx.core_irq_sta,gVcpCtx.lat_vdec_base,gVcpCtx.core_vdec_base,
+		    gVcpCtx.disp_mmu_fst0,gVcpCtx.disp_mmu_fst1,gVcpCtx.disp_mmu_fva0,gVcpCtx.disp_mmu_fva1,
+		    gVcpCtx.l4_ostdl[0],gVcpCtx.l4_ostdl[1],gVcpCtx.l4_ostdl[2],gVcpCtx.l4_ostdl[3],
+		    gVcpCtx.l5_ostdl[0],gVcpCtx.l5_ostdl[1],gVcpCtx.l5_ostdl[2],gVcpCtx.l5_ostdl[3]);
+		gVcpReplyCustom = true; lck_mtx_unlock(&gVcpLock); return 0;
 	}
 	if (strcmp(cmd, "diag-btrk-ro") == 0) {
 		uint32_t e6c = xnu_vcp_mmio_rd(NULL, VCP_SPM_BASE + VCP_SPM_MM_INFRA_OFF);
@@ -1156,6 +2466,19 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 				    gVcpCtx.last_spm_f34, gVcpCtx.last_spm_f38);
 				vcp_log_p1a2_traces();
 				vcp_log_ro_diag();
+				memset(gD8Probe, 0, sizeof(gD8Probe));
+				if (gD8WorkKva != 0) {
+					const struct vcp_p2a_init_res *p2 = &gVcpCtx.p2a;
+					uint32_t nb = p2->d8_pages_used * VCP_PAGE_4K;
+					if (nb > 0u && nb <= VCP_D8_WORK_PAGES * VCP_PAGE_4K) {
+						FlushPoC_DcacheRegion(gD8WorkKva, (unsigned)nb);
+						const uint8_t *db = (const uint8_t *)gD8WorkKva;
+						if (p2->c005_t0_count > 3u) { uint32_t o = (uint32_t)(p2->d8_slot_iova[3] - VCP_DOM8_IOVA_BASE); if (o + 4u <= nb) memcpy(&gD8Probe[0], db + o, 4u); }
+						if (p2->c005_t0_count > 4u) { uint32_t o = (uint32_t)(p2->d8_slot_iova[4] - VCP_DOM8_IOVA_BASE); if (o + 0x5cu <= nb) { memcpy(&gD8Probe[1], db + o, 4u); memcpy(&gD8Probe[3], db + o + 0x58u, 4u); } }
+						if (p2->c005_t0_count > 5u) { uint32_t o = (uint32_t)(p2->d8_slot_iova[5] - VCP_DOM8_IOVA_BASE); if (o + 0xcu <= nb) { memcpy(&gD8Probe[2], db + o, 4u); memcpy(&gD8Probe[4], db + o + 8u, 4u); } }
+					}
+				}
+				gD8Probe[5] = gVcpCtx.p2a.vsi_result;
 				vcp_release_buffers_locked();
 			} else {
 				gVcpCtx.last_error = rc;
@@ -1205,61 +2528,221 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		lck_mtx_unlock(&gVcpLock);
 		return 0;
 	}
-	if (strcmp(cmd, "p2a-init-cold") == 0 || strcmp(cmd, "p2a-sps-cold") == 0) {
-		bool do_sps = (strcmp(cmd, "p2a-sps-cold") == 0);
+	bool do_lat_map = (strcmp(cmd, "p2b-lat-map-cold") == 0);
+	bool do_1080 = (strcmp(cmd, "p2b-lat-1080-cold") == 0);
+	bool do_hevc720_10b = (strcmp(cmd, "p2b-lat-hevc-720-10b-cold") == 0);
+	bool do_720 = (strcmp(cmd, "p2b-lat-720-cold") == 0);
+	bool do_hevc320 = (strcmp(cmd, "p2b-lat-hevc-320-cold") == 0);
+	bool do_320 = (strcmp(cmd, "p2b-lat-320-cold") == 0);
+	bool do_multi = do_1080 || do_hevc720_10b || do_720 || do_hevc320 || do_320 || (strcmp(cmd, "p2b-lat-multi-cold") == 0);
+	bool do_disp = do_multi || (strcmp(cmd, "p2b-lat-disp-cold") == 0);
+	bool do_fire = do_disp || (strcmp(cmd, "p2b-lat-fire-cold") == 0);
+	bool do_d5 = do_fire || (strcmp(cmd, "p2b-d5-cold") == 0);
+	bool do_cycle = do_d5 || (strcmp(cmd, "p2b-lat-pwr-cold") == 0);
+	bool do_hw = do_cycle || (strcmp(cmd, "p2b-hw-cold") == 0);
+	bool do_split = do_hw || (strcmp(cmd, "p2b-fb-cold") == 0);
+	bool do_au = do_split || do_lat_map || (strcmp(cmd, "p2b-au-cold") == 0);
+	bool do_idr = do_au || (strcmp(cmd, "p2b-idr-cold") == 0);
+	bool do_ube = do_idr || (strcmp(cmd, "p2a-sps-ube-cold") == 0);
+	if (do_ube || strcmp(cmd, "p2a-init-cold") == 0 || strcmp(cmd, "p2a-sps-cold") == 0 ||
+	    strcmp(cmd, "p2a-sps-pwr-cold") == 0) {
+		bool do_sps_pwr = (strcmp(cmd, "p2a-sps-pwr-cold") == 0);
+		bool do_sps = do_ube || do_sps_pwr || (strcmp(cmd, "p2a-sps-cold") == 0);
+		bool big_bs = (do_1080 || do_hevc720_10b || do_720);
+		uint32_t bs_p = big_bs ? VCP_IDR_MAX_BS_PAGES : 1u;
+		uint32_t fbp = do_1080 ? 800u : (do_hevc720_10b ? 720u : (do_720 ? 360u : (do_hevc320 ? 36u : (do_320 ? 24u : 2u))));
+		uint32_t need_idr_p = bs_p + VCP_IDR_FB_COUNT * fbp;
+		uint32_t need_d8_p = (do_1080 || do_hevc720_10b || do_720 || do_hevc320) ? VCP_D8_WORK_PAGES : 4096u;
 		vcp_log_gicd_ro_snapshot();
 		int rc = vcp_p1a_query_hyp_only(&gVcpCtx);
 		if (rc == VCP_ERR_HYP_UNSUPPORTED && gVcpCtx.last_hyp_r0 == 1ull) {
 			rc = vcp_acquire_buffers_locked();
-			if (rc == VCP_OK && gD8WorkKva == 0) {
-				vm_size_t d8_sz = (vm_size_t)VCP_D8_WORK_PAGES * VCP_PAGE_4K;
-				if (kmem_alloc(kernel_map, &gD8WorkKva, d8_sz,
-				    KMA_KOBJECT | KMA_DATA | KMA_ZERO,
-				    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-					rc = VCP_ERR_NOMEM;
-				} else {
-					for (uint32_t p = 0u; p < VCP_D8_WORK_PAGES; p++) {
-						uint64_t pa = kvtophys(gD8WorkKva +
-						    (vm_offset_t)(p * VCP_PAGE_4K));
-						if (pa == 0ull || pa >= VCP_DATA_PA_MAX_35BIT ||
-						    (pa & 0xfffull) != 0ull) {
-							rc = VCP_ERR_RANGE;
-							break;
-						}
-						gD8WorkPagePas[p] = pa;
+			if (rc == VCP_OK)
+				rc = vcp_alloc_pages_locked(&gD8WorkKva, gD8WorkPagePas, need_d8_p);
+			if (rc == VCP_OK && do_ube)
+				rc = vcp_alloc_pages_locked(&gUbeKva, gUbePas, VCP_D1_UBE_PAGES);
+			if (rc == VCP_OK && do_idr) {
+				rc = vcp_alloc_pages_locked(&gIdrKva, gIdrPas, need_idr_p);
+				if (rc == VCP_OK) {
+					uint8_t *dst = (uint8_t *)gIdrKva;
+					memset(dst, 0, (size_t)bs_p * VCP_PAGE_4K);
+					if (do_1080) memcpy(dst, vdec_1080p_au0, sizeof(vdec_1080p_au0));
+					else if (do_hevc720_10b) memcpy(dst, vdec_hevc_720p_hdr10_au0, sizeof(vdec_hevc_720p_hdr10_au0));
+					else if (do_720) memcpy(dst, kVcpMulti720Au0, sizeof(kVcpMulti720Au0));
+					else if (do_hevc320) memcpy(dst, kVcpHevc320Au0, sizeof(kVcpHevc320Au0));
+					else if (do_320) memcpy(dst, kVcpMulti320Au0, sizeof(kVcpMulti320Au0));
+					else if (do_multi) memcpy(dst, kVcpMultiAu0, sizeof(kVcpMultiAu0));
+					else {
+						if (do_au) { memcpy(dst, kVcpH264SpsPps64, sizeof(kVcpH264SpsPps64)); dst += sizeof(kVcpH264SpsPps64); }
+						if (do_disp) memcpy(dst, kVcpDispSlice, sizeof(kVcpDispSlice));
+						else memcpy(dst, kVcpH264Idr64, sizeof(kVcpH264Idr64));
 					}
-					FlushPoC_DcacheRegion(gD8WorkKva, (unsigned)d8_sz);
+					FlushPoC_DcacheRegion(gIdrKva, bs_p * VCP_PAGE_4K);
 					__asm__ volatile ("dsb sy" ::: "memory");
 				}
 			}
-			if (rc == VCP_OK && do_sps && gD0BsKva == 0) {
-				if (kmem_alloc(kernel_map, &gD0BsKva, PAGE_SIZE,
-				    KMA_KOBJECT | KMA_DATA | KMA_ZERO,
-				    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-					rc = VCP_ERR_NOMEM;
-				} else {
-					memcpy((void *)gD0BsKva, kVcpH264SpsPps64,
-					    sizeof(kVcpH264SpsPps64));
-					gD0BsPa = kvtophys(gD0BsKva);
-					if (gD0BsPa == 0ull || gD0BsPa >= VCP_DATA_PA_MAX_35BIT ||
-					    (gD0BsPa & 0xfffull) != 0ull) {
-						rc = VCP_ERR_RANGE;
+			if (rc == VCP_OK && do_sps) {
+				rc = vcp_alloc_pages_locked(&gD0BsKva, gD0BsPas, VCP_IDR_MAX_BS_PAGES);
+				if (rc == VCP_OK && gD0BsKva) {
+					gD0BsPa = gD0BsPas[0];
+					memset((void *)gD0BsKva, 0, (size_t)VCP_IDR_MAX_BS_PAGES * VCP_PAGE_4K);
+					if (do_1080) memcpy((void *)gD0BsKva, vdec_1080p_au0, sizeof(vdec_1080p_au0));
+					else if (do_hevc720_10b) memcpy((void *)gD0BsKva, vdec_hevc_720p_hdr10_au0, sizeof(vdec_hevc_720p_hdr10_au0));
+					else if (do_720) memcpy((void *)gD0BsKva, kVcpMulti720Au0, sizeof(kVcpMulti720Au0));
+					else if (do_hevc320) memcpy((void *)gD0BsKva, kVcpHevc320Au0, sizeof(kVcpHevc320Au0));
+					else if (do_320) memcpy((void *)gD0BsKva, kVcpMulti320Au0, sizeof(kVcpMulti320Au0));
+					else if (do_multi) memcpy((void *)gD0BsKva, kVcpMultiAu0, sizeof(kVcpMultiAu0));
+					else {
+						memcpy((void *)gD0BsKva, kVcpH264SpsPps64, sizeof(kVcpH264SpsPps64));
+						if (do_disp) memcpy((uint8_t *)gD0BsKva + sizeof(kVcpH264SpsPps64), kVcpDispSlice, sizeof(kVcpDispSlice));
 					}
-					FlushPoC_DcacheRegion(gD0BsKva, PAGE_SIZE);
+					FlushPoC_DcacheRegion(gD0BsKva, VCP_IDR_MAX_BS_PAGES * VCP_PAGE_4K);
 					__asm__ volatile ("dsb sy" ::: "memory");
 				}
 			}
 			if (rc == VCP_OK) {
 				bool had_rules = gVcpCtx.hyp_rules_registered;
-				if (do_sps) {
-					rc = vcp_p2a_run_hyp_sps_cold(&gVcpCtx, 4000u, 2000u,
+				if (do_sps_pwr) {
+					rc = vcp_p2a_run_hyp_sps_pwr_cold(&gVcpCtx, 4000u, 2000u,
 					    (void *)gDataKva[0], gVcpCtx.regions[0].payload_bytes,
-					    gD8WorkPagePas, VCP_D8_WORK_PAGES,
+					    gD8WorkPagePas, need_d8_p,
 					    gD0BsPa, (uint32_t)sizeof(kVcpH264SpsPps64));
+				} else if (do_sps) {
+					if (do_disp && gDataKva[2] && gDataKva[5]) {
+						memset((void *)gDataKva[2], 0, 0x1000u);
+						uint32_t *lh = (uint32_t *)gDataKva[2];
+						lh[0] = 0x504c5402u;
+						lh[1] = 0x18u;
+						lh[2] = 0u;
+						lh[3] = 0x20u;
+						lh[4] = 0x40u;
+						lh[5] = 0x100000u;
+						FlushPoC_DcacheRegion(gDataKva[2], 0x1000u);
+						static const char kLogCfg[] = "-codec_log 7 -comhal_log 7 -vpud_log 3";
+						memset((void *)gDataKva[5], 0, 0x400u);
+						memcpy((void *)gDataKva[5], kLogCfg, sizeof(kLogCfg));
+						FlushPoC_DcacheRegion(gDataKva[5], 0x1000u);
+						__asm__ volatile ("dsb sy" ::: "memory");
+					}
+					if (do_disp && gIdrKva) {
+						uint8_t *fb = (uint8_t *)gIdrKva + (size_t)bs_p * VCP_PAGE_4K;
+						uint32_t fb_stride = fbp * VCP_PAGE_4K;
+						for (unsigned f = 0; f < 10u; ++f)
+							memset(fb + (size_t)f * fb_stride, 0xa0u+f, fb_stride);
+						FlushPoC_DcacheRegion((vm_offset_t)fb, 10u * fb_stride);
+						__asm__ volatile ("dsb sy" ::: "memory");
+						gVcpCtx.fb_probe = fb;
+						gVcpCtx.ube_probe = (uint8_t *)gUbeKva;
+						gVcpCtx.lat_sampled = false;
+					}
+					gVcpCtx.d5_input = do_d5;
+					gVcpCtx.lat_cycle = do_fire ? false : do_cycle;
+					gVcpCtx.allow_engine_cb = do_fire; gVcpCtx.enable_disp_iommu = do_disp; gVcpCtx.disp_pt_rb = 0u;
+					gVcpCtx.engine_held = gVcpCtx.engine_cb_mask = gVcpCtx.engine_cb_count = gVcpCtx.engine_last_msg = 0u;
+					gVcpCtx.split_hw = do_hw;
+					gVcpCtx.split_fb = do_split;
+					gVcpCtx.lat_map = do_lat_map;
+					gVcpCtx.full_au = do_au;
+					gVcpCtx.idr_pas = do_idr ? gIdrPas : NULL;
+					gVcpCtx.ube_pas = do_ube ? gUbePas : NULL;
+					gVcpCtx.bs_pages = bs_p;
+					gVcpCtx.codec_id = (do_hevc320 || do_hevc720_10b) ? VCP_VDEC_CODEC_H265 : VCP_VDEC_CODEC_H264;
+					gVcpCtx.sps_bs_pas = big_bs ? gD0BsPas : NULL;
+					gVcpCtx.fb_pages_per_buf = fbp;
+					gVcpCtx.expect_bitdepth = do_hevc720_10b ? 10u : 8u;
+					gVcpCtx.allow_any_fourcc = do_hevc720_10b;
+					gVcpCtx.fb_probe_bytes = (do_1080 || do_hevc720_10b || do_720 || do_hevc320) ? 0u : (do_320 ? 92160u : 6144u);
+					if (do_1080) {
+						gVcpCtx.expect_pic_w = 1920u;
+						gVcpCtx.expect_pic_h = 1080u; gVcpCtx.expect_pic_h_max = 1088u;
+						gVcpCtx.expect_buf_w = 1920u; gVcpCtx.expect_buf_w_max = 1920u;
+						gVcpCtx.expect_buf_h = 1080u; gVcpCtx.expect_buf_h_max = 1152u;
+						gVcpCtx.expect_y_sz_min = 3110400u;
+						gVcpCtx.expect_y_sz_max = fbp * VCP_PAGE_4K;
+						gVcpCtx.multi_au[0] = vdec_1080p_au0; gVcpCtx.multi_au_len[0] = sizeof(vdec_1080p_au0);
+						gVcpCtx.multi_au[1] = vdec_1080p_au1; gVcpCtx.multi_au_len[1] = sizeof(vdec_1080p_au1);
+						gVcpCtx.multi_au[2] = vdec_1080p_au2; gVcpCtx.multi_au_len[2] = sizeof(vdec_1080p_au2);
+						gVcpCtx.multi_au[3] = vdec_1080p_au3; gVcpCtx.multi_au_len[3] = sizeof(vdec_1080p_au3);
+					} else if (do_hevc720_10b) {
+						gVcpCtx.expect_pic_w = 1280u;
+						gVcpCtx.expect_pic_h = 720u; gVcpCtx.expect_pic_h_max = 736u;
+						gVcpCtx.expect_buf_w = 1280u; gVcpCtx.expect_buf_w_max = 1344u;
+						gVcpCtx.expect_buf_h = 720u; gVcpCtx.expect_buf_h_max = 768u;
+						gVcpCtx.expect_y_sz_min = 1382400u;
+						gVcpCtx.expect_y_sz_max = fbp * VCP_PAGE_4K;
+						gVcpCtx.multi_au[0] = vdec_hevc_720p_hdr10_au0; gVcpCtx.multi_au_len[0] = sizeof(vdec_hevc_720p_hdr10_au0);
+						gVcpCtx.multi_au[1] = vdec_hevc_720p_hdr10_au1; gVcpCtx.multi_au_len[1] = sizeof(vdec_hevc_720p_hdr10_au1);
+						gVcpCtx.multi_au[2] = vdec_hevc_720p_hdr10_au2; gVcpCtx.multi_au_len[2] = sizeof(vdec_hevc_720p_hdr10_au2);
+						gVcpCtx.multi_au[3] = vdec_hevc_720p_hdr10_au3; gVcpCtx.multi_au_len[3] = sizeof(vdec_hevc_720p_hdr10_au3);
+					} else if (do_720) {
+						gVcpCtx.expect_pic_w = 1280u;
+						gVcpCtx.expect_pic_h = 720u; gVcpCtx.expect_pic_h_max = 736u;
+						gVcpCtx.expect_buf_w = 1280u; gVcpCtx.expect_buf_w_max = 1280u;
+						gVcpCtx.expect_buf_h = 720u; gVcpCtx.expect_buf_h_max = 768u;
+						gVcpCtx.expect_y_sz_min = 1382400u;
+						gVcpCtx.expect_y_sz_max = fbp * VCP_PAGE_4K;
+						gVcpCtx.multi_au[0] = kVcpMulti720Au0; gVcpCtx.multi_au_len[0] = sizeof(kVcpMulti720Au0);
+						gVcpCtx.multi_au[1] = kVcpMulti720Au1; gVcpCtx.multi_au_len[1] = sizeof(kVcpMulti720Au1);
+						gVcpCtx.multi_au[2] = kVcpMulti720Au2; gVcpCtx.multi_au_len[2] = sizeof(kVcpMulti720Au2);
+						gVcpCtx.multi_au[3] = kVcpMulti720Au3; gVcpCtx.multi_au_len[3] = sizeof(kVcpMulti720Au3);
+					} else if (do_hevc320) {
+						gVcpCtx.expect_pic_w = 320u;
+						gVcpCtx.expect_pic_h = 180u; gVcpCtx.expect_pic_h_max = 192u;
+						gVcpCtx.expect_buf_w = 320u; gVcpCtx.expect_buf_w_max = 384u;
+						gVcpCtx.expect_buf_h = 184u; gVcpCtx.expect_buf_h_max = 256u;
+						gVcpCtx.expect_y_sz_min = 86400u;
+						gVcpCtx.expect_y_sz_max = fbp * VCP_PAGE_4K;
+						gVcpCtx.multi_au[0] = kVcpHevc320Au0; gVcpCtx.multi_au_len[0] = sizeof(kVcpHevc320Au0);
+						gVcpCtx.multi_au[1] = kVcpHevc320Au1; gVcpCtx.multi_au_len[1] = sizeof(kVcpHevc320Au1);
+						gVcpCtx.multi_au[2] = kVcpHevc320Au2; gVcpCtx.multi_au_len[2] = sizeof(kVcpHevc320Au2);
+						gVcpCtx.multi_au[3] = kVcpHevc320Au3; gVcpCtx.multi_au_len[3] = sizeof(kVcpHevc320Au3);
+					} else {
+						gVcpCtx.expect_pic_w = do_320 ? 320u : 64u;
+						gVcpCtx.expect_pic_h = do_320 ? 192u : 64u; gVcpCtx.expect_pic_h_max = 0u;
+						gVcpCtx.expect_buf_w = do_320 ? 320u : 64u; gVcpCtx.expect_buf_w_max = 0u;
+						gVcpCtx.expect_buf_h = do_320 ? 192u : 64u; gVcpCtx.expect_buf_h_max = 0u;
+						gVcpCtx.expect_y_sz_min = do_320 ? 61440u : 6144u;
+						gVcpCtx.expect_y_sz_max = do_320 ? 92160u : 6144u;
+						gVcpCtx.multi_au[0] = do_320 ? kVcpMulti320Au0 : kVcpMultiAu0;
+						gVcpCtx.multi_au_len[0] = do_320 ? sizeof(kVcpMulti320Au0) : sizeof(kVcpMultiAu0);
+						gVcpCtx.multi_au[1] = do_320 ? kVcpMulti320Au1 : kVcpMultiAu1;
+						gVcpCtx.multi_au_len[1] = do_320 ? sizeof(kVcpMulti320Au1) : sizeof(kVcpMultiAu1);
+						gVcpCtx.multi_au[2] = do_320 ? kVcpMulti320Au2 : kVcpMultiAu2;
+						gVcpCtx.multi_au_len[2] = do_320 ? sizeof(kVcpMulti320Au2) : sizeof(kVcpMultiAu2);
+						gVcpCtx.multi_au[3] = do_320 ? kVcpMulti320Au3 : kVcpMultiAu3;
+						gVcpCtx.multi_au_len[3] = do_320 ? sizeof(kVcpMulti320Au3) : sizeof(kVcpMultiAu3);
+					}
+					gVcpCtx.multi_au_count = do_multi ? 4u : 0u;
+					gVcpCtx.multi_bs_kva = do_multi ? (void *)gIdrKva : NULL;
+					uint32_t sps_len = do_1080 ? (uint32_t)sizeof(vdec_1080p_au0) :
+					    (do_hevc720_10b ? (uint32_t)sizeof(vdec_hevc_720p_hdr10_au0) :
+					    (do_720 ? (uint32_t)sizeof(kVcpMulti720Au0) :
+					    (do_hevc320 ? (uint32_t)sizeof(kVcpHevc320Au0) :
+					    (do_320 ? (uint32_t)sizeof(kVcpMulti320Au0) :
+					    (do_multi ? (uint32_t)sizeof(kVcpMultiAu0) :
+					    (do_disp ? VCP_DISP_AU_BYTES : (uint32_t)sizeof(kVcpH264SpsPps64)))))));
+					rc = vcp_p2a_run_hyp_sps_cold(&gVcpCtx, 4000u,
+					    (do_1080 || do_hevc720_10b) ? 6000u : ((do_720 || do_hevc320) ? 4000u : 2000u),
+					    (void *)gDataKva[0], gVcpCtx.regions[0].payload_bytes,
+					    gD8WorkPagePas, need_d8_p,
+					    gD0BsPa, sps_len);
+					gVcpCtx.expect_bitdepth = 0u;
+					gVcpCtx.allow_any_fourcc = false;
+					gVcpCtx.multi_au_count = 0u;
+					gVcpCtx.multi_bs_kva = NULL;
+					gVcpCtx.sps_bs_pas = NULL;
+					gVcpCtx.d5_input = false;
+					gVcpCtx.lat_cycle = false;
+					gVcpCtx.split_hw = false;
+					gVcpCtx.split_fb = false;
+					gVcpCtx.lat_map = false;
+					gVcpCtx.full_au = false;
+					gVcpCtx.idr_pas = NULL;
+					gVcpCtx.ube_pas = NULL;
 				} else {
 					rc = vcp_p2a_run_hyp_init_deinit_cold(&gVcpCtx, 4000u, 2000u,
 					    (const void *)gDataKva[0], gVcpCtx.regions[0].payload_bytes,
-					    gD8WorkPagePas, VCP_D8_WORK_PAGES);
+					    gD8WorkPagePas, need_d8_p);
 				}
 				if (!had_rules && gVcpCtx.el2_dirty) {
 					vcp_log_ffa5_table("ffa5", gVcpCtx.ffa5_res,
@@ -1276,7 +2759,15 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			gVcpCtx.last_error = rc;
 		}
 		vcp_format_status_locked();
-		printf("vcp: %s rc=%d %s", cmd, rc, gVcpStatusBuf);
+		if (do_sps_pwr) {
+			const struct vcp_vde_pwr_res *vr = &gVcpCtx.vde_pwr;
+			printf("vcp: %s rc=%d vde_pwr=(ok=%u rc=%d stp=%u pre=%#x,%#x on=%#x,%#x post=%#x,%#x) %s",
+			    cmd, rc, vr->ok ? 1u : 0u, vr->rc, vr->step,
+			    vr->pre_e34, vr->pre_e38, vr->on_e34, vr->on_e38,
+			    vr->post_e34, vr->post_e38, gVcpStatusBuf);
+		} else {
+			printf("vcp: %s rc=%d %s", cmd, rc, gVcpStatusBuf);
+		}
 		lck_mtx_unlock(&gVcpLock);
 		return 0;
 	}

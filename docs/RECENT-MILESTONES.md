@@ -100,3 +100,39 @@ dvfsrc=2 dvfsrc_dram=7 dvfsrc_hrt=113 smi_qos=1 fb_dirty=1 ovl_l1_off=2
 1. **MT6895 硬件视频解码 P2b（单帧像素解码 → VideoToolbox）**：已完成 P1a/P1b/P2a 全部基础门控；下一步需将 `VDE0/VDE1` 上下电与 `A001` 首头解析联调，并收口 `UBE_LAT`（`LARB5 / DISP IOMMU 0x1e802000`）隔离证明与 `hart0`（`pc0=0xb790`）完整停机路径。
 2. **系统级 Metal 渐进放行**：结合真机多客户端交互采样 `mali: xwait` 延迟直方图，按 `Preferences → MobileSafari / 单个 UIKit App → SpringBoard → backboardd` 分阶段推进。
 3. **音频 PCM 输出路由与快充控制**：蓝牙 A2DP 已可用（见 [AUDIO.md](AUDIO.md)），双扬声器 HAL 绑定与 MIPPS 协议快充（见 [CHARGE.md](CHARGE.md)）仍在持续推进中。
+---
+
+## 六、2026-12-13 ～ 12-15 真机突破：1080p H.264 / 720p HDR10 硬解 + Metal 呈现、左上角闪烁根治与 CSOT 60/90/120/144 Hz 动态刷新率
+
+### 1. 1080p H.264 与 720p HEVC Main10 HDR10 硬件解码 + Mali-G610 Metal 全链路实机 PASS（`boot-1320`）
+
+继 720p H.264（4/4 CRC32 比特精确）与 320×180 HEVC 8-bit（4/4 CRC32 比特精确）跑通后，`boot-1320` 在真机完成了 **1080p H.264** 与 **720p HEVC Main10 10-bit HDR10** 从 VCP/VDEC 硬件解码到 Mali-G610 Metal 着色器渲染及屏幕呈现的端到端验收：
+
+| 管线 | VDEC 硬件解码实机结果 | Mali-G610 Metal 渲染与呈现结果 |
+| :--- | :--- | :--- |
+| **1080p H.264 (`M2CS`)** | `codec=1 bd=8 fcc=0x5343324d (M2CS) pic=1920x1088 crop=1920x1080`，4/4 帧 I420 CRC32 比特精确（`cfcc130e` / `2608b214` / `4532b37f` / `61f9ed87`，`err=0`） | `PASS M2CS-VCP 1920x1080 4/4 M2CS->M21S->NV12->BT709`，`meanGpu=145.91ms`，`maxBGRAErr=1`，`badBGRA=0`，`kHakiosShow(0x7f)` 呈现 PASS（8 flips / 400 ms） |
+| **720p HEVC Main10 HDR10 (`MTST`)** | `codec=2 bd=10 fcc=0x5453544d (MTST) pic=1280x720 buf=1280x768 detile=10`，`P010` 校验 `c2b4b15c` 比特精确 | `PASS HDR10-VCP 1280x720 4/4 MTST->P010->P3+EDR`，`meanGpu=116.98ms`，`maxBGRAErr=1`，`maxEDRErr=0.0168`，`peakEDR=25.438x`，`badBGRA=0 / badEDR=0 / nan=0`，`kHakiosShow(0x7f)` 呈现 PASS |
+
+- **对应源码**：[hakios.mt6895_vcp.c](../tree/mtk/mt6895/drivers/vdec/hakios.mt6895_vcp.c)、[hakios.mt6895_vcp_core.c](../tree/mtk/mt6895/drivers/vdec/hakios.mt6895_vcp_core.c)、[hakios_video_metal.m](../tree/userland/src/hakios_video_metal.m)、[metal_nv12.m](../tree/tools/tests/metal_nv12.m)。
+
+### 2. 左上角局部闪烁根因彻底修复（`boot-1318c`）
+
+- 定位并修复 `ghost_hi=960` 与 `ovl4_int=0x7fc037` / `rdma0 ff=0x4dd` 带宽欠载叠加 DVFSRC/SMI QoS 问题，真机验证桌面滑动与 Safari UFO Test 左上角**零闪烁**。
+
+### 3. CSOT 面板 60/90/120/144 Hz 动态刷新率 + 原生 iOS 设置 UI（`boot-1321b`）
+
+- **真实面板核验**：依据真机实采 DTB `bootargs`（`panel-l16-42-02-0a-dsc-vdo`、`panel_opt=0x53`），确认 `xaga` 目标屏为 **CSOT 华星光电 (`csot_l16_42_02_0a`)** 并校准全部 4 档 DSI0 porch 时序与 DDIC `0x18` 寄存器表。
+- **动态切换与温控保护实机验收**（`live-disp-hz.log`，`sw=8 rb=0`，零回滚）：
+  - **60 Hz 基线**：`meas=60.6Hz`（`vfp=0x532(1330)`）
+  - **90 Hz**：`active=90 fb_hz=90 meas=93.6Hz`（`vfp=0x3c(60)`）
+  - **120 Hz**：`active=120 fb_hz=120`（`vfp=0x3c(60) hfp=0x17c(380) ddic18=0x21`）
+  - **144 Hz + 持久化恢复**：`active=144 fb_hz=144 meas=145.1Hz`（`vfp=0x3c(60) hfp=0x50(80)`），`hakios_hz_helper restore` 正确恢复 `144`
+  - **144 Hz CoreAnimation / Metal 压测**：`PASS CA frames=120 pixels=491520 diff=0 elapsed=0.202s`
+  - **高温降频与非法值保护**：注入 `85000 mC`（85 °C）请求 `144 Hz` 自动钳位回 `60 Hz`（`clamp=1 meas=60.5Hz`）；请求非法 `75 Hz` 拒绝退出（`EXIT 1`）
+- **关键内核修复**：`boot-1321` 曾因 `gRefreshHz` 位于内核只读区导致 `hakios_fb_set_refresh_hz` 写入触发 L3 Write Permission Fault（`esr=0x9600004f`）；`boot-1321b` 将其改为 `TUNABLE_WRITEABLE`（`(__DATA,__data)`）并使用原子读写后一次通过全项测试。
+- **原生 iOS 设置 UI**：新增 `HakiOSDisplayHz.bundle` + `HakiOSDisplayHzPrefs.dylib` + `hakios_hz_helper`（`/private/var/hakios/display_hz` 持久化），可在 iOS「设置」内直接切换 60/90/120/144 Hz。
+- **对应源码**：[hakios.mt6895_disp_hz.c](../tree/mtk/mt6895/drivers/display/hakios.mt6895_disp_hz.c)、[MiniIOMobileFramebuffer.cpp](../tree/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp)、[tree/userland/src/disp_hz/](../tree/userland/src/disp_hz/hakios_hz_helper.c)。
+
+### 4. 平台子系统与基础驱动扩展（Wave 16–32）
+
+- 完成 **Wave 16 (`pm_suspend`)** 与 **Wave 17 (`camera_isp`)** 真机首通验证（`boot-1317` / `boot-1317b`），并合入 CMDQ/GCE、M4U IOMMU、MDP HDR LUT、VDEC 缓冲池、DVFSRC/SMI、DISP HDR/DSC 与用户态音频 DSP 桥接基础模块（42/42 XNU-8796.121.2 arm64 Mach-O 目标编译全过）。

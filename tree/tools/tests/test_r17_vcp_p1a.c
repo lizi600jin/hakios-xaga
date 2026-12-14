@@ -1831,7 +1831,7 @@ test_p2a_vde_power_and_faults(void)
 	/* 2. Pre-write RO guard refusals: zero writes, RETURN stays allowed */
 	for (int m = 0; m < 3; m++) {
 		fake_hw_init(&hw);
-		if (m == 0) hw.spm_mminfra = 0x1112u;
+		if (m == 0) hw.topckgen_cfg16 |= VCP_VDEC_SEL_PDN_BIT;
 		if (m == 1) hw.topckgen_cfg16 |= VCP_VDEC_SEL_PDN_BIT;
 		if (m == 2) hw.spm_vde0 = 0xc000000du;
 		setup_ctx(&ctx, &hw, pgd, l2s, scr);
@@ -1991,6 +1991,73 @@ test_p2a_sps_header_parse_and_faults(void)
 	printf("[PASS] test_p2a_sps_header_parse_and_faults\n");
 }
 
+static void
+test_p2a_sps_pwr_header_parse_and_faults(void)
+{
+	uint32_t *pgd = (uint32_t *)aligned_alloc(65536, VCP_PGD_BYTES);
+	uint8_t *l2s = (uint8_t *)aligned_alloc(4096, VCP_MAX_L2_TABLES * VCP_L2_BYTES);
+	void *scr = aligned_alloc(4096, VCP_PAGE_4K);
+	uint8_t *shm0 = (uint8_t *)calloc(1, 0x78000u);
+	uint64_t d8_pas[256];
+	for (uint32_t i = 0u; i < 256u; i++) d8_pas[i] = 0x240000000ull + (uint64_t)i * VCP_PAGE_4K;
+	uint64_t bs_pa = 0x250000000ull;
+	assert(pgd && l2s && scr && shm0);
+	const uint64_t ck = 0x484b56494e490200ull;
+	struct fake_hw hw;
+	struct vcp_p1a_ctx ctx;
+
+	/* 1. Happy path: VDE0->VDE1 ON before A000..A003, VDE1->VDE0 OFF after A003 */
+	fake_hw_init(&hw);
+	hw.hyp_query_r0 = 1ull;
+	hw.forbid_sec_ctrl_c2000514 = false;
+	hw.deliver_ready0 = false;
+	hw.deliver_ready1 = true;
+	hw.p2a_mode = true;
+	p2a_push_rx(&hw, 0x20u, VCP_VDEC_MSG_INIT_ACK, 0x200u, 0u, ck, 0xc0000000u, 0u, 0ull, 0ull);
+	p2a_push_rx(&hw, 0x20u, VCP_VDEC_MSG_SET_PARAM_ACK, 0x200u, 0u, ck, 0u, 0u, 0ull, 0ull);
+	p2a_push_rx(&hw, 0x20u, VCP_VDEC_MSG_START_ACK, 0x200u, 0u, ck, 0u, 0u, 0ull, 0ull);
+	p2a_push_rx(&hw, 0x18u, VCP_VDEC_MSG_DEINIT_ACK, 0x200u, 0u, ck, 0u, 0u, 0ull, 0ull);
+	setup_ctx(&ctx, &hw, pgd, l2s, scr);
+	ctx.ops.smc4 = fake_smc4;
+	assert(vcp_p2a_run_hyp_sps_pwr_cold(&ctx, 1000u, 1000u, shm0, 0x78000u, d8_pas, 256u, bs_pa, 36u) == VCP_OK);
+	assert(ctx.vde_pwr.ok && ctx.vde_pwr.step == 60u && !ctx.vde_pwr.vde0_on && !ctx.vde_pwr.vde1_on);
+	assert(ctx.vde_pwr.on_e34 == 0xc000000du && ctx.vde_pwr.on_e38 == 0xc000000du);
+	assert(ctx.vde_pwr.post_e34 == VCP_SPM_VDE_CLEAN_OFF && ctx.vde_pwr.post_e38 == VCP_SPM_VDE_CLEAN_OFF);
+	assert(ctx.p2a.a001_ok && ctx.p2a.a005_ok && ctx.p2a.deinit_ok && ctx.p2a.d0_mapped && ctx.cold_reset_only);
+	assert(vcp_p2a_run_hyp_sps_pwr_cold(&ctx, 1000u, 1000u, shm0, 0x78000u, d8_pas, 256u, bs_pa, 36u) == VCP_ERR_NOT_READY);
+
+	/* 2. A001 unexpected callback still powers VDE1->VDE0 OFF before quarantine */
+	fake_hw_init(&hw);
+	hw.hyp_query_r0 = 1ull;
+	hw.forbid_sec_ctrl_c2000514 = false;
+	hw.deliver_ready0 = false;
+	hw.deliver_ready1 = true;
+	hw.p2a_mode = true;
+	p2a_push_rx(&hw, 0x20u, VCP_VDEC_MSG_INIT_ACK, 0x200u, 0u, ck, 0xc0000000u, 0u, 0ull, 0ull);
+	p2a_push_rx(&hw, 0x20u, VCP_VDEC_MSG_SET_PARAM_ACK, 0x200u, 0u, ck, 0u, 0u, 0ull, 0ull);
+	p2a_push_rx(&hw, 0x40u, 0xc001u, 0x200u, 0u, ck, 0u, 0x4000u, 0ull, 0ull);
+	setup_ctx(&ctx, &hw, pgd, l2s, scr);
+	ctx.ops.smc4 = fake_smc4;
+	assert(vcp_p2a_run_hyp_sps_pwr_cold(&ctx, 1000u, 1000u, shm0, 0x78000u, d8_pas, 256u, bs_pa, 36u) == VCP_ERR_UNEXPECTED_CB);
+	assert(ctx.state == VCP_ST_QUARANTINED && ctx.vde_pwr.ok && !ctx.vde_pwr.vde0_on && !ctx.vde_pwr.vde1_on);
+	assert(ctx.vde_pwr.post_e34 == VCP_SPM_VDE_CLEAN_OFF && ctx.vde_pwr.post_e38 == VCP_SPM_VDE_CLEAN_OFF);
+
+	/* 3. Pre-write VDE guard refusal halts VCP cleanly without touching VDE0/VDE1 */
+	fake_hw_init(&hw);
+	hw.hyp_query_r0 = 1ull;
+	hw.forbid_sec_ctrl_c2000514 = false;
+	hw.deliver_ready0 = false;
+	hw.deliver_ready1 = true;
+	hw.topckgen_cfg16 |= VCP_VDEC_SEL_PDN_BIT;
+	setup_ctx(&ctx, &hw, pgd, l2s, scr);
+	ctx.ops.smc4 = fake_smc4;
+	assert(vcp_p2a_run_hyp_sps_pwr_cold(&ctx, 1000u, 1000u, shm0, 0x78000u, d8_pas, 256u, bs_pa, 36u) == VCP_ERR_NOT_READY);
+	assert(ctx.state == VCP_ST_QUARANTINED && hw.vde_wr_cnt == 0u && !ctx.vde_pwr.attempted);
+
+	free(shm0); free(pgd); free(l2s); free(scr);
+	printf("[PASS] test_p2a_sps_pwr_header_parse_and_faults\n");
+}
+
 int
 main(void)
 {
@@ -2004,6 +2071,7 @@ main(void)
 	test_p2a_init_deinit_and_wsff();
 	test_p2a_vde_power_and_faults();
 	test_p2a_sps_header_parse_and_faults();
-	printf("ALL 10 VCP P1a/P1b/P2a MDP-IOMMU HOST ASAN/UBSAN SUITES PASSED!\n");
+	test_p2a_sps_pwr_header_parse_and_faults();
+	printf("ALL 11 VCP P1a/P1b/P2a MDP-IOMMU HOST ASAN/UBSAN SUITES PASSED!\n");
 	return 0;
 }

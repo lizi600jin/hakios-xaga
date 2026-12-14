@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>title</key><string>刷新率</string>
+  <key>items</key><array>
+    <dict>
+      <key>cell</key><string>PSGroupCell</string>
+      <key>label</key><string>屏幕刷新率（xaga CSOT 144 Hz 面板）</string>
+      <key>footerText</key><string>选择 60 / 90 / 120 / 144 Hz 将通过 hakios_hz_helper 写入 kern.hakios.display_hz 并持久化到 /private/var/hakios/display_hz；机身 ≥84°C 自动回落 60 Hz 保护。</string>
+    </dict>
+    <dict>
+      <key>cell</key><string>PSLinkListCell</string>
+      <key>label</key><string>目标刷新率</string>
+      <key>key</key><string>display_hz</string>
+      <key>default</key><integer>60</integer>
+      <key>validValues</key><array><integer>60</integer><integer>90</integer><integer>120</integer><integer>144</integer></array>
+      <key>validTitles</key><array><string>60 Hz（标准省电）</string><string>90 Hz（均衡流畅）</string><string>120 Hz（高刷推荐）</string><string>144 Hz（极限满血）</string></array>
+      <key>get</key><string>readDisplayHz:</string>
+      <key>set</key><string>writeDisplayHz:specifier:</string>
+    </dict>
+  </array>
+</dict></plist>

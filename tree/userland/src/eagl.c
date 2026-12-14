@@ -67,6 +67,7 @@
 #include <objc/runtime.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -268,10 +269,14 @@ struct image {
 	GLsizei width, height;
 };
 
+struct eagl_gl { struct hakios_gl *gl; unsigned refcnt; unsigned long api; int ever_shared; };
+
 struct eagl {
 	void *table[SLOTS];             /* [0] is the context itself: what every entry gets as its first argument */
 	id object;                      /* the EAGLContext */
 	struct hakios_gl *gl;
+	struct eagl_gl *gl_owner;
+	id sharegroup;
 	unsigned long api;
 	struct image images[256];
 	unsigned image_count;
@@ -361,7 +366,19 @@ static int trace_listed;                        /* the draw at hand is one of th
 static int all_shaders;                         /* boot-arg glshaders=1: the text of every shader, not of the first two */
 static struct group_texture *group_of(struct eagl *e, GLuint texture);
 static __thread struct eagl *current;
-static struct eagl *contexts[8];
+static __thread struct hakios_gl *current_gl;
+static pthread_mutex_t eagl_lock;
+static pthread_once_t eagl_lock_once = PTHREAD_ONCE_INIT;
+static pthread_t last_gl_thread;
+static int has_last_gl_thread;
+static struct eagl *contexts[16];
+static void eagl_lock_init(void) {
+	pthread_mutexattr_t a; pthread_mutexattr_init(&a);
+	pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+	pthread_mutex_init(&eagl_lock, &a); pthread_mutexattr_destroy(&a);
+}
+static inline void eagl_lock_acq(void) { pthread_once(&eagl_lock_once, eagl_lock_init); pthread_mutex_lock(&eagl_lock); }
+static inline void eagl_lock_rel(void) { pthread_mutex_unlock(&eagl_lock); }
 static uint32_t slot_calls[SLOTS];
 static int check_errors = 1;            /* ask the library for an error after every call (the first frames) */
 static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
@@ -411,11 +428,13 @@ static void clear_now(struct eagl *e);
 static void
 eagl_enter(struct eagl *e, unsigned offset)
 {
-	if (current != e) {
+	eagl_lock_acq();
+	pthread_t self_thr = pthread_self();
+	if (current != e || current_gl != e->gl || !has_last_gl_thread || !pthread_equal(last_gl_thread, self_thr)) {
 		if (!hakios_gl_make_current(e->gl)) {
 			say("hakios-gl: the context cannot be made this thread's\n");
 		}
-		current = e;
+		current = e; current_gl = e->gl; last_gl_thread = self_thr; has_last_gl_thread = 1;
 	}
 	slot_calls[offset / 8]++;
 	e->calls++;
@@ -443,6 +462,11 @@ eagl_leave(struct eagl *e, unsigned offset)
 			    e->in_frame ? "" : " (before its first draw)");
 		}
 	}
+	if (e && e->gl_owner && (e->gl_owner->refcnt > 1 || e->gl_owner->ever_shared) && current_gl == e->gl_owner->gl) {
+		hakios_gl_make_current(NULL);
+		current = NULL; current_gl = NULL; has_last_gl_thread = 0;
+	}
+	eagl_lock_rel();
 }
 
 /* An entry the library has no function for: say so, once an entry. */
@@ -455,6 +479,7 @@ eagl_missing(void *context, unsigned offset)
 	if (slot_calls[offset / 8] == 1) {
 		say("hakios-gl: CALLED AND NOT THERE: entry %#x, %s\n", offset, eagl_slot_name(offset));
 	}
+	eagl_leave(e, offset);
 	return 0;
 }
 
@@ -3861,34 +3886,79 @@ _Static_assert(EAGL_TABLE_SIZE <= SLOTS * 8, "the table has grown");
 
 /* ---- EAGLContext ---------------------------------------------------------------------------------- */
 
+static struct eagl *
+find_sg_donor(id props, unsigned long api)
+{
+	if (!props) return NULL;
+	SEL sr = sel_registerName("respondsToSelector:"), sv = sel_registerName("allValues");
+	if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(props, sr, sv)) return NULL;
+	id vals = ((id (*)(id, SEL))objc_msgSend)(props, sv);
+	if (!vals) return NULL;
+	unsigned long n = ((unsigned long (*)(id, SEL))objc_msgSend)(vals, sel_registerName("count"));
+	for (unsigned long k = 0; k < n; k++) {
+		id v = ((id (*)(id, SEL, unsigned long))objc_msgSend)(vals, sel_registerName("objectAtIndex:"), k);
+		for (unsigned i = 0; i < sizeof(contexts)/sizeof(contexts[0]); i++)
+			if (contexts[i] && contexts[i]->sharegroup == v && v && contexts[i]->gl_owner && contexts[i]->api == api)
+				return contexts[i];
+	}
+	return NULL;
+}
+
 static id
 my_initWithAPI(id self, SEL selector, unsigned long api, id properties)
 {
-	struct eagl *e;
+	struct eagl *e, *donor = NULL;
 	unsigned place;
-
+	int reused = 0;
 	(void)selector;
-	(void)properties;
-	for (place = 0; place < sizeof(contexts) / sizeof(contexts[0]) && contexts[place] != NULL; place++) {
-	}
-	if (api < 2 || api > 3 || place == sizeof(contexts) / sizeof(contexts[0]) || (e = calloc(1, sizeof(*e))) == NULL) {
+	eagl_lock_acq();
+	for (place = 0; place < sizeof(contexts)/sizeof(contexts[0]) && contexts[place]; place++) {}
+	if (api < 2 || api > 3 || place == sizeof(contexts)/sizeof(contexts[0]) || !(e = calloc(1, sizeof(*e)))) {
 		say("hakios-gl: no context of API %lu\n", api);
-		return nil;
+		eagl_lock_rel(); return nil;
 	}
-	if ((e->gl = hakios_gl_create((int)api)) == NULL || !hakios_gl_make_current(e->gl)) {
+	donor = find_sg_donor(properties, api);
+	if (donor) {
+		e->gl_owner = donor->gl_owner; e->gl_owner->refcnt++; e->gl_owner->ever_shared = 1; e->gl = e->gl_owner->gl;
+		e->sharegroup = ((id (*)(id, SEL))objc_msgSend)(donor->sharegroup, sel_registerName("retain"));
+		reused = 1;
+	} else {
+		struct hakios_gl *gl = hakios_gl_create((int)api);
+		if (gl) {
+			e->gl_owner = calloc(1, sizeof(*e->gl_owner));
+			if (!e->gl_owner) { hakios_gl_destroy(gl); free(e); eagl_lock_rel(); return nil; }
+			e->gl_owner->gl = gl; e->gl_owner->refcnt = 1; e->gl_owner->api = api; e->gl = gl;
+		} else {
+			for (unsigned i = 0; i < sizeof(contexts)/sizeof(contexts[0]); i++)
+				if (contexts[i] && contexts[i]->gl_owner && contexts[i]->api == api) { donor = contexts[i]; break; }
+			if (!donor) {
+				say("hakios-gl: %s gives no OpenGL ES %lu context\n", hakios_gl_library(), api);
+				free(e); eagl_lock_rel(); return nil;
+			}
+			e->gl_owner = donor->gl_owner; e->gl_owner->refcnt++; e->gl_owner->ever_shared = 1; e->gl = e->gl_owner->gl;
+			if (donor->sharegroup) e->sharegroup = ((id (*)(id, SEL))objc_msgSend)(donor->sharegroup, sel_registerName("retain"));
+			reused = 2;
+		}
+	}
+	if (!hakios_gl_make_current(e->gl)) {
 		say("hakios-gl: %s gives no OpenGL ES %lu context\n", hakios_gl_library(), api);
-		free(e);
-		return nil;
+		if (e->sharegroup) ((void (*)(id, SEL))objc_msgSend)(e->sharegroup, sel_registerName("release"));
+		if (--e->gl_owner->refcnt == 0) { hakios_gl_destroy(e->gl_owner->gl); free(e->gl_owner); }
+		free(e); eagl_lock_rel(); return nil;
 	}
-	current = e;
-	e->object = self;
-	e->api = api;
-	e->table[0] = e;
+	current = e; current_gl = e->gl; last_gl_thread = pthread_self(); has_last_gl_thread = 1;
+	e->object = self; e->api = api; e->table[0] = e;
 	eagl_fill_table(e->table);
 	contexts[place] = e;
-	say("hakios-gl: an OpenGL ES %lu context for CoreAnimation, by %s: %s; %s; shaders %s\n", api, hakios_gl_library(),
+	say("hakios-gl: an OpenGL ES %lu context for CoreAnimation%s, by %s: %s; %s; shaders %s\n", api,
+	    reused == 1 ? " (shared)" : reused == 2 ? " (shared fallback)" : "", hakios_gl_library(),
 	    (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER),
 	    (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION));
+	/* Always unbind creator thread TLS after probing GL strings so a single-ref
+	 * context deallocated on another thread never leaves a dangling Mesa TLS ptr. */
+	hakios_gl_make_current(NULL);
+	current = NULL; current_gl = NULL; has_last_gl_thread = 0;
+	eagl_lock_rel();
 	return self;
 }
 
@@ -3913,15 +3983,16 @@ my_API(id self, SEL selector)
 static id
 my_sharegroup(id self, SEL selector)
 {
-	static int said;
-
-	(void)self;
-	(void)selector;
-	if (!said) {
-		said = 1;
-		say("hakios-gl: -sharegroup asked for: none (nothing here shares a context)\n");
+	id sg = nil; (void)selector;
+	eagl_lock_acq();
+	struct eagl *e = context_of(self);
+	if (e) {
+		if (!e->sharegroup)
+			e->sharegroup = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSObject"), sel_registerName("new"));
+		sg = e->sharegroup;
 	}
-	return nil;
+	eagl_lock_rel();
+	return sg;
 }
 
 static unsigned long
@@ -3962,6 +4033,7 @@ my_texImageIOSurface(id self, SEL selector, IOSurfaceRef surface, unsigned long 
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
 	if (target != GL_TEXTURE_2D || texture == 0 || (image = image_new(e, (GLuint)texture, surface)) == NULL) {
 		say("hakios-gl: -texImageIOSurface: target %#lx, texture %d: not done\n", target, texture);
+		eagl_leave(e, 0x970);
 		return NO;
 	}
 	image->to = (GLenum)target;
@@ -4015,6 +4087,7 @@ my_attachImage(id self, SEL selector, unsigned long target, IOSurfaceRef surface
 	    (image = image_new(e, (GLuint)texture, surface)) == NULL) {
 		say("hakios-gl: -attachImage: target %#lx, texture %d, an IOSurface of '%.4s': not done\n", target, texture,
 		    (const char *)&(uint32_t){ __builtin_bswap32(pixels) });
+		eagl_leave(e, 0x970);
 		return NO;
 	}
 	image->target = true;
@@ -4061,23 +4134,25 @@ static void
 my_dealloc(id self, SEL selector)
 {
 	struct objc_super super = { self, class_getSuperclass(objc_getClass("EAGLContext")) };
+	eagl_lock_acq();
 	struct eagl *e = context_of(self);
-
-	if (e != NULL) {
+	if (e) {
 		say("hakios-gl: the context goes\n");
 		summary(e);
-		for (unsigned i = 0; i < sizeof(contexts) / sizeof(contexts[0]); i++) {
-			if (contexts[i] == e) {
-				contexts[i] = NULL;
-			}
-		}
-		if (current == e) {
+		for (unsigned i = 0; i < sizeof(contexts)/sizeof(contexts[0]); i++)
+			if (contexts[i] == e) contexts[i] = NULL;
+		if (e->sharegroup) { ((void (*)(id, SEL))objc_msgSend)(e->sharegroup, sel_registerName("release")); e->sharegroup = nil; }
+		if (current == e || (e->gl_owner && current_gl == e->gl_owner->gl)) {
 			hakios_gl_make_current(NULL);
-			current = NULL;
+			current = NULL; current_gl = NULL; has_last_gl_thread = 0;
 		}
-		hakios_gl_destroy(e->gl);
+		if (e->gl_owner && --e->gl_owner->refcnt == 0) {
+			if (current_gl != NULL) { hakios_gl_make_current(NULL); current = NULL; current_gl = NULL; has_last_gl_thread = 0; }
+			hakios_gl_destroy(e->gl_owner->gl); free(e->gl_owner);
+		}
 		free(e);
 	}
+	eagl_lock_rel();
 	((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&super, selector);
 }
 
