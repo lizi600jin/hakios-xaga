@@ -50,6 +50,7 @@ extern void ml_io_unmap(vm_offset_t address, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
 extern void FlushPoC_DcacheRegion(vm_offset_t address, unsigned count);
 extern void delay(int usec);
+extern void delay_for_interval(uint32_t interval, uint32_t scale_factor);
 
 /* Verified from osfmk/arm/memory_types.h:40,43 (bsd/ C files do not expose VM_MEM_* directly) */
 #define VCP_WIMG_DEFAULT        0x2u    /* VM_WIMG_DEFAULT / VM_WIMG_COPYBACK = VM_MEM_COHERENT */
@@ -501,6 +502,12 @@ xnu_vcp_udelay(__unused void *ctx, uint32_t us)
 	delay((int)us);
 }
 
+static void
+xnu_vcp_sleep_ms(__unused void *ctx, uint32_t ms)
+{
+	delay_for_interval(ms, NSEC_PER_MSEC);
+}
+
 static uint64_t
 xnu_vcp_now_us(__unused void *ctx)
 {
@@ -570,6 +577,17 @@ vcp_format_status_locked(void)
 	    gVcpCtx.halt_gpr_final,
 	    gVcpCtx.halt_gpr1_final,
 	    gVcpCtx.halt_status_final);
+	if (gVcpCtx.keepalive_ran) {
+		size_t used = strlen(gVcpStatusBuf);
+		if (used > 0u && gVcpStatusBuf[used - 1u] == '\n')
+			used--;
+		snprintf(gVcpStatusBuf + used, sizeof(gVcpStatusBuf) - used,
+		    " ka=(1,%u,%u,%#x,%#x,%#x,%#x)\n",
+		    gVcpCtx.keepalive_actual_ms,
+		    gVcpCtx.keepalive_ms,
+		    gVcpCtx.keepalive_pc_before, gVcpCtx.keepalive_pc_after,
+		    gVcpCtx.keepalive_st_before, gVcpCtx.keepalive_st_after);
+	}
 }
 
 static void
@@ -1207,6 +1225,7 @@ vcp_init_ops_locked(void)
 		gVcpCtx.ops.dcache_inval = xnu_vcp_dcache_clean; /* FlushPoC = dc civac */
 		gVcpCtx.ops.udelay = xnu_vcp_udelay;
 		gVcpCtx.ops.now_us = xnu_vcp_now_us;
+		gVcpCtx.ops.sleep_ms = xnu_vcp_sleep_ms;
 		gVcpCtx.state = VCP_ST_OFF;
 		gVcpInited = true;
 	}
@@ -2545,7 +2564,8 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	bool do_hevc720_10b = (strcmp(cmd, "p2b-lat-hevc-720-10b-cold") == 0);
 	bool do_720 = (strcmp(cmd, "p2b-lat-720-cold") == 0);
 	bool do_hevc320 = (strcmp(cmd, "p2b-lat-hevc-320-cold") == 0);
-	bool do_320 = (strcmp(cmd, "p2b-lat-320-cold") == 0);
+	bool do_keepalive = (strcmp(cmd, "p2b-lat-320-keepalive-cold") == 0);
+	bool do_320 = (strcmp(cmd, "p2b-lat-320-cold") == 0) || do_keepalive;
 	bool do_multi = do_1080 || do_hevc720_10b || do_720 || do_hevc320 || do_320 || (strcmp(cmd, "p2b-lat-multi-cold") == 0);
 	bool do_disp = do_multi || (strcmp(cmd, "p2b-lat-disp-cold") == 0);
 	bool do_fire = do_disp || (strcmp(cmd, "p2b-lat-fire-cold") == 0);
@@ -2738,11 +2758,21 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 					    (do_320 ? (uint32_t)sizeof(kVcpMulti320Au0) :
 					    (do_multi ? (uint32_t)sizeof(kVcpMultiAu0) :
 					    (do_disp ? VCP_DISP_AU_BYTES : (uint32_t)sizeof(kVcpH264SpsPps64)))))));
+					gVcpCtx.keepalive_ms = do_keepalive ? 1000u : 0u;
+					gVcpCtx.keepalive_ran = false;
 					rc = vcp_p2a_run_hyp_sps_cold(&gVcpCtx, 4000u,
 					    (do_1080 || do_hevc720_10b) ? 6000u : ((do_720 || do_hevc320) ? 4000u : 2000u),
 					    (void *)gDataKva[0], gVcpCtx.regions[0].payload_bytes,
 					    gD8WorkPagePas, need_d8_p,
 					    gD0BsPa, sps_len);
+					gVcpCtx.keepalive_ms = 0u;
+					if (do_keepalive) {
+						printf("vcp: keepalive ran=%u ms=%u actual_ms=%u pc=%#x->%#x st=%#x->%#x\n",
+						    gVcpCtx.keepalive_ran ? 1u : 0u,
+						    1000u, gVcpCtx.keepalive_actual_ms,
+						    gVcpCtx.keepalive_pc_before, gVcpCtx.keepalive_pc_after,
+						    gVcpCtx.keepalive_st_before, gVcpCtx.keepalive_st_after);
+					}
 					gVcpCtx.expect_bitdepth = 0u;
 					gVcpCtx.allow_any_fourcc = false;
 					gVcpCtx.multi_au_count = 0u;

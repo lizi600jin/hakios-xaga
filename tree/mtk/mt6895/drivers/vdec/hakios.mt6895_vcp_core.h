@@ -658,6 +658,8 @@ struct vcp_mdp_saved_regs {
 	uint32_t int_main;
 };
 
+#define VCP_KEEPALIVE_MAX_MS       2000u
+
 struct vcp_hw_ops {
 	void *ctx;
 	uint32_t (*mmio_rd)(void *ctx, uint64_t phys);
@@ -672,6 +674,8 @@ struct vcp_hw_ops {
 	void (*dcache_inval)(void *ctx, void *va, size_t len);
 	void (*udelay)(void *ctx, uint32_t us);
 	uint64_t (*now_us)(void *ctx);
+	/* Optional millisecond sleep; fallback is udelay(1000) loops. */
+	void (*sleep_ms)(void *ctx, uint32_t ms);
 };
 
 struct vcp_hw_ro_snap {
@@ -731,6 +735,12 @@ struct vcp_p1a_ctx {
 	bool split_hw, lat_cycle, d5_input;
 	bool split_fb; /* AU in d8, frames only in d0 */
 	bool lat_map; /* d0 AU+FB only, never grant engine prepare */
+	/* A3-P1 diagnostic: bounded idle wait before halt/restore. 0 disables. */
+	uint32_t keepalive_ms;
+	uint32_t keepalive_actual_ms;
+	uint32_t keepalive_pc_before, keepalive_pc_after;
+	uint32_t keepalive_st_before, keepalive_st_after;
+	bool keepalive_ran;
 	struct vcp_share_region regions[VCP_SHARE_REGION_COUNT];
 	struct vcp_mdp_saved_regs saved_mdp;
 	uint64_t min_iova;

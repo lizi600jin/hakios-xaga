@@ -4031,6 +4031,37 @@ vcp_p1a_run_hyp_session_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
 		}
 	}
 
+	/* A3-P1 diagnostic: wait an explicitly bounded, strictly idle interval
+	 * before the halt/restore handshake. Only runs when READY/lifecycle
+	 * completed cleanly with no held engine and no pending DMA; every MMIO
+	 * access here is read-only. Proves whether the live cold session can
+	 * stay READY between submits for a persistent STREAM session. */
+	if (ready_rc == VCP_OK && query_rc == VCP_OK && ctx->keepalive_ms > 0u) {
+		uint32_t ka_ms = ctx->keepalive_ms;
+		ctx->keepalive_ms = 0u;
+		if (ka_ms > VCP_KEEPALIVE_MAX_MS) ka_ms = VCP_KEEPALIVE_MAX_MS;
+		if (!ctx->dma_pending && ctx->engine_held == 0u) {
+			ctx->keepalive_pc_before = ops->mmio_rd(ops->ctx,
+			    VCP_CORE0_BASE + VCP_CORE0_MON_PC_OFF);
+			ctx->keepalive_st_before = ops->mmio_rd(ops->ctx,
+			    VCP_CORE0_BASE + VCP_CORE0_STATUS_OFF);
+			uint64_t ka_t0 = ops->now_us(ops->ctx);
+			if (ops->sleep_ms != NULL) {
+				ops->sleep_ms(ops->ctx, ka_ms);
+			} else {
+				for (uint32_t left = ka_ms; left > 0u; left--)
+					ops->udelay(ops->ctx, 1000u);
+			}
+			uint64_t ka_dt = ops->now_us(ops->ctx) - ka_t0;
+			ctx->keepalive_actual_ms = (uint32_t)(ka_dt / 1000ull);
+			ctx->keepalive_pc_after = ops->mmio_rd(ops->ctx,
+			    VCP_CORE0_BASE + VCP_CORE0_MON_PC_OFF);
+			ctx->keepalive_st_after = ops->mmio_rd(ops->ctx,
+			    VCP_CORE0_BASE + VCP_CORE0_STATUS_OFF);
+			ctx->keepalive_ran = true;
+		}
+	}
+
 	/* Never reset the firmware, remove clocks or retire mappings while
 	 * an engine may own DMA. Even an idle probe can fail to power off. */
 	if (ctx->dma_pending || ((ctx->lat_cycle || ctx->allow_engine_cb) && ctx->vde_pwr.attempted &&
