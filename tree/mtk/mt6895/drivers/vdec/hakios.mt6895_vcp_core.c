@@ -2295,6 +2295,39 @@ vcp_p2a_wait_ack(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
 			pr->rx_count++;
 			uint32_t msg_id = rx[2];
 			vcp_sample_stage_text(ctx, rx[2]);
+			/* Engine prepare/release callbacks can precede START_ACK or a
+			 * pending ACK. Dispatch them synchronously and keep waiting. */
+			if (ctx->allow_engine_cb && msg_id >= 0xc001u && msg_id <= 0xc004u) {
+				ctx->engine_cb_mask |= (1u << (msg_id - 0xc000u));
+				if (ctx->engine_cb_count < 8u) {
+					ctx->engine_seq[ctx->engine_cb_count] = (uint16_t)msg_id;
+					ctx->engine_us[ctx->engine_cb_count] = (uint32_t)(ops->now_us(ops->ctx) - t0);
+				}
+				ctx->engine_cb_count++;
+				ctx->engine_last_msg = msg_id;
+				int erc = vcp_engine_dispatch_cb(ctx, &ctx->vde_pwr, rx,
+				    VCP_MBOX0_MAX_WORDS, ctrl_cookie, &ctx->engine_held);
+				if (erc == VCP_ERR_NOT_READY) {
+					/* Clock was gated after the previous frame; the helper
+					 * just re-enabled it and left RX pending. Retry. */
+					if (ops->now_us(ops->ctx) >= deadline) {
+						pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+						pr->rc = VCP_ERR_IPI_TIMEOUT;
+						return pr->rc;
+					}
+					ops->udelay(ops->ctx, 10u);
+					continue;
+				}
+				if (erc != VCP_OK) {
+					pr->unexpected_msg_id = msg_id;
+					pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+					pr->rc = erc;
+					return erc;
+				}
+				if (msg_id == 0xc002u)
+					pr->idr.core_stop_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+				continue;
+			}
 			/* SET_FB is serialized. Leave any other message pending. */
 			bool fb_wait = want_msg_id == VCP_VDEC_MSG_SET_FB_ACK;
 			if (fb_wait && msg_id != want_msg_id) {
@@ -2370,7 +2403,8 @@ vcp_p2a_wait_ack(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
 				continue;
 			}
 			if (ctx->allow_engine_cb &&
-			    (want_msg_id == VCP_VDEC_MSG_DEINIT_ACK || want_msg_id == VCP_VDEC_MSG_DRAIN_ACK) &&
+			    (want_msg_id == VCP_VDEC_MSG_DEINIT_ACK || want_msg_id == VCP_VDEC_MSG_DRAIN_ACK ||
+			     want_msg_id == VCP_VDEC_MSG_START_ACK) &&
 			    msg_id == 0xc000u) {
 				uint32_t d0[10]; memcpy(d0, rx, sizeof(d0)); d0[2] = 0xd000u; d0[4] = 0u;
 				ops->mmio_wr(ops->ctx, VCP_CFGREG_BASE + VCP_CFG_CLR_SPM_OFF, 1u);
@@ -3556,6 +3590,20 @@ vcp_p2a_lifecycle_on_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
 		}
 	}
 
+	/* A3-P2b: keep the firmware codec instance initialized so subsequent
+	 * single-AU submissions can reuse the same context without another cold boot. */
+	if (ctx->keep_session) {
+		ctx->keep_session = false;
+		ctx->codec_session_open = true;
+		ctx->persist_shm0_va = shm0_va;
+		ctx->persist_shm0_bytes = shm0_bytes;
+		ctx->stream_bs_seq = ctx->multi_au_count ? ctx->multi_au_count : 1u;
+		pr->stage = 5u;
+		pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+		pr->rc = VCP_OK;
+		return VCP_OK;
+	}
+
 	/* Stock mtk_vdec_reset_decoder before A003 DEINIT: send A007 flush + A004 reset (type=0)
 	 * so VCP empties its queued framebuffers before eVDecDeinitJobInst asserts frame Q empty. */
 	if (ctx->allow_engine_cb && ctx->idr_pas) {
@@ -3634,6 +3682,119 @@ vcp_p2a_lifecycle_on_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
 	pr->deinit_ok = true;
 	pr->stage = 4u;
 	pr->rc = VCP_OK;
+	return VCP_OK;
+}
+
+int
+vcp_p2a_submit_one_au_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms, uint32_t au_len)
+{
+	if (ctx == NULL || !ctx->codec_session_open || !ctx->persistent_open ||
+	    ctx->persist_shm0_va == NULL)
+		return VCP_ERR_NOT_READY;
+	struct vcp_p2a_init_res *pr = &ctx->p2a;
+	struct vcp_idr_result *r = &pr->idr;
+	const struct vcp_hw_ops *ops = &ctx->ops;
+	uint32_t bs_alloc_bytes = vcp_bs_pages(ctx) * VCP_PAGE_4K;
+	if (au_len == 0u || au_len > bs_alloc_bytes || r->iova == 0ull ||
+	    r->pages != vcp_idr_pages(ctx) || pr->vsi_post_input_driven != 2u ||
+	    !ctx->idr_pas || ctx->dma_pending != 0u)
+		return VCP_ERR_BAD_ARG;
+	if (timeout_ms == 0u || timeout_ms > 5000u) timeout_ms = 2000u;
+	uint8_t *vsi = (uint8_t *)ctx->persist_shm0_va + pr->vsi_offset;
+	const uint64_t cookie = 0x484b56494e490200ull; /* "HKVINI\x02\x00" */
+	uint64_t t0 = ops->now_us(ops->ctx);
+	uint64_t deadline = t0 + (uint64_t)timeout_ms * 1000ull;
+	uint64_t bs = r->iova;
+	uint64_t bs_cookie = VCP_P2A_BS_COOKIE + 1ull + (uint64_t)ctx->stream_bs_seq++;
+	uint64_t zero64 = 0ull;
+	uint32_t queued = ctx->enable_disp_iommu && r->count_acked ? r->fb_acked : 0u;
+	memcpy(vsi + 0x1a38, &bs, 8);
+	memcpy(vsi + 0x1ac8, &bs_cookie, 8);
+	memcpy(vsi + 0x1ae8, &zero64, 8);
+	memcpy(vsi + 0x1af0, &queued, sizeof(queued));
+	ops->dcache_clean(ops->ctx, vsi, VCP_VDEC_VSI_BYTES);
+	uint32_t tx[9] = { VCP_VDEC_LOGICAL_ID, 0x1cu, VCP_VDEC_MSG_START, pr->ctx_id,
+	    pr->vsi_addr, bs_alloc_bytes, au_len, 0u, 0u };
+	int rc = vcp_mbox0_send_words(ctx, tx, 9u, 100000u);
+	if (rc != VCP_OK) return rc;
+	pr->stage = 33u;
+	uint32_t ack[VCP_MBOX0_MAX_WORDS];
+	rc = vcp_p2a_wait_ack(ctx, pr, VCP_VDEC_MSG_START_ACK, cookie, t0, deadline,
+	    NULL, 0u, ack);
+	if (rc != VCP_OK) return rc;
+	ops->dcache_inval(ops->ctx, vsi, VCP_VDEC_VSI_BYTES);
+	memcpy(&r->result, vsi + 0x1a34, 4);
+	memcpy(&r->error_map, vsi + 0x1ae4, 4);
+	vcp_snapshot_rings(vsi, r->pending);
+	if ((int32_t)ack[4] != 0 || r->error_map) return VCP_ERR_IPI_STATUS;
+	r->acked = true;
+	r->status = (int32_t)ack[4];
+	pr->stage = 34u;
+	uint32_t prev_disp = r->fb_display;
+	uint32_t target_disp = prev_disp ? prev_disp + 1u : ((ctx->multi_au_count ? ctx->multi_au_count : 1u) + 1u);
+	rc = vcp_idr_wait_async(ctx, vsi, deadline, cookie, t0, target_disp);
+	if (rc == VCP_OK) {
+		pr->stage = 38u;
+		pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+		pr->rc = VCP_OK;
+	}
+	return rc;
+}
+
+int
+vcp_p2a_deinit_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
+    const void *shm0_va, uint32_t shm0_bytes,
+    const uint64_t *d8_page_pas, uint32_t d8_page_count)
+{
+	if (ctx == NULL || shm0_va == NULL || shm0_bytes < ctx->regions[0].payload_bytes)
+		return VCP_ERR_BAD_ARG;
+	struct vcp_p2a_init_res *pr = &ctx->p2a;
+	const struct vcp_hw_ops *ops = &ctx->ops;
+	if (!ctx->codec_session_open || !pr->init_ok || pr->vsi_addr == 0u)
+		return VCP_OK;
+	if (timeout_ms == 0u || timeout_ms > 5000u) timeout_ms = 2000u;
+	uint64_t t0 = ops->now_us(ops->ctx);
+	uint64_t deadline = t0 + (uint64_t)timeout_ms * 1000ull;
+	const uint64_t cookie = 0x484b56494e490200ull;
+	(void)shm0_bytes;
+	if (ctx->allow_engine_cb && ctx->idr_pas) {
+		pr->stage = 40u;
+		uint32_t ftx[18] = { VCP_VDEC_FB_LOGICAL_ID, 0x40u, VCP_VDEC_MSG_SET_FB,
+		    pr->ctx_id, pr->vsi_addr };
+		int frc = vcp_mbox0_send_words(ctx, ftx, 18u, 100000u);
+		if (frc != VCP_OK) return frc;
+		uint32_t b2[VCP_MBOX0_MAX_WORDS];
+		frc = vcp_p2a_wait_ack(ctx, pr, VCP_VDEC_MSG_SET_FB_ACK, cookie,
+		    t0, deadline, d8_page_pas, d8_page_count, b2);
+		if (frc != VCP_OK) return frc;
+		if ((int32_t)b2[4] != 0) return VCP_ERR_IPI_STATUS;
+		pr->stage = 41u;
+		uint32_t rtx[6] = { VCP_VDEC_LOGICAL_ID, 0x10u, VCP_VDEC_MSG_DRAIN,
+		    pr->ctx_id, pr->vsi_addr, 0u };
+		int rrc = vcp_mbox0_send_words(ctx, rtx, 6u, 100000u);
+		if (rrc != VCP_OK) return rrc;
+		uint32_t b4[VCP_MBOX0_MAX_WORDS];
+		rrc = vcp_p2a_wait_ack(ctx, pr, VCP_VDEC_MSG_DRAIN_ACK, cookie,
+		    t0, deadline, d8_page_pas, d8_page_count, b4);
+		if (rrc != VCP_OK) return rrc;
+		if ((int32_t)b4[4] != 0) return VCP_ERR_IPI_STATUS;
+	}
+	uint32_t dtx[6] = { VCP_VDEC_LOGICAL_ID, 0x10u, VCP_VDEC_MSG_DEINIT,
+	    pr->ctx_id, pr->vsi_addr, 0u };
+	int dsrc = vcp_mbox0_send_words(ctx, dtx, 6u, 100000u);
+	if (dsrc != VCP_OK) return dsrc;
+	pr->deinit_sent = true;
+	pr->stage = 3u;
+	uint32_t b3[VCP_MBOX0_MAX_WORDS];
+	int drc = vcp_p2a_wait_ack(ctx, pr, VCP_VDEC_MSG_DEINIT_ACK, cookie,
+	    t0, deadline, d8_page_pas, d8_page_count, b3);
+	if (drc != VCP_OK) return drc;
+	pr->deinit_status = (int32_t)b3[4];
+	pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+	if (pr->deinit_status != 0) return VCP_ERR_IPI_STATUS;
+	pr->deinit_ok = true;
+	pr->stage = 4u;
+	ctx->codec_session_open = false;
 	return VCP_OK;
 }
 
@@ -4102,7 +4263,7 @@ vcp_p1a_run_hyp_session_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
 				query_rc = vcp_p2a_lifecycle_on_live(ctx, query_timeout_ms,
 				    shm0_va, shm0_bytes, d8_page_pas, d8_page_count,
 				    do_p2a_sps, bs_pa, bs_bytes);
-				if (ctx->engine_held != 0u) {
+				if (ctx->engine_held != 0u && !ctx->codec_session_open) {
 						const uint32_t eb[2] = { VCP_ENGINE_LAT, VCP_ENGINE_CORE };
 						for (int bi = 0; bi < 2; bi++) {
 							if ((ctx->engine_held & eb[bi]) == 0u) continue;
@@ -4111,9 +4272,14 @@ vcp_p1a_run_hyp_session_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
 							else if (query_rc == VCP_OK) query_rc = qrc;
 						}
 					}
-				int vde_off_rc = vcp_vde_power_off_checked(ctx, 50000u, vde_t0);
-				if (vde_off_rc != VCP_OK && query_rc == VCP_OK) {
-					query_rc = vde_off_rc;
+				if (ctx->codec_session_open) {
+					/* A3-P2b: persistent codec session keeps VDE powered
+					 * and engine clocks under firmware control until close. */
+				} else {
+					int vde_off_rc = vcp_vde_power_off_checked(ctx, 50000u, vde_t0);
+					if (vde_off_rc != VCP_OK && query_rc == VCP_OK) {
+						query_rc = vde_off_rc;
+					}
 				}
 			} else {
 				query_rc = vde_on_rc;
@@ -4209,8 +4375,9 @@ vcp_p1a_run_hyp_session_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
 	 * stream-close. Only allowed when lifecycle is clean and no DMA/engine is held. */
 	if (ctx->defer_halt && ready_rc == VCP_OK && query_rc == VCP_OK &&
 	    !ctx->dma_pending && ctx->engine_held == 0u &&
-	    !((ctx->lat_cycle || ctx->allow_engine_cb) && ctx->vde_pwr.attempted &&
-	      (!ctx->vde_pwr.ok || !vcp_ube_vde_off(ops)))) {
+	    (ctx->codec_session_open ||
+	     !((ctx->lat_cycle || ctx->allow_engine_cb) && ctx->vde_pwr.attempted &&
+	       (!ctx->vde_pwr.ok || !vcp_ube_vde_off(ops))))) {
 		ctx->defer_halt = false;
 		ctx->persistent_open = true;
 		ctx->persist_map_start = map_start;
@@ -4228,6 +4395,8 @@ vcp_p1a_run_hyp_session_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
 	    map_start, map_span, start_pack, end_pack);
 }
 
+static int vcp_vde_power_off_checked(struct vcp_p1a_ctx *ctx, uint32_t timeout_us, uint64_t t0);
+
 int
 vcp_p1a_stop_persistent_cold(struct vcp_p1a_ctx *ctx)
 {
@@ -4240,6 +4409,14 @@ vcp_p1a_stop_persistent_cold(struct vcp_p1a_ctx *ctx)
 		}
 		ctx->last_error = VCP_ERR_NOT_READY;
 		return VCP_ERR_NOT_READY;
+	}
+	if (ctx->vde_pwr.vde0_on || ctx->vde_pwr.vde1_on) {
+		int po_rc = vcp_vde_power_off_checked(ctx, 50000u,
+		    ctx->ops.now_us(ctx->ops.ctx));
+		if (po_rc != VCP_OK) {
+			ctx->last_error = po_rc;
+			return po_rc;
+		}
 	}
 	uint64_t ms = ctx->persist_map_start, mp = ctx->persist_map_span;
 	uint32_t sp = ctx->persist_start_pack, ep = ctx->persist_end_pack;
@@ -4564,6 +4741,15 @@ vcp_engine_dispatch_cb(struct vcp_p1a_ctx *ctx, struct vcp_vde_pwr_res *vr,
 	if (plan.prepare) {
 		if (ctx->allow_engine_cb ? (((*held | ctx->dma_pending) & plan.engine_bit) != 0u) : (*held != 0u || ctx->dma_pending != 0u)) return VCP_ERR_NOT_READY;
 		ops->mmio_wr(ops->ctx, soc, 1u); ops->mmio_wr(ops->ctx, eng, 1u);
+		if (ctx->allow_engine_cb) {
+			uint64_t ck_t0 = ops->now_us(ops->ctx);
+			for (;;) {
+				uint32_t ck = vcp_cken_read(ops, vr, 2u);
+				if ((ck & (1u | bit)) == (1u | bit)) break;
+				if (ops->now_us(ops->ctx) - ck_t0 >= 5000u) break;
+				ops->udelay(ops->ctx, 10u);
+			}
+		}
 		if (ctx->enable_disp_iommu) { for (unsigned k=0;k<4u;k++) {
 			if (is_core) ctx->l4_ostdl[k] = ops->mmio_rd(ops->ctx, 0x1602e200ull + k*4ull);
 			else ctx->l5_ostdl[k] = ops->mmio_rd(ops->ctx, 0x1600d200ull + k*4ull);

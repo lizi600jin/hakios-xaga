@@ -748,6 +748,11 @@ struct vcp_p1a_ctx {
 	uint64_t persist_map_start, persist_map_span;
 	uint32_t persist_start_pack, persist_end_pack;
 	int persist_ready_rc, persist_query_rc;
+	bool keep_session;
+	bool codec_session_open;
+	void *persist_shm0_va;
+	uint32_t persist_shm0_bytes;
+	uint32_t stream_bs_seq;
 	struct vcp_share_region regions[VCP_SHARE_REGION_COUNT];
 	struct vcp_mdp_saved_regs saved_mdp;
 	uint64_t min_iova;
@@ -898,6 +903,10 @@ int vcp_p1a_run_hyp_ready_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_m
 /* Sol R17-11 §6 Hypothesis A: single extra 0x1ec24094=0xff right after READY1 (vcp_A_notify_ws) */
 int vcp_p1a_run_hyp_ready_wsff_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms);
 /* Sol R17-11 §5 P2a protocol lifecycle: A000 INIT -> B000 (VSI 0x35b4 bounds) -> A003 DEINIT -> B003 */
+int vcp_p2a_submit_one_au_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms, uint32_t au_len);
+int vcp_p2a_deinit_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
+    const void *shm0_va, uint32_t shm0_bytes,
+    const uint64_t *d8_page_pas, uint32_t d8_page_count);
 int vcp_p2a_init_deinit_on_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
     const void *shm0_va, uint32_t shm0_bytes,
     const uint64_t *d8_page_pas, uint32_t d8_page_count);
