@@ -335,6 +335,7 @@ vcp_state_name(enum vcp_p1a_state st)
 	case VCP_ST_RESTORED: return "RESTORED";
 	case VCP_ST_HYP_RESTORED_COLD: return "HYP_RESTORED_COLD";
 	case VCP_ST_READY_SEEN_AND_STOPPED_COLD: return "READY_SEEN_AND_STOPPED_COLD";
+	case VCP_ST_PERSISTENT_READY: return "PERSISTENT_READY";
 	case VCP_ST_QUARANTINED: return "QUARANTINED";
 	default: return "UNKNOWN";
 	}
@@ -2386,8 +2387,22 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		 * same-boot reset remains unverified.  Callers must stay on the
 		 * 320p fixture path until stream=1 is backed by a real seam. */
 		snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
-		    "stream=0 seam=unimplemented reason=cold_session_one_shot err=0 hz_clamp=0 ro=1\n");
+		    "stream=0 seam=p2_persistent_open_close persist_open=%u state=%s err=0 hz_clamp=0 ro=1\n",
+		    gVcpCtx.persistent_open ? 1u : 0u, vcp_state_name(gVcpCtx.state));
 		gVcpReplyCustom = true;
+		lck_mtx_unlock(&gVcpLock);
+		return 0;
+	}
+	if (strcmp(cmd, "stream-close") == 0) {
+		bool was_open = gVcpCtx.persistent_open;
+		int rc = vcp_p1a_stop_persistent_cold(&gVcpCtx);
+		if (rc == VCP_OK) {
+			vcp_log_ro_diag();
+			vcp_release_buffers_locked();
+		}
+		vcp_format_status_locked();
+		printf("vcp: stream-close rc=%d was_open=%u %s", rc, was_open ? 1u : 0u,
+		    gVcpStatusBuf);
 		lck_mtx_unlock(&gVcpLock);
 		return 0;
 	}
@@ -2546,7 +2561,8 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 				}
 				vcp_log_p1a2_traces();
 				vcp_log_ro_diag();
-				vcp_release_buffers_locked();
+				if (!gVcpCtx.persistent_open)
+					vcp_release_buffers_locked();
 			} else {
 				gVcpCtx.last_error = rc;
 			}
@@ -2564,8 +2580,9 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	bool do_hevc720_10b = (strcmp(cmd, "p2b-lat-hevc-720-10b-cold") == 0);
 	bool do_720 = (strcmp(cmd, "p2b-lat-720-cold") == 0);
 	bool do_hevc320 = (strcmp(cmd, "p2b-lat-hevc-320-cold") == 0);
+	bool do_persist_open = (strcmp(cmd, "stream-open-320") == 0);
 	bool do_keepalive = (strcmp(cmd, "p2b-lat-320-keepalive-cold") == 0);
-	bool do_320 = (strcmp(cmd, "p2b-lat-320-cold") == 0) || do_keepalive;
+	bool do_320 = (strcmp(cmd, "p2b-lat-320-cold") == 0) || do_keepalive || do_persist_open;
 	bool do_multi = do_1080 || do_hevc720_10b || do_720 || do_hevc320 || do_320 || (strcmp(cmd, "p2b-lat-multi-cold") == 0);
 	bool do_disp = do_multi || (strcmp(cmd, "p2b-lat-disp-cold") == 0);
 	bool do_fire = do_disp || (strcmp(cmd, "p2b-lat-fire-cold") == 0);
@@ -2760,6 +2777,7 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 					    (do_disp ? VCP_DISP_AU_BYTES : (uint32_t)sizeof(kVcpH264SpsPps64)))))));
 					gVcpCtx.keepalive_ms = do_keepalive ? 1000u : 0u;
 					gVcpCtx.keepalive_ran = false;
+					gVcpCtx.defer_halt = do_persist_open;
 					rc = vcp_p2a_run_hyp_sps_cold(&gVcpCtx, 4000u,
 					    (do_1080 || do_hevc720_10b) ? 6000u : ((do_720 || do_hevc320) ? 4000u : 2000u),
 					    (void *)gDataKva[0], gVcpCtx.regions[0].payload_bytes,
@@ -2773,19 +2791,23 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 						    gVcpCtx.keepalive_pc_before, gVcpCtx.keepalive_pc_after,
 						    gVcpCtx.keepalive_st_before, gVcpCtx.keepalive_st_after);
 					}
-					gVcpCtx.expect_bitdepth = 0u;
-					gVcpCtx.allow_any_fourcc = false;
-					gVcpCtx.multi_au_count = 0u;
-					gVcpCtx.multi_bs_kva = NULL;
-					gVcpCtx.sps_bs_pas = NULL;
-					gVcpCtx.d5_input = false;
-					gVcpCtx.lat_cycle = false;
-					gVcpCtx.split_hw = false;
-					gVcpCtx.split_fb = false;
-					gVcpCtx.lat_map = false;
-					gVcpCtx.full_au = false;
-					gVcpCtx.idr_pas = NULL;
-					gVcpCtx.ube_pas = NULL;
+					if (!gVcpCtx.persistent_open) {
+						gVcpCtx.expect_bitdepth = 0u;
+						gVcpCtx.allow_any_fourcc = false;
+						gVcpCtx.multi_au_count = 0u;
+						gVcpCtx.multi_bs_kva = NULL;
+						gVcpCtx.sps_bs_pas = NULL;
+						gVcpCtx.d5_input = false;
+						gVcpCtx.lat_cycle = false;
+						gVcpCtx.split_hw = false;
+						gVcpCtx.split_fb = false;
+						gVcpCtx.lat_map = false;
+						gVcpCtx.full_au = false;
+						gVcpCtx.idr_pas = NULL;
+						gVcpCtx.ube_pas = NULL;
+					} else {
+						gVcpCtx.last_error = VCP_OK;
+					}
 				} else {
 					rc = vcp_p2a_run_hyp_init_deinit_cold(&gVcpCtx, 4000u, 2000u,
 					    (const void *)gDataKva[0], gVcpCtx.regions[0].payload_bytes,
@@ -2797,13 +2819,19 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 				}
 				vcp_log_p1a2_traces();
 				vcp_log_ro_diag();
-				vcp_release_buffers_locked();
+				if (!gVcpCtx.persistent_open)
+					vcp_release_buffers_locked();
 			} else {
 				gVcpCtx.last_error = rc;
 			}
 		} else if (rc == VCP_OK) {
 			rc = VCP_ERR_HYP_UNSUPPORTED;
 			gVcpCtx.last_error = rc;
+		}
+		if (do_persist_open) {
+			printf("vcp: stream-open-320 rc=%d persist_open=%u state=%s\n",
+			    rc, gVcpCtx.persistent_open ? 1u : 0u,
+			    vcp_state_name(gVcpCtx.state));
 		}
 		vcp_format_status_locked();
 		if (do_sps_pwr) {

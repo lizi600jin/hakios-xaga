@@ -428,6 +428,7 @@ enum vcp_p1a_state {
 	VCP_ST_RESTORED,
 	VCP_ST_HYP_RESTORED_COLD,    /* bank0 restored, EL2 dirty -> cold reset required (no RETURN) */
 	VCP_ST_READY_SEEN_AND_STOPPED_COLD, /* P1a-2 READY verified + halted + restored -> cold reset only */
+	VCP_ST_PERSISTENT_READY, /* A3-P2: live session kept READY after fixture, deferred halt */
 	VCP_ST_QUARANTINED,
 };
 
@@ -741,6 +742,12 @@ struct vcp_p1a_ctx {
 	uint32_t keepalive_pc_before, keepalive_pc_after;
 	uint32_t keepalive_st_before, keepalive_st_after;
 	bool keepalive_ran;
+	/* A3-P2 persistent live session (deferred halt/restore). */
+	bool defer_halt;
+	bool persistent_open;
+	uint64_t persist_map_start, persist_map_span;
+	uint32_t persist_start_pack, persist_end_pack;
+	int persist_ready_rc, persist_query_rc;
 	struct vcp_share_region regions[VCP_SHARE_REGION_COUNT];
 	struct vcp_mdp_saved_regs saved_mdp;
 	uint64_t min_iova;
@@ -933,6 +940,7 @@ int vcp_p1b_run_hyp_query_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_m
 /* P1a-2 (full READY-only + immediate clean halt/stop + unmap + restore) */
 int vcp_p1a_start_ready_only(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms);
 int vcp_p1a_stop_and_restore(struct vcp_p1a_ctx *ctx);
+int vcp_p1a_stop_persistent_cold(struct vcp_p1a_ctx *ctx);
 bool vcp_p1a_quiesce_for_return(struct vcp_p1a_ctx *ctx);
 
 

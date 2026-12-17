@@ -3653,6 +3653,148 @@ static int vcp_vde_power_on_checked(struct vcp_p1a_ctx *ctx, uint32_t timeout_us
 static int vcp_vde_power_off_checked(struct vcp_p1a_ctx *ctx, uint32_t timeout_us, uint64_t t0);
 
 static int
+vcp_p1a_finish_hyp_session_cold(struct vcp_p1a_ctx *ctx, int ready_rc, int query_rc,
+    uint64_t map_start, uint64_t map_span, uint32_t start_pack, uint32_t end_pack)
+{
+	const struct vcp_hw_ops *ops = &ctx->ops;
+/* Never reset the firmware, remove clocks or retire mappings while
+ * an engine may own DMA. Even an idle probe can fail to power off. */
+if (ctx->dma_pending || ((ctx->lat_cycle || ctx->allow_engine_cb) && ctx->vde_pwr.attempted &&
+    (!ctx->vde_pwr.ok || !vcp_ube_vde_off(ops))))
+	return vcp_hyp_fail_quarantine(ctx, query_rc ? query_rc : VCP_ERR_QUARANTINED);
+
+/* Immediate bounded PM halt handshake: ONLY stock bit17 (0x20000), NEVER bit16/bit5! */
+ctx->state = VCP_ST_STOP_REQUESTED;
+ops->mmio_wr(ops->ctx, VCP_CFGREG_BASE + VCP_CFG_GIPC4_SETCLR_OFF, VCP_GIPC4_HALT_BIT);
+
+static const uint32_t kTraceMarksUs[VCP_HALT_TRACE_SLOTS] = { 0u, 1000u, 10000u, 50000u };
+uint32_t next_trace = 0u;
+uint64_t t0 = ops->now_us(ops->ctx);
+bool gpr_ok = false;
+for (;;) {
+	uint64_t el = ops->now_us(ops->ctx) - t0;
+	if (next_trace < VCP_HALT_TRACE_SLOTS && el >= kTraceMarksUs[next_trace]) {
+		vcp_sample_hart_snap(ops, el, &ctx->halt_trace[next_trace]);
+		ctx->halt_gpr_final = ctx->halt_trace[next_trace].gpr0;
+		ctx->halt_gpr1_final = ctx->halt_trace[next_trace].gpr1;
+		ctx->halt_status_final = ctx->halt_trace[next_trace].status;
+		next_trace++;
+	}
+	uint32_t gpr = ops->mmio_rd(ops->ctx, VCP_CORE0_BASE + VCP_CORE0_REBOOT_GPR_OFF);
+	ctx->halt_gpr_final = gpr;
+	if (gpr == VCP_REBOOT_GPR_OK) {
+		ctx->halt_gpr1_final = ops->mmio_rd(ops->ctx,
+		    VCP_CORE0_BASE + VCP_CORE0_REBOOT_GPR1_OFF);
+		if (next_trace < VCP_HALT_TRACE_SLOTS) {
+			vcp_sample_hart_snap(ops, el, &ctx->halt_trace[next_trace]);
+		}
+		gpr_ok = true;
+		break;
+	}
+	if (el >= 50000ull) {
+		if (next_trace < VCP_HALT_TRACE_SLOTS) {
+			vcp_sample_hart_snap(ops, el, &ctx->halt_trace[next_trace]);
+		}
+		ctx->halt_gpr1_final = ops->mmio_rd(ops->ctx,
+		    VCP_CORE0_BASE + VCP_CORE0_REBOOT_GPR1_OFF);
+		break;
+	}
+	ops->udelay(ops->ctx, 10u);
+}
+if (!gpr_ok) {
+	if (!ctx->ro_diag.valid) {
+		vcp_capture_ro_diag(ctx);
+	}
+	return vcp_hyp_fail_quarantine(ctx,
+	    (ready_rc != VCP_OK) ? ready_rc : VCP_ERR_HALT_TIMEOUT);
+}
+ops->udelay(ops->ctx, 10u);
+
+/* Sol R17-10 §2 #10: stock ko 0x1060 compares FULL STATUS == 0x7 (not masked & 7!) */
+uint64_t t1 = ops->now_us(ops->ctx);
+bool st_ok = false;
+for (;;) {
+	uint32_t st = ops->mmio_rd(ops->ctx, VCP_CORE0_BASE + VCP_CORE0_STATUS_OFF);
+	ctx->halt_status_final = st;
+	if (st == VCP_CORE0_STATUS_HALTED) {
+		st_ok = true;
+		break;
+	}
+	if (ops->now_us(ops->ctx) - t1 >= 500000ull) {
+		break;
+	}
+	ops->udelay(ops->ctx, 100u);
+}
+if (!st_ok) {
+	if (!ctx->ro_diag.valid) {
+		vcp_capture_ro_diag(ctx);
+	}
+	return vcp_hyp_fail_quarantine(ctx,
+	    (ready_rc != VCP_OK) ? ready_rc : VCP_ERR_HALT_TIMEOUT);
+}
+ctx->hyp_step = VCP_HYP_STEP_HALT_OK;
+
+if (ctx->dma_pending || (ctx->lat_cycle && ctx->vde_pwr.attempted && !(ctx->allow_engine_cb || vcp_ube_vde_off(ops))))
+	return vcp_hyp_fail_quarantine(ctx, VCP_ERR_QUARANTINED);
+
+/* Restore core0+0x44/+0x48 while DAPC still ON, then RESET_SET -> DAPC_OFF */
+ops->mmio_wr(ops->ctx, VCP_CORE0_BASE + VCP_CORE0_SHARE_IOVA_OFF, ctx->orig_core_iova);
+ops->mmio_wr(ops->ctx, VCP_CORE0_BASE + VCP_CORE0_SHARE_SPAN_OFF, ctx->orig_core_span);
+
+memset(&ctx->reset_set_res, 0, sizeof(ctx->reset_set_res));
+(void)vcp_invoke_smc4(ctx, VCP_SMC_RESET_CTRL, 2ull, 1ull, 0ull, &ctx->reset_set_res);
+if (ctx->reset_set_res.r0 != 0ull) {
+	return vcp_hyp_fail_quarantine(ctx, VCP_ERR_SMC);
+}
+ctx->release_pending = false;
+ctx->reset_released = false;
+ctx->hyp_step = VCP_HYP_STEP_RESET_SET_OK;
+
+memset(&ctx->dapc_off_res, 0, sizeof(ctx->dapc_off_res));
+(void)vcp_invoke_smc4(ctx, VCP_SMC_DAPC_CTRL, 0ull, 0ull, 0ull, &ctx->dapc_off_res);
+if (ctx->dapc_off_res.r0 != 0ull) {
+	return vcp_hyp_fail_quarantine(ctx, VCP_ERR_SMC);
+}
+ctx->dapc_enabled = false;
+ctx->state = VCP_ST_QUIESCED;
+ctx->hyp_step = VCP_HYP_STEP_DAPC_OFF_OK;
+
+/* Sample only the fixed output allocations after both engines and
+ * firmware have stopped, before removing any IOVA. */
+if (ctx->fb_probe && ctx->enable_disp_iommu && ctx->p2a.idr.pages == vcp_idr_pages(ctx) &&
+    !ctx->engine_held && !ctx->dma_pending && vcp_ube_vde_off(ops)) {
+	uint32_t stride_b = vcp_fb_pages(ctx) * VCP_PAGE_4K;
+	uint32_t vis_b = ctx->fb_probe_bytes ? ctx->fb_probe_bytes : 6144u;
+	ops->dcache_inval(ops->ctx, ctx->fb_probe, (vcp_idr_pages(ctx) - vcp_bs_pages(ctx)) * VCP_PAGE_4K);
+	for (unsigned f = 0; f < 10u; ++f) {
+		const uint8_t *data = ctx->fb_probe + (size_t)stride_b * f;
+		for (unsigned k = 0; k < vis_b; ++k)
+			ctx->fb_changed[f] += data[k] != (0xa0u + f);
+		for (unsigned k = vis_b; k < stride_b; ++k)
+			ctx->fb_tail[f] += data[k] != (0xa0u + f);
+	}
+	ctx->fb_sampled = true;
+}
+
+/* ONLY AFTER core is confirmed halted + RESET_SET + DAPC_OFF: hyp unmap + bank0 restore */
+int urc = vcp_hyp_cleanup_live(ctx, false, map_start, map_span, start_pack, end_pack);
+if (urc != VCP_OK) {
+	return urc;
+}
+if (ready_rc != VCP_OK) {
+	/* Quarantine even after clean halt+unmap so no retry happens before cold reset */
+	return vcp_hyp_fail_quarantine(ctx, ready_rc);
+}
+if (query_rc != VCP_OK) {
+	return vcp_hyp_fail_quarantine(ctx, query_rc);
+}
+ctx->hyp_step = VCP_HYP_STEP_READY_STOPPED_COLD;
+ctx->state = VCP_ST_READY_SEEN_AND_STOPPED_COLD;
+ctx->last_error = VCP_OK;
+	return VCP_OK;
+}
+
+int
 vcp_p1a_run_hyp_session_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
     bool do_bank_init, bool do_irq_off, bool do_wsff,
     bool do_query, uint32_t query_id, uint32_t query_timeout_ms, bool allow_c005_type6,
@@ -4032,10 +4174,11 @@ vcp_p1a_run_hyp_session_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
 	}
 
 	/* A3-P1 diagnostic: wait an explicitly bounded, strictly idle interval
-	 * before the halt/restore handshake. Only runs when READY/lifecycle
+	 * before the halt/restore handshake.  Only runs when READY/lifecycle
 	 * completed cleanly with no held engine and no pending DMA; every MMIO
-	 * access here is read-only. Proves whether the live cold session can
-	 * stay READY between submits for a persistent STREAM session. */
+	 * access here is read-only.  This proves whether the live cold session
+	 * can stay READY between submits, which is the prerequisite for a
+	 * persistent STREAM session instead of one-shot fixture. */
 	if (ready_rc == VCP_OK && query_rc == VCP_OK && ctx->keepalive_ms > 0u) {
 		uint32_t ka_ms = ctx->keepalive_ms;
 		ctx->keepalive_ms = 0u;
@@ -4062,141 +4205,47 @@ vcp_p1a_run_hyp_session_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms,
 		}
 	}
 
-	/* Never reset the firmware, remove clocks or retire mappings while
-	 * an engine may own DMA. Even an idle probe can fail to power off. */
-	if (ctx->dma_pending || ((ctx->lat_cycle || ctx->allow_engine_cb) && ctx->vde_pwr.attempted &&
-	    (!ctx->vde_pwr.ok || !vcp_ube_vde_off(ops))))
-		return vcp_hyp_fail_quarantine(ctx, query_rc ? query_rc : VCP_ERR_QUARANTINED);
+	/* A3-P2: persistent live session keeps the firmware READY until an explicit
+	 * stream-close. Only allowed when lifecycle is clean and no DMA/engine is held. */
+	if (ctx->defer_halt && ready_rc == VCP_OK && query_rc == VCP_OK &&
+	    !ctx->dma_pending && ctx->engine_held == 0u &&
+	    !((ctx->lat_cycle || ctx->allow_engine_cb) && ctx->vde_pwr.attempted &&
+	      (!ctx->vde_pwr.ok || !vcp_ube_vde_off(ops)))) {
+		ctx->defer_halt = false;
+		ctx->persistent_open = true;
+		ctx->persist_map_start = map_start;
+		ctx->persist_map_span = map_span;
+		ctx->persist_start_pack = start_pack;
+		ctx->persist_end_pack = end_pack;
+		ctx->persist_ready_rc = ready_rc;
+		ctx->persist_query_rc = query_rc;
+		ctx->cold_reset_only = true;
+		ctx->state = VCP_ST_PERSISTENT_READY;
+		ctx->last_error = VCP_OK;
+		return VCP_OK;
+	}
+	return vcp_p1a_finish_hyp_session_cold(ctx, ready_rc, query_rc,
+	    map_start, map_span, start_pack, end_pack);
+}
 
-	/* Immediate bounded PM halt handshake: ONLY stock bit17 (0x20000), NEVER bit16/bit5! */
-	ctx->state = VCP_ST_STOP_REQUESTED;
-	ops->mmio_wr(ops->ctx, VCP_CFGREG_BASE + VCP_CFG_GIPC4_SETCLR_OFF, VCP_GIPC4_HALT_BIT);
-
-	static const uint32_t kTraceMarksUs[VCP_HALT_TRACE_SLOTS] = { 0u, 1000u, 10000u, 50000u };
-	uint32_t next_trace = 0u;
-	uint64_t t0 = ops->now_us(ops->ctx);
-	bool gpr_ok = false;
-	for (;;) {
-		uint64_t el = ops->now_us(ops->ctx) - t0;
-		if (next_trace < VCP_HALT_TRACE_SLOTS && el >= kTraceMarksUs[next_trace]) {
-			vcp_sample_hart_snap(ops, el, &ctx->halt_trace[next_trace]);
-			ctx->halt_gpr_final = ctx->halt_trace[next_trace].gpr0;
-			ctx->halt_gpr1_final = ctx->halt_trace[next_trace].gpr1;
-			ctx->halt_status_final = ctx->halt_trace[next_trace].status;
-			next_trace++;
+int
+vcp_p1a_stop_persistent_cold(struct vcp_p1a_ctx *ctx)
+{
+	if (ctx == NULL) return VCP_ERR_BAD_ARG;
+	if (!ctx->persistent_open) {
+		if (ctx->state == VCP_ST_READY_SEEN_AND_STOPPED_COLD ||
+		    ctx->state == VCP_ST_HYP_RESTORED_COLD ||
+		    ctx->state == VCP_ST_RESTORED || ctx->state == VCP_ST_OFF) {
+			return VCP_OK;
 		}
-		uint32_t gpr = ops->mmio_rd(ops->ctx, VCP_CORE0_BASE + VCP_CORE0_REBOOT_GPR_OFF);
-		ctx->halt_gpr_final = gpr;
-		if (gpr == VCP_REBOOT_GPR_OK) {
-			ctx->halt_gpr1_final = ops->mmio_rd(ops->ctx,
-			    VCP_CORE0_BASE + VCP_CORE0_REBOOT_GPR1_OFF);
-			if (next_trace < VCP_HALT_TRACE_SLOTS) {
-				vcp_sample_hart_snap(ops, el, &ctx->halt_trace[next_trace]);
-			}
-			gpr_ok = true;
-			break;
-		}
-		if (el >= 50000ull) {
-			if (next_trace < VCP_HALT_TRACE_SLOTS) {
-				vcp_sample_hart_snap(ops, el, &ctx->halt_trace[next_trace]);
-			}
-			ctx->halt_gpr1_final = ops->mmio_rd(ops->ctx,
-			    VCP_CORE0_BASE + VCP_CORE0_REBOOT_GPR1_OFF);
-			break;
-		}
-		ops->udelay(ops->ctx, 10u);
+		ctx->last_error = VCP_ERR_NOT_READY;
+		return VCP_ERR_NOT_READY;
 	}
-	if (!gpr_ok) {
-		if (!ctx->ro_diag.valid) {
-			vcp_capture_ro_diag(ctx);
-		}
-		return vcp_hyp_fail_quarantine(ctx,
-		    (ready_rc != VCP_OK) ? ready_rc : VCP_ERR_HALT_TIMEOUT);
-	}
-	ops->udelay(ops->ctx, 10u);
-
-	/* Sol R17-10 §2 #10: stock ko 0x1060 compares FULL STATUS == 0x7 (not masked & 7!) */
-	uint64_t t1 = ops->now_us(ops->ctx);
-	bool st_ok = false;
-	for (;;) {
-		uint32_t st = ops->mmio_rd(ops->ctx, VCP_CORE0_BASE + VCP_CORE0_STATUS_OFF);
-		ctx->halt_status_final = st;
-		if (st == VCP_CORE0_STATUS_HALTED) {
-			st_ok = true;
-			break;
-		}
-		if (ops->now_us(ops->ctx) - t1 >= 500000ull) {
-			break;
-		}
-		ops->udelay(ops->ctx, 100u);
-	}
-	if (!st_ok) {
-		if (!ctx->ro_diag.valid) {
-			vcp_capture_ro_diag(ctx);
-		}
-		return vcp_hyp_fail_quarantine(ctx,
-		    (ready_rc != VCP_OK) ? ready_rc : VCP_ERR_HALT_TIMEOUT);
-	}
-	ctx->hyp_step = VCP_HYP_STEP_HALT_OK;
-
-	if (ctx->dma_pending || (ctx->lat_cycle && ctx->vde_pwr.attempted && !(ctx->allow_engine_cb || vcp_ube_vde_off(ops))))
-		return vcp_hyp_fail_quarantine(ctx, VCP_ERR_QUARANTINED);
-
-	/* Restore core0+0x44/+0x48 while DAPC still ON, then RESET_SET -> DAPC_OFF */
-	ops->mmio_wr(ops->ctx, VCP_CORE0_BASE + VCP_CORE0_SHARE_IOVA_OFF, ctx->orig_core_iova);
-	ops->mmio_wr(ops->ctx, VCP_CORE0_BASE + VCP_CORE0_SHARE_SPAN_OFF, ctx->orig_core_span);
-
-	memset(&ctx->reset_set_res, 0, sizeof(ctx->reset_set_res));
-	(void)vcp_invoke_smc4(ctx, VCP_SMC_RESET_CTRL, 2ull, 1ull, 0ull, &ctx->reset_set_res);
-	if (ctx->reset_set_res.r0 != 0ull) {
-		return vcp_hyp_fail_quarantine(ctx, VCP_ERR_SMC);
-	}
-	ctx->release_pending = false;
-	ctx->reset_released = false;
-	ctx->hyp_step = VCP_HYP_STEP_RESET_SET_OK;
-
-	memset(&ctx->dapc_off_res, 0, sizeof(ctx->dapc_off_res));
-	(void)vcp_invoke_smc4(ctx, VCP_SMC_DAPC_CTRL, 0ull, 0ull, 0ull, &ctx->dapc_off_res);
-	if (ctx->dapc_off_res.r0 != 0ull) {
-		return vcp_hyp_fail_quarantine(ctx, VCP_ERR_SMC);
-	}
-	ctx->dapc_enabled = false;
-	ctx->state = VCP_ST_QUIESCED;
-	ctx->hyp_step = VCP_HYP_STEP_DAPC_OFF_OK;
-
-	/* Sample only the fixed output allocations after both engines and
-	 * firmware have stopped, before removing any IOVA. */
-	if (ctx->fb_probe && ctx->enable_disp_iommu && ctx->p2a.idr.pages == vcp_idr_pages(ctx) &&
-	    !ctx->engine_held && !ctx->dma_pending && vcp_ube_vde_off(ops)) {
-		uint32_t stride_b = vcp_fb_pages(ctx) * VCP_PAGE_4K;
-		uint32_t vis_b = ctx->fb_probe_bytes ? ctx->fb_probe_bytes : 6144u;
-		ops->dcache_inval(ops->ctx, ctx->fb_probe, (vcp_idr_pages(ctx) - vcp_bs_pages(ctx)) * VCP_PAGE_4K);
-		for (unsigned f = 0; f < 10u; ++f) {
-			const uint8_t *data = ctx->fb_probe + (size_t)stride_b * f;
-			for (unsigned k = 0; k < vis_b; ++k)
-				ctx->fb_changed[f] += data[k] != (0xa0u + f);
-			for (unsigned k = vis_b; k < stride_b; ++k)
-				ctx->fb_tail[f] += data[k] != (0xa0u + f);
-		}
-		ctx->fb_sampled = true;
-	}
-
-	/* ONLY AFTER core is confirmed halted + RESET_SET + DAPC_OFF: hyp unmap + bank0 restore */
-	int urc = vcp_hyp_cleanup_live(ctx, false, map_start, map_span, start_pack, end_pack);
-	if (urc != VCP_OK) {
-		return urc;
-	}
-	if (ready_rc != VCP_OK) {
-		/* Quarantine even after clean halt+unmap so no retry happens before cold reset */
-		return vcp_hyp_fail_quarantine(ctx, ready_rc);
-	}
-	if (query_rc != VCP_OK) {
-		return vcp_hyp_fail_quarantine(ctx, query_rc);
-	}
-	ctx->hyp_step = VCP_HYP_STEP_READY_STOPPED_COLD;
-	ctx->state = VCP_ST_READY_SEEN_AND_STOPPED_COLD;
-	ctx->last_error = VCP_OK;
-	return VCP_OK;
+	uint64_t ms = ctx->persist_map_start, mp = ctx->persist_map_span;
+	uint32_t sp = ctx->persist_start_pack, ep = ctx->persist_end_pack;
+	int rrc = ctx->persist_ready_rc, qrc = ctx->persist_query_rc;
+	ctx->persistent_open = false;
+	return vcp_p1a_finish_hyp_session_cold(ctx, rrc, qrc, ms, mp, sp, ep);
 }
 
 int
