@@ -20,4 +20,33 @@ hakios_mali_surface_drawn(__unused MiniIOSurface * surface, __unused uint64_t mi
 {
 	return true;
 }
+
+void
+hakios_mali_surface_snapshot_fences(__unused MiniIOSurface * surface, struct minisurf_mali_snap * snap)
+{
+	if (snap != NULL) {
+		snap->count = 0u;
+		snap->content_error = false;
+	}
+}
+
+void
+hakios_mali_surface_drop_snapshot(struct minisurf_mali_snap * snap)
+{
+	if (snap != NULL) {
+		snap->count = 0u;
+		snap->content_error = false;
+	}
+}
+
+bool
+hakios_mali_surface_wait_snapshot(__unused MiniIOSurface * surface, struct minisurf_mali_snap * snap,
+    __unused uint64_t milliseconds)
+{
+	if (snap != NULL) {
+		snap->count = 0u;
+		snap->content_error = false;
+	}
+	return true;
+}
 #endif

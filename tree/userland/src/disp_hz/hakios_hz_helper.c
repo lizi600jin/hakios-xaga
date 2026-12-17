@@ -11,13 +11,26 @@
 
 static int write_persist_file(const char *path, uint32_t hz) {
     char tmp[256];
-    if (snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid()) >= (int)sizeof(tmp)) return -1;
-    FILE *fp = fopen(tmp, "w");
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid()) < (int)sizeof(tmp)) {
+        FILE *fp = fopen(tmp, "w");
+        if (fp) {
+            fprintf(fp, "%u\n", hz);
+            int ok = (fclose(fp) == 0);
+            (void)chmod(tmp, 0666);
+            if (ok && rename(tmp, path) == 0) {
+                (void)chmod(path, 0666);
+                return 0;
+            }
+            (void)unlink(tmp);
+        }
+    }
+    /* Fallback: overwrite existing 0666 persist file in-place (works for uid 501 even if dir is 0755) */
+    FILE *fp = fopen(path, "w");
     if (!fp) return -2;
     fprintf(fp, "%u\n", hz);
     if (fclose(fp) != 0) return -3;
-    (void)chmod(tmp, 0666);
-    return rename(tmp, path) == 0 ? 0 : -4;
+    (void)chmod(path, 0666);
+    return 0;
 }
 
 static int read_persist_file(const char *path, uint32_t *out_hz) {
@@ -47,11 +60,8 @@ int main(int argc, char **argv) {
             return 1;
         }
         uint32_t hz = (uint32_t)v;
-        if (write_persist_file(path, hz) != 0) {
-            fprintf(stderr, "hakios_hz_helper: persist %s failed (errno=%d)\n", path, errno);
-            return 1;
-        }
 #ifdef __APPLE__
+        /* Commit kernel sysctl FIRST so uid 501 (Settings) always succeeds switching Hz */
         if (sysctlbyname("kern.hakios.display_hz", NULL, NULL, &hz, sizeof(hz)) != 0) {
             fprintf(stderr, "hakios_hz_helper: sysctl write %u failed (errno=%d)\n", hz, errno);
             return 1;
@@ -59,6 +69,9 @@ int main(int argc, char **argv) {
         size_t len = sizeof(hz);
         (void)sysctlbyname("kern.hakios.display_hz", &hz, &len, NULL, 0);
 #endif
+        if (write_persist_file(path, hz) != 0) {
+            fprintf(stderr, "hakios_hz_helper: warn: persist %s failed (errno=%d), kernel set %u OK\n", path, errno, hz);
+        }
         printf("%u\n", hz);
         return 0;
     }
@@ -118,6 +131,7 @@ int main(int argc, char **argv) {
             }
         }
         (void)chmod("/private/var/hakios", 0777);
+        (void)chmod("/private/var/hakios/display_hz", 0666);
         puts("prep-dirs OK");
         return 0;
     }

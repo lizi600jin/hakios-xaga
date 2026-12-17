@@ -134,8 +134,229 @@ static int (*orig_is_ready)(void *display);
 static int (*orig_ignore_update_p)(void *display, void *update);
 static uintptr_t (*orig_begin_update)(void *display, void *update);
 static uintptr_t (*orig_finish_update)(void *display, void *update, unsigned flags);
+static double (*orig_refresh_rate)(void *display);
+static double (*orig_heartbeat_rate)(void *display);
+static double (*orig_min_refresh_interval)(void *display);
+static uint32_t (*orig_min_heartbeat_quanta)(void *display);
+static uint32_t (*orig_min_frame_quanta)(void *display);
 static void *(*orig_renderer)(void *server);
 static uintptr_t (*orig_render_update)(void *server, void *update, unsigned *flags);
+
+/*
+ * Dynamic refresh-rate unlock for iOS 16.5 QuartzCore (backboardd):
+ * AppleCLCDDisplay vtable slots:
+ *   +0x2c0 (0x188527514): refresh_rate()            -> double period (1.0 / hz)
+ *   +0x2c8 (0x1882b5518): heartbeat_rate()          -> double period (1.0 / hz)
+ *   +0x2d8 (0x1882d3930): min_refresh_interval()    -> double period (reads CA_HEARTBEAT_RATE, caches at +0xb18)
+ *   +0x2e0 (0x1882b3ae0): min_heartbeat_quanta()    -> uint32_t (1; orig returns 2 or 4 -> halves FPS!)
+ *   +0x2e8 (0x1883a3d7c): min_frame_quanta()        -> uint32_t (1; orig returns 2 -> halves FPS!)
+ * EAGLServer vtable +0x160 (0x1884f827c) safely locks +0x178, tears down CADisplayTimer,
+ * refreshes AppleCLCDDisplay, and recreates the timer at the updated rate.
+ */
+#define APPLE_CLCD_REFRESH_RATE_ORIG        0x188527514UL
+#define APPLE_CLCD_HEARTBEAT_RATE_ORIG      0x1882b5518UL
+#define APPLE_CLCD_MIN_REFRESH_ORIG         0x1882d3930UL
+#define APPLE_CLCD_MIN_HB_QUANTA_ORIG       0x1882b3ae0UL
+#define APPLE_CLCD_MIN_FRAME_QUANTA_ORIG    0x1883a3d7cUL
+#define EAGL_SERVER_RESET_TIMER_SLOT        0x160UL
+#define EAGL_SERVER_RESET_TIMER_ORIG        0x1884f827cUL
+
+static uint32_t active_display_hz;
+static void *tracked_eagl_server;
+static void *tracked_clcd_display;
+static void (*eagl_reset_timer_fn)(void *server);
+static dispatch_source_t display_hz_timer;
+
+static void
+apply_ca_hz_env(uint32_t hz)
+{
+	char hz_buf[16];
+	char dur_buf[32];
+	unsigned scaled;
+
+	if (hz < 30u || hz > 240u) {
+		hz = 60u;
+	}
+	snprintf(hz_buf, sizeof(hz_buf), "%u", hz);
+	scaled = (unsigned)((10000000.0 / (double)hz) + 0.5);
+	snprintf(dur_buf, sizeof(dur_buf), "0p%07u", scaled);
+
+	setenv("CA_DISABLE_APT", "1", 1);
+	setenv("CA_ENABLE_ALL_FRAME_RATES", "1", 1);
+	setenv("CA_ENABLE_HIGH_FRAME_RATE_RESTRICTION", "0", 1);
+	setenv("CA_ENABLE_REDUCED_SERVER_VSYNC_RENDER", "0", 1);
+	setenv("CA_HEARTBEAT_RATE", hz_buf, 1);
+	setenv("CA_MINIMUM_FRAME_DURATION", dur_buf, 1);
+}
+
+static uint32_t
+read_active_display_hz(void)
+{
+	uint32_t hz = 0;
+	size_t len = sizeof(hz);
+
+	if (sysctlbyname("kern.hakios.fb_hz", &hz, &len, NULL, 0) == 0 && hz >= 30u && hz <= 240u) {
+		return hz;
+	}
+	len = sizeof(hz);
+	if (sysctlbyname("kern.hakios.display_hz", &hz, &len, NULL, 0) == 0 && hz >= 30u && hz <= 240u) {
+		return hz;
+	}
+	{
+		char arguments[1024] = "";
+		size_t alen = sizeof(arguments) - 1;
+
+		if (sysctlbyname("kern.bootargs", arguments, &alen, NULL, 0) == 0) {
+			for (const char *p = arguments; (p = strstr(p, "fb_hz=")) != NULL; p += 6) {
+				if (p == arguments || p[-1] == ' ') {
+					unsigned long v = strtoul(p + 6, NULL, 10);
+					if (v >= 30ul && v <= 240ul) {
+						hz = (uint32_t)v;
+					}
+				}
+			}
+		}
+	}
+	return hz;
+}
+
+static double
+my_min_refresh_interval(void *display)
+{
+	uint32_t hz = __atomic_load_n(&active_display_hz, __ATOMIC_ACQUIRE);
+
+	if (display != NULL) {
+		__atomic_store_n(&tracked_clcd_display, display, __ATOMIC_RELEASE);
+	}
+	if (hz >= 30u && hz <= 240u && display != NULL) {
+		static int logged_once = 0;
+		double period = 1.0 / (double)hz;
+		*(double *)((char *)display + 0xb18) = period;
+		if (!logged_once) {
+			uint8_t state = *(uint8_t *)((char *)display + 0x22c);
+			uint32_t f220 = *(uint32_t *)((char *)display + 0x220);
+			int64_t mode = *(int64_t *)((char *)display + 0x230);
+			logged_once = 1;
+			say("hakios: clcd min_refresh first call: hz=%u period=%.6fs state=%u f220=%#x mode=%#llx\n",
+			    hz, period, state, f220, (unsigned long long)mode);
+		}
+		return period;
+	}
+	return orig_min_refresh_interval(display);
+}
+
+static double
+my_refresh_rate(void *display)
+{
+	uint32_t hz = __atomic_load_n(&active_display_hz, __ATOMIC_ACQUIRE);
+
+	if (display != NULL) {
+		__atomic_store_n(&tracked_clcd_display, display, __ATOMIC_RELEASE);
+		if (hz >= 30u && hz <= 240u) {
+			uint8_t state = *(uint8_t *)((char *)display + 0x22c);
+			if (state == 1u || state == 2u) {
+				double period = 1.0 / (double)hz;
+				*(double *)((char *)display + 0xb18) = period;
+				return period;
+			}
+		}
+	}
+	return orig_refresh_rate(display);
+}
+
+static double
+my_heartbeat_rate(void *display)
+{
+	uint32_t hz = __atomic_load_n(&active_display_hz, __ATOMIC_ACQUIRE);
+
+	if (display != NULL) {
+		__atomic_store_n(&tracked_clcd_display, display, __ATOMIC_RELEASE);
+		if (hz >= 30u && hz <= 240u) {
+			uint8_t state = *(uint8_t *)((char *)display + 0x22c);
+			if (state == 1u || state == 2u) {
+				double period = 1.0 / (double)hz;
+				*(double *)((char *)display + 0xb18) = period;
+				return period;
+			}
+		}
+	}
+	return orig_heartbeat_rate(display);
+}
+
+static uint32_t
+my_min_heartbeat_quanta(void *display)
+{
+	uint32_t hz = __atomic_load_n(&active_display_hz, __ATOMIC_ACQUIRE);
+
+	if (hz >= 30u && hz <= 240u && display != NULL) {
+		return 1u;
+	}
+	return orig_min_heartbeat_quanta(display);
+}
+
+static uint32_t
+my_min_frame_quanta(void *display)
+{
+	uint32_t hz = __atomic_load_n(&active_display_hz, __ATOMIC_ACQUIRE);
+
+	if (hz >= 30u && hz <= 240u && display != NULL) {
+		return 1u;
+	}
+	return orig_min_frame_quanta(display);
+}
+
+static void
+display_hz_poll_tick(__unused void *ctx)
+{
+	uint32_t hz = read_active_display_hz();
+	uint32_t prev;
+	double period;
+
+	if (hz < 30u || hz > 240u) {
+		return;
+	}
+	prev = __atomic_load_n(&active_display_hz, __ATOMIC_ACQUIRE);
+	if (hz == prev) {
+		return;
+	}
+	period = 1.0 / (double)hz;
+	__atomic_store_n(&active_display_hz, hz, __ATOMIC_RELEASE);
+	apply_ca_hz_env(hz);
+	{
+		void *disp = __atomic_load_n(&tracked_clcd_display, __ATOMIC_ACQUIRE);
+		if (disp != NULL && *(uintptr_t *)disp == VT_APPLE_CLCD_DISPLAY + 0x10UL + slide) {
+			*(double *)((char *)disp + 0xb18) = period;
+		}
+	}
+	say("hakios: display_hz: %u -> %u Hz (min_interval %.6fs CA_HEARTBEAT_RATE=%u)\n", prev, hz, period, hz);
+	if (eagl_reset_timer_fn != NULL) {
+		void *srv = __atomic_load_n(&tracked_eagl_server, __ATOMIC_ACQUIRE);
+		if (srv != NULL && *(uintptr_t *)srv == VT_EAGL_SERVER + 0x10UL + slide) {
+			eagl_reset_timer_fn(srv);
+		}
+	}
+	notify_post("com.apple.CoreAnimation.CAWindowServer.DisplayChanged");
+}
+
+static void
+display_hz_watcher_start(void)
+{
+	dispatch_queue_t q = dispatch_queue_create("com.hakios.display_hz", DISPATCH_QUEUE_SERIAL);
+	dispatch_source_t t;
+
+	if (q == NULL) {
+		return;
+	}
+	t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+	if (t == NULL) {
+		return;
+	}
+	dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
+	    250 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+	dispatch_source_set_event_handler_f(t, display_hz_poll_tick);
+	display_hz_timer = t;
+	dispatch_resume(t);
+}
 
 static unsigned calls_ready, calls_ignore, calls_begin, calls_finish, calls_render;
 static int last_ready = -1, last_ignore = -1;
@@ -206,6 +427,9 @@ my_renderer(void *server)
 	static int failed, said;
 	void *renderer;
 
+	if (server != NULL && __atomic_load_n(&tracked_eagl_server, __ATOMIC_RELAXED) != server) {
+		__atomic_store_n(&tracked_eagl_server, server, __ATOMIC_RELEASE);
+	}
 	if (failed) {
 		return NULL;
 	}
@@ -223,6 +447,9 @@ my_renderer(void *server)
 static uintptr_t
 my_render_update(void *server, void *update, unsigned *flags)
 {
+	if (server != NULL && __atomic_load_n(&tracked_eagl_server, __ATOMIC_RELAXED) != server) {
+		__atomic_store_n(&tracked_eagl_server, server, __ATOMIC_RELEASE);
+	}
 	uintptr_t r = orig_render_update(server, update, flags);
 
 	if (calls_render++ < 6) {
@@ -535,6 +762,25 @@ window_server_fixes(void)
 	    my_begin_update);
 	orig_finish_update = replace_virtual("finish_update", VSLOT(VT_APPLE_CLCD_DISPLAY, 0x178), 0x1882c8568UL,
 	    my_finish_update);
+	orig_refresh_rate = replace_virtual("refresh_rate", VSLOT(VT_APPLE_CLCD_DISPLAY, 0x2c0),
+	    APPLE_CLCD_REFRESH_RATE_ORIG, my_refresh_rate);
+	orig_heartbeat_rate = replace_virtual("heartbeat_rate", VSLOT(VT_APPLE_CLCD_DISPLAY, 0x2c8),
+	    APPLE_CLCD_HEARTBEAT_RATE_ORIG, my_heartbeat_rate);
+	orig_min_refresh_interval = replace_virtual("min_refresh_interval", VSLOT(VT_APPLE_CLCD_DISPLAY, 0x2d8),
+	    APPLE_CLCD_MIN_REFRESH_ORIG, my_min_refresh_interval);
+	orig_min_heartbeat_quanta = replace_virtual("min_heartbeat_quanta", VSLOT(VT_APPLE_CLCD_DISPLAY, 0x2e0),
+	    APPLE_CLCD_MIN_HB_QUANTA_ORIG, my_min_heartbeat_quanta);
+	orig_min_frame_quanta = replace_virtual("min_frame_quanta", VSLOT(VT_APPLE_CLCD_DISPLAY, 0x2e8),
+	    APPLE_CLCD_MIN_FRAME_QUANTA_ORIG, my_min_frame_quanta);
+	{
+		uintptr_t *slot = (uintptr_t *)(VSLOT(VT_EAGL_SERVER, EAGL_SERVER_RESET_TIMER_SLOT) + slide);
+		if (*slot == EAGL_SERVER_RESET_TIMER_ORIG + slide) {
+			eagl_reset_timer_fn = (void (*)(void *))(*slot);
+		} else {
+			say("hakios: reset_display_timer: found %#lx, expected %#lx; timer reset disabled\n",
+			    *slot - slide, EAGL_SERVER_RESET_TIMER_ORIG);
+		}
+	}
 	orig_renderer = replace_virtual("renderer", VSLOT(VT_EAGL_SERVER, 0x1a0), 0x1882e2548UL, my_renderer);
 	orig_render_update = replace_virtual("render_update", VSLOT(VT_EAGL_SERVER, 0x178), 0x18835770cUL,
 	    my_render_update);
@@ -561,8 +807,19 @@ window_server_fixes(void)
 			}
 		}
 	}
-	say("hakios: window server hooks %s\n", orig_is_ready && orig_ignore_update_p && orig_begin_update &&
-	    orig_finish_update && orig_renderer && orig_render_update ? "installed" : "INCOMPLETE");
+	say("hakios: window server hooks %s (refresh_rate=%s heartbeat_rate=%s min_refresh=%s hb_q=%s fr_q=%s reset_timer=%s hz=%u)\n",
+	    orig_is_ready && orig_ignore_update_p && orig_begin_update && orig_finish_update && orig_renderer &&
+	    orig_render_update ? "installed" : "INCOMPLETE",
+	    orig_refresh_rate ? "ok" : "off",
+	    orig_heartbeat_rate ? "ok" : "off",
+	    orig_min_refresh_interval ? "ok" : "off",
+	    orig_min_heartbeat_quanta ? "ok" : "off",
+	    orig_min_frame_quanta ? "ok" : "off",
+	    eagl_reset_timer_fn ? "ok" : "off",
+	    __atomic_load_n(&active_display_hz, __ATOMIC_ACQUIRE));
+	if (orig_min_refresh_interval != NULL) {
+		display_hz_watcher_start();
+	}
 }
 
 /* ---- backboardd: no ambient light sensor ------------------------------------------------------------ */
@@ -1171,6 +1428,29 @@ hakios_init(void)
 		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && strstr(arguments, "ca_vbl=1") != NULL) {
 			setenv("CA_FORCE_TIMER", "1", 1);
 			say("hakios: ca_vbl=1: CoreAnimation is to take the display driver's refresh notifications\n");
+		}
+		/*
+		 * Set full 6-var CoreAnimation high-refresh environment BEFORE caenv= overrides so
+		 * CoreAnimation's AppleCLCDDisplay heartbeat_rate & VSync renderer never halve FPS
+		 * (144->72 / 90->45) or cap UIScreen.maximumFramesPerSecond at 60 Hz.
+		 */
+		{
+			uint32_t boot_hz = read_active_display_hz();
+			if (boot_hz < 30u || boot_hz > 240u) {
+				boot_hz = 60u;
+			}
+			__atomic_store_n(&active_display_hz, boot_hz, __ATOMIC_RELEASE);
+			apply_ca_hz_env(boot_hz);
+			say("hakios: display_hz: initial %u Hz (CA_HEARTBEAT_RATE=%s CA_MINIMUM_FRAME_DURATION=%s "
+			    "CA_DISABLE_APT=%s CA_ENABLE_ALL_FRAME_RATES=%s CA_ENABLE_HIGH_FRAME_RATE_RESTRICTION=%s "
+			    "CA_ENABLE_REDUCED_SERVER_VSYNC_RENDER=%s)\n",
+			    boot_hz,
+			    getenv("CA_HEARTBEAT_RATE") ? getenv("CA_HEARTBEAT_RATE") : "",
+			    getenv("CA_MINIMUM_FRAME_DURATION") ? getenv("CA_MINIMUM_FRAME_DURATION") : "",
+			    getenv("CA_DISABLE_APT") ? getenv("CA_DISABLE_APT") : "",
+			    getenv("CA_ENABLE_ALL_FRAME_RATES") ? getenv("CA_ENABLE_ALL_FRAME_RATES") : "",
+			    getenv("CA_ENABLE_HIGH_FRAME_RATE_RESTRICTION") ? getenv("CA_ENABLE_HIGH_FRAME_RATE_RESTRICTION") : "",
+			    getenv("CA_ENABLE_REDUCED_SERVER_VSYNC_RENDER") ? getenv("CA_ENABLE_REDUCED_SERVER_VSYNC_RENDER") : "");
 		}
 		/*
 		 * Boot-arg caenv=NAME=VALUE (as many as wanted): into the window server's environment, for

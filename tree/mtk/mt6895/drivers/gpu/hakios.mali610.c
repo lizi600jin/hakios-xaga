@@ -427,6 +427,7 @@ static const uint16_t kPdcGroups[] = { 0xc0, 0x98, 0x100, 0x118, 0x120, 0x140, 0
  */
 #define MALI_GPUEB_CMD_POWER        6u          /* CMD_POWER_CONTROL */
 #define MALI_GPUEB_CMD_COMMIT       7u          /* CMD_COMMIT */
+#define MALI_GPUEB_TARGET_GPU       1u          /* TARGET_GPU (GPU Top / MFGPLL: opp 0=max bin) */
 #define MALI_GPUEB_TARGET_STACK     2u          /* TARGET_STACK (Shader Stack: opp 0=852..39=219 MHz) */
 #define MALI_GPUEB_POWER_OFF        0u          /* gpufreq_v2.h:85-88 */
 #define MALI_GPUEB_POWER_ON         1u
@@ -638,6 +639,9 @@ static unsigned gMaliM2c;                       /* 1: AS1 high-PA; 2: + RUN_COMP
 static lck_mtx_t m2c_lock; /* Initialized only for the AS1 boot probe. */
 static unsigned gMaliGpu;                       /* mali_gpu=1: start HakiosGPU Panthor service */
 static int gMaliOpp = -1;                       /* mali_opp=0..39: GPUEB TARGET_STACK OPP commit (-1=default) */
+static int gMaliTopOpp = -1;                    /* mali_top_opp=0..15: GPUEB TARGET_GPU OPP commit (-1=auto 0 when mali_opp=0) */
+static int gMaliTopCommitRc = -999;
+static int gMaliTopCommitAck = -999;
 static volatile unsigned gMaliStopping;         /* set first in stop() to reject new UAPI calls */
 static lck_mtx_t gMaliApiLock;                  /* serialises UAPI MMIO, AS1..7 PTs, CSGs & stop */
 static bool gMaliApiLockInit;
@@ -8210,11 +8214,56 @@ hakios_mali610_group_mark_timedout(uint32_t hw_group)
 }
 
 static uint64_t gMaliRingWaitSpins;
+static uint64_t gMaliDbRings;
+
+#define MALI_SUBMIT_F_PRE_INV           (1u << 0)
+#define MALI_SUBMIT_F_POST_L2_CLEAN     (1u << 1)
+#define MALI_SUBMIT_F_POST_LSC_CLEAN    (1u << 2)
+#define MALI_SUBMIT_F_POST_FULL_INV     (1u << 3)
+#define MALI_SUBMIT_F_BUMP_FLUSH        (1u << 4)
+#define MALI_SUBMIT_F_EMIT_SYNC         (1u << 5)
+#define MALI_SUBMIT_F_RING_DB           (1u << 6)
+#define MALI_SUBMIT_F_SKIP_POST_BAR     (1u << 7)
+#define MALI_SUBMIT_F_LEGACY            (MALI_SUBMIT_F_PRE_INV | MALI_SUBMIT_F_POST_FULL_INV | MALI_SUBMIT_F_BUMP_FLUSH | MALI_SUBMIT_F_EMIT_SYNC | MALI_SUBMIT_F_RING_DB)
+
+void
+hakios_mali610_queue_flush_db(uint32_t hw_group, uint32_t q_mask)
+{
+	if (q_mask == 0u || hw_group < 1u || hw_group > MALI_UAPI_MAX_CSGS || !gMaliApiLockInit) {
+		return;
+	}
+	lck_mtx_lock(&gMaliApiLock);
+	if (mali_uapi_hw_live_locked()) {
+		struct mali_uapi_group *grp = &gUserGroups[hw_group - 1u];
+		if (grp->active && !grp->terminated && !grp->timedout && grp->fatal_queues == 0u) {
+			for (uint32_t q = 0u; q < grp->queue_count && q < 4u; q++) {
+				if ((q_mask & (1u << q)) == 0u) {
+					continue;
+				}
+				struct mali_uapi_queue *qu = &grp->queues[q];
+				if (!qu->active || qu->uin == NULL || qu->uout == NULL) {
+					continue;
+				}
+				if (qu->uin->insert != qu->insert_pos) {
+					qu->uin->extract_init = qu->uout->extract;
+					qu->uin->insert = qu->insert_pos;
+					if (!gShared->mem.uncached) {
+						FlushPoC_DcacheRegion((vm_offset_t)qu->uin, sizeof(*qu->uin));
+					}
+					__asm__ volatile ("dsb sy" ::: "memory");
+					mwr(kCsfDoorbellBase + (uint32_t)qu->doorbell_id * kCsfDoorbellStride, 1u);
+					__atomic_add_fetch(&gMaliDbRings, 1ull, __ATOMIC_RELAXED);
+				}
+			}
+		}
+	}
+	lck_mtx_unlock(&gMaliApiLock);
+}
 
 int
-hakios_mali610_queue_submit_tl(uint32_t hw_group, uint32_t queue_idx,
+hakios_mali610_queue_submit_tl_flags(uint32_t hw_group, uint32_t queue_idx,
     uint64_t stream_addr, uint32_t stream_size, uint32_t latest_flush,
-    uint64_t *out_seq, struct mali_fence_timeline **out_tl)
+    uint32_t submit_flags, uint64_t *out_seq, struct mali_fence_timeline **out_tl)
 {
 	if (out_tl != NULL) {
 		*out_tl = NULL;
@@ -8284,6 +8333,17 @@ hakios_mali610_queue_submit_tl(uint32_t hw_group, uint32_t queue_idx,
 		if ((qu->insert_pos + MALI_UAPI_JOB_BYTES) - qu->uout->extract <= qu->ring_size) {
 			break;
 		}
+		if (qu->uin->insert != qu->insert_pos) {
+			/* Ring previously deferred writes so GPU can drain the ring immediately. */
+			qu->uin->extract_init = qu->uout->extract;
+			qu->uin->insert = qu->insert_pos;
+			if (!gShared->mem.uncached) {
+				FlushPoC_DcacheRegion((vm_offset_t)qu->uin, sizeof(*qu->uin));
+			}
+			__asm__ volatile ("dsb sy" ::: "memory");
+			mwr(kCsfDoorbellBase + (uint32_t)qu->doorbell_id * kCsfDoorbellStride, 1u);
+			__atomic_add_fetch(&gMaliDbRings, 1ull, __ATOMIC_RELAXED);
+		}
 		if (w == 999u) {
 			lck_mtx_unlock(&gMaliApiLock);
 			return EBUSY;
@@ -8296,22 +8356,49 @@ hakios_mali610_queue_submit_tl(uint32_t hw_group, uint32_t queue_idx,
 	uint64_t cmds[MALI_UAPI_JOB_WORDS];
 	unsigned n = 0u;
 
-	/* Pre-CALL cache clean+invalidate + CALL into user command stream */
-	cmds[n++] = (2ull << 56) | (val_reg << 48) | (uint64_t)latest_flush;
-	cmds[n++] = (36ull << 56) | (0ull << 48) | (val_reg << 40) | 0x233ull;
-	cmds[n++] = (1ull << 56) | (addr_reg << 48) | (stream_addr & 0xffffffffffffull);
-	cmds[n++] = (2ull << 56) | (val_reg << 48) | (uint64_t)stream_size;
-	cmds[n++] = (3ull << 56) | (1ull << 16);
-	cmds[n++] = (32ull << 56) | (addr_reg << 40) | (val_reg << 32);
-	/* Post-CALL scoreboard barrier + unconditional L2+LSC clean+inv before SYNC_ADD64 */
-	cmds[n++] = (3ull << 56) | (waitall_mask << 16);
-	cmds[n++] = (2ull << 56) | (val_reg << 48) | 0ull;
-	cmds[n++] = (36ull << 56) | (0ull << 48) | (val_reg << 40) | 0x233ull;
-	cmds[n++] = (3ull << 56) | (1ull << 16);
-	cmds[n++] = (1ull << 56) | (addr_reg << 48) | (sync_va & 0xffffffffffffull);
-	cmds[n++] = (1ull << 56) | (val_reg << 48) | 1ull;
-	cmds[n++] = (51ull << 56) | (0ull << 48) | (addr_reg << 40) | (val_reg << 32) | 1ull;
-	cmds[n++] = (47ull << 56);
+	/* Pre-CALL cache invalidate (first record per queue in batch, or legacy) + CALL */
+	if ((submit_flags & MALI_SUBMIT_F_PRE_INV) != 0u) {
+		uint64_t pre_fid = ((submit_flags & MALI_SUBMIT_F_POST_FULL_INV) != 0u)
+		    ? (uint64_t)latest_flush : 0ull;
+		cmds[n++] = (2ull << 56) | (val_reg << 48) | pre_fid;
+		cmds[n++] = (36ull << 56) | (0ull << 48) | (val_reg << 40) | 0x233ull;
+		cmds[n++] = (1ull << 56) | (addr_reg << 48) | (stream_addr & 0xffffffffffffull);
+		cmds[n++] = (2ull << 56) | (val_reg << 48) | (uint64_t)stream_size;
+		cmds[n++] = (3ull << 56) | (1ull << 16);
+		cmds[n++] = (32ull << 56) | (addr_reg << 40) | (val_reg << 32);
+	} else {
+		cmds[n++] = (1ull << 56) | (addr_reg << 48) | (stream_addr & 0xffffffffffffull);
+		cmds[n++] = (2ull << 56) | (val_reg << 48) | (uint64_t)stream_size;
+		cmds[n++] = (32ull << 56) | (addr_reg << 40) | (val_reg << 32);
+	}
+	/*
+	 * Post-CALL scoreboard barrier + scoped cache flush before SYNC_ADD64:
+	 *   - POST_LSC_CLEAN (0x210): clean LSC->L2 + inv L1 texture/other, keeping L2 hot between sub-records.
+	 *   - POST_L2_CLEAN  (0x211): clean L2+LSC->DRAM PoC + inv other at batch/sync boundary, no L2 evict.
+	 *   - POST_FULL_INV  (0x233): legacy full clean+invalidate fallback (mali_fast_flush=0).
+	 */
+	if ((submit_flags & MALI_SUBMIT_F_SKIP_POST_BAR) == 0u) {
+		uint64_t post_mode = 0x233ull;
+		if ((submit_flags & MALI_SUBMIT_F_POST_FULL_INV) == 0u) {
+			if ((submit_flags & MALI_SUBMIT_F_POST_L2_CLEAN) != 0u) {
+				post_mode = 0x211ull;
+			} else if ((submit_flags & MALI_SUBMIT_F_POST_LSC_CLEAN) != 0u) {
+				post_mode = 0x210ull;
+			}
+		}
+		cmds[n++] = (3ull << 56) | (waitall_mask << 16);
+		cmds[n++] = (2ull << 56) | (val_reg << 48) | 0ull;
+		cmds[n++] = (36ull << 56) | (0ull << 48) | (val_reg << 40) | post_mode;
+		cmds[n++] = (3ull << 56) | (1ull << 16);
+	}
+	bool emit_sync = ((submit_flags & MALI_SUBMIT_F_EMIT_SYNC) != 0u);
+	bool ring_db = ((submit_flags & MALI_SUBMIT_F_RING_DB) != 0u);
+	if (emit_sync) {
+		cmds[n++] = (1ull << 56) | (addr_reg << 48) | (sync_va & 0xffffffffffffull);
+		cmds[n++] = (1ull << 56) | (val_reg << 48) | 1ull;
+		cmds[n++] = (51ull << 56) | (0ull << 48) | (addr_reg << 40) | (val_reg << 32) | 1ull;
+		cmds[n++] = (47ull << 56);
+	}
 	while (n < MALI_UAPI_JOB_WORDS) {
 		cmds[n++] = 0ull;
 	}
@@ -8331,28 +8418,48 @@ hakios_mali610_queue_submit_tl(uint32_t hw_group, uint32_t queue_idx,
 	__asm__ volatile ("dsb sy" ::: "memory");
 
 	qu->insert_pos += MALI_UAPI_JOB_BYTES;
-	qu->submitted_seq++;
-	if (qu->submitted_seq == 1)
-		printf("mali: first-submit vm=%u slot=%u q=%u\n", grp->vm_id, hw_group-1u, queue_idx);
-	qu->uin->extract_init = qu->uout->extract;
-	qu->uin->insert = qu->insert_pos;
-	if (!gShared->mem.uncached) {
-		FlushPoC_DcacheRegion((vm_offset_t)qu->uin, sizeof(*qu->uin));
+	if (emit_sync) {
+		qu->submitted_seq++;
+		if (qu->submitted_seq == 1)
+			printf("mali: first-submit vm=%u slot=%u q=%u\n", grp->vm_id, hw_group-1u, queue_idx);
 	}
-	__asm__ volatile ("dsb sy" ::: "memory");
-	mwr(kCsfDoorbellBase + (uint32_t)qu->doorbell_id * kCsfDoorbellStride, 1u);
+	if (ring_db) {
+		qu->uin->extract_init = qu->uout->extract;
+		qu->uin->insert = qu->insert_pos;
+		if (!gShared->mem.uncached) {
+			FlushPoC_DcacheRegion((vm_offset_t)qu->uin, sizeof(*qu->uin));
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+		mwr(kCsfDoorbellBase + (uint32_t)qu->doorbell_id * kCsfDoorbellStride, 1u);
+		__atomic_add_fetch(&gMaliDbRings, 1ull, __ATOMIC_RELAXED);
+	}
 
-	(void)hakios_mali610_bump_flush_id();
-	if (grp->timeline != NULL && qu->submitted_seq > grp->timeline->submitted[queue_idx]) {
-		grp->timeline->submitted[queue_idx] = qu->submitted_seq;
+	if ((submit_flags & MALI_SUBMIT_F_BUMP_FLUSH) != 0u) {
+		(void)hakios_mali610_bump_flush_id();
 	}
-	if (out_tl != NULL && grp->timeline != NULL) {
-		hakios_mali610_timeline_retain(grp->timeline);
-		*out_tl = grp->timeline;
+	if (emit_sync) {
+		if (grp->timeline != NULL && qu->submitted_seq > grp->timeline->submitted[queue_idx]) {
+			grp->timeline->submitted[queue_idx] = qu->submitted_seq;
+		}
+		if (out_tl != NULL && grp->timeline != NULL) {
+			hakios_mali610_timeline_retain(grp->timeline);
+			*out_tl = grp->timeline;
+		}
+		*out_seq = qu->submitted_seq;
+	} else {
+		*out_seq = 0ull;
 	}
-	*out_seq = qu->submitted_seq;
 	lck_mtx_unlock(&gMaliApiLock);
 	return 0;
+}
+
+int
+hakios_mali610_queue_submit_tl(uint32_t hw_group, uint32_t queue_idx,
+    uint64_t stream_addr, uint32_t stream_size, uint32_t latest_flush,
+    uint64_t *out_seq, struct mali_fence_timeline **out_tl)
+{
+	return hakios_mali610_queue_submit_tl_flags(hw_group, queue_idx, stream_addr,
+	    stream_size, latest_flush, MALI_SUBMIT_F_LEGACY, out_seq, out_tl);
 }
 
 int
@@ -9471,6 +9578,23 @@ hakios_gpueb_bringup_power_on(void)
 			gpueb_dump_shared("after stack commit");
 		}
 	}
+	{
+		int top_opp = (gMaliTopOpp >= 0) ? gMaliTopOpp : (gMaliOpp == 0 ? 0 : -1);
+		if (top_opp >= 0) {
+			memset(&msg, 0, sizeof(msg));
+			msg.w[0] = MALI_GPUEB_CMD_COMMIT;
+			msg.w[1] = MALI_GPUEB_TARGET_GPU;
+			msg.w[2] = (uint32_t)top_opp;
+			rc = gpueb_xfer(&msg, &ack, "gpu top opp commit");
+			gMaliTopCommitRc = rc;
+			gMaliTopCommitAck = ack;
+			printf("mali: gpueb: CMD_COMMIT(TARGET_GPU, opp=%d) -> rc %d ack %d\n",
+			    top_opp, rc, ack);
+			if (rc == 0 && ack >= 0) {
+				gpueb_dump_shared("after gpu top commit");
+			}
+		}
+	}
 	return true;
 }
 
@@ -9973,9 +10097,13 @@ hakios_mali610_init(void)
 	}
 	{
 		int opp = -1;
+		int top_opp = -1;
 
 		if (PE_parse_boot_argn("mali_opp", &opp, sizeof(opp)) && opp >= 0 && opp <= 39) {
 			gMaliOpp = opp;
+		}
+		if (PE_parse_boot_argn("mali_top_opp", &top_opp, sizeof(top_opp)) && top_opp >= 0 && top_opp <= 15) {
+			gMaliTopOpp = top_opp;
 		}
 	}
 	{
@@ -10049,6 +10177,19 @@ hakios_mali610_ledger(const char *event, const void *client, int pid,
      event, client, pid, vm_id, vm_id, group_handle, hw_group ? (int)hw_group - 1 : -1,
      csgs, vms, qcsg, qas, error);
  lck_mtx_unlock(&gMaliApiLock);
+}
+
+void
+hakios_mali610_get_top_commit_status(int *rc_out, int *ack_out)
+{
+	if (rc_out) *rc_out = gMaliTopCommitRc;
+	if (ack_out) *ack_out = gMaliTopCommitAck;
+}
+
+uint64_t
+hakios_mali610_get_db_rings(void)
+{
+	return __atomic_load_n(&gMaliDbRings, __ATOMIC_RELAXED);
 }
 
 void

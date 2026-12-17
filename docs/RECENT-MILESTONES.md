@@ -136,3 +136,21 @@ dvfsrc=2 dvfsrc_dram=7 dvfsrc_hrt=113 smi_qos=1 fb_dirty=1 ovl_l1_off=2
 ### 4. 平台子系统与基础驱动扩展（Wave 16–32）
 
 - 完成 **Wave 16 (`pm_suspend`)** 与 **Wave 17 (`camera_isp`)** 真机首通验证（`boot-1317` / `boot-1317b`），并合入 CMDQ/GCE、M4U IOMMU、MDP HDR LUT、VDEC 缓冲池、DVFSRC/SMI、DISP HDR/DSC 与用户态音频 DSP 桥接基础模块（42/42 XNU-8796.121.2 arm64 Mach-O 目标编译全过）。
+
+---
+
+## 七、2026-12-15 ～ 12-17 真机进展：内置扬声器音频链路打通、PiliPlus 视频闪烁消除、显示帧率与 HDR 评估
+
+### 1. 内置双扬声器音频 PCM 链路实机可用
+
+- 新增/接通内核侧音频驱动：[hakios.mt6895_audio_router.c](../tree/mtk/mt6895/drivers/audio/hakios.mt6895_audio_router.c)、[hakios.mt6895_audio_spk.c](../tree/mtk/mt6895/drivers/audio/hakios.mt6895_audio_spk.c)、[hakios.mt6895_afe_dl1_pcm.c](../tree/mtk/mt6895/drivers/audio/hakios.mt6895_afe_dl1_pcm.c)、[hakios.mt6895_audio_pace.c](../tree/mtk/mt6895/drivers/audio/hakios.mt6895_audio_pace.c) 及 TFA9873 初始化/计数驱动，配合用户态音频桥 [audio_plugin.c](../tree/userland/src/audio_plugin.c) 与 `hakios_atmos_spatial` / `hakios_audio_dsp_bridge`。
+- **真机验收**：PiliPlus 内视频声音正常播放；系统 USB 充电提示音效可正常出声；双 TFA9873 功放限幅保护与结束静音策略保持生效。
+
+### 2. PiliPlus 应用内视频左上角闪烁消除
+
+- 在 CSOT 显示驱动、DVFSRC/SMI 基线与 `eagl.c` 帧尾修复基础上，PiliPlus 内视频播放时左上角局部闪烁已消除；桌面、Safari 与 PiliPlus 视频实现零闪烁显示。
+
+### 3. 显示帧率稳定性与 HDR 链路评估
+
+- **帧率稳定性**：`boot-1358` 组合（CA 走 Mesa Panfrost GLES、`xwait` 自旋优化）在 testufo 实测约 60～110 fps，均值约 88，不再跌至 20～30 fps；剩余上限受 WebKit.GPU 软件 2D Canvas 绘制（约 1.6 CPU 核）与 CA 每帧约 4.1 ms 制约。120 Hz 实测未优于 144 Hz。
+- **HDR 评估结论（暂缓）**：testufo HDR 页面可触发 CA 生成 RGBA16F 半浮点纹理，但最终合成表面与扫描输出仍为 8-bit BGRA，且 HakiOS 的 CoreBrightness/EDR 亮度后端、`SwapSetDisplayEdr*` 用户客户端接口与 10-bit/PQ 输出均未接入；系统无法向 CA 提供有限 EDR headroom，因此 HDR 不是小补丁可接通，已暂缓。

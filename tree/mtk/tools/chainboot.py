@@ -160,13 +160,30 @@ def main():
 
     img = (bytes(hdr) + pad(new_kernel, page) + pad(ramdisk, page) + pad(second, page) +
            pad(rdo, page) + pad(dtb, page) + pad(sig, page))
-    if len(img) > boot_partition:
-        print(f'错误：输出镜像 {args.out} 为 {len(img)} 字节，超过 boot 分区上限 '
+    avbf = d[-64:] if len(d) >= 64 else b''
+    has_avbf = len(avbf) == 64 and avbf[:4] == b'AVBf'
+    avb0 = b''
+    if has_avbf:
+        _magic, _maj, _minv, _orig_sz, vb_off, vb_sz = struct.unpack_from('>4sIIQQQ', avbf, 0)
+        if vb_off + vb_sz <= len(d) - 64 and d[vb_off:vb_off + 4] == b'AVB0':
+            avb0 = d[vb_off:vb_off + vb_sz]
+    need_len = len(img) + (len(avb0) + 64 if avb0 else 0)
+    if need_len > boot_partition:
+        print(f'错误：输出镜像 {args.out} 为 {need_len} 字节，超过 boot 分区上限 '
               f'{boot_partition} 字节（{boot_partition >> 20} MiB），超出 '
-              f'{len(img) - boot_partition} 字节。'
+              f'{need_len - boot_partition} 字节。'
               f'请用 --partition-size 放宽上限（例如 --partition-size 64M），'
               f'或者缩小 payload。', file=sys.stderr)
         sys.exit(1)
+    if avb0:
+        orig_sz = len(img)
+        padded = bytearray(boot_partition)
+        padded[:orig_sz] = img
+        padded[orig_sz:orig_sz + len(avb0)] = avb0
+        new_avbf = bytearray(avbf)
+        struct.pack_into('>QQQ', new_avbf, 12, orig_sz, orig_sz, len(avb0))
+        padded[-64:] = new_avbf
+        img = bytes(padded)
     open(args.out, 'wb').write(img)
     print(f'{args.out}: {len(img)} bytes (program {len(prog)}, Image {len(image)}, payload {len(payload)}, kernel gz {len(new_kernel)})')
 

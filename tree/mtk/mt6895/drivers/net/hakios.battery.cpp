@@ -1,332 +1,233 @@
 /*
- * xaga's internal battery in the IORegistry. The work loop is the sole
- * sampler while power_probe is active.
+ * HakiosBattery: the phone's battery as Darwin looks for it, an IOPMPowerSource.
+ *
+ * powerd finds every service of the class IOPMPowerSource (it calls the first "InternalBattery-0"),
+ * listens for its kIOPMMessageBatteryStatusHasChanged and then reads its properties: whether a
+ * battery is installed, CurrentCapacity and MaxCapacity (without both it gives up on the battery),
+ * whether a charger is connected and charging, voltage, current, cycles, the charger's details.
+ * From them it makes the power sources list (IOPSCopyPowerSourcesInfo) and posts its notifications,
+ * and everything else follows from that: the status bar's battery, the lock screen's "Charging",
+ * the Batteries widget, Settings > Battery.
+ *
+ * What the values are comes from the audio DSP's battery manager (drivers/audio/hakios.adsp.c,
+ * with adsp=1, unless battmgr=0), by way of drivers/power/hakios.battery.c, which calls
+ * HakiosBatteryReport() with every reading; the first one makes the service. Nothing here asks
+ * the charger anything or tells it anything.
+ *
+ * As on Apple's newer batteries, CurrentCapacity is the percentage that the fuel gauge shows (and
+ * MaxCapacity 100); the charges in mAh are AppleRawCurrentCapacity, AppleRawMaxCapacity (what the
+ * gauge has learnt a full charge to be), NominalChargeCapacity and DesignCapacity.
  */
-#include <device/device_types.h>
+
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
-#include <IOKit/IOTimerEventSource.h>
-#include <IOKit/IOWorkLoop.h>
+#include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
-#include <sys/hakios.power.h>
 
-class AppleSmartBattery : public IOPMPowerSource {
-	OSDeclareDefaultStructors(AppleSmartBattery);
-
-public:
-	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
-	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
-	void free() APPLE_KEXT_OVERRIDE;
-	void setVerbose(bool enabled) { verbose = enabled; }
-
-private:
-	IOWorkLoop *loop = nullptr;
-	IOTimerEventSource *timer = nullptr;
-	bool timerAttached = false;
-	bool published = false;
-	bool verbose = false;
-	unsigned errors = 0, polls = 0;
-	int lastStatus = -1;
-
-	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
-	void stopPolling();
-	void refresh();
-	void publishDiagnostics(const struct hakios_power_sample &sample);
-	void number(const char *key, int value);
-	void flag(const char *key, bool value);
+/* The same as struct hakios_battery_state in bsd/sys/hakios.input.h, which is not seen from here. */
+struct hakios_battery_state {
+	uint32_t size;
+	int32_t percent_hundredths;
+	int32_t voltage_uv;
+	int32_t current_ua;             /* more than 0 while the battery takes charge */
+	int32_t temperature_hundredths;
+	int32_t present, external, status;
+	int32_t charge_uah, full_uah, design_uah, cycles;
+	int32_t usb_type;
+	int32_t usb_voltage_uv, usb_current_ua;
 };
 
-OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource);
+extern "C" void HakiosBatteryReport(const void * state, unsigned size);
+
+class HakiosBattery : public IOPMPowerSource
+{
+	OSDeclareDefaultStructors(HakiosBattery);
+
+public:
+	void report(const struct hakios_battery_state * b);
+
+private:
+	void number(const char * key, long long value);
+	void flag(const char * key, bool value);
+	void object(const char * key, OSObject * value);
+};
+
+OSDefineMetaClassAndStructors(HakiosBattery, IOPMPowerSource);
+
+static HakiosBattery * battery;
 
 void
-AppleSmartBattery::number(const char *key, int value)
+HakiosBattery::number(const char * key, long long value)
 {
-	const OSSymbol *symbol = OSSymbol::withCString(key);
-	OSNumber *property = OSNumber::withNumber(static_cast<uint32_t>(value), 32);
+	const OSSymbol * symbol = OSSymbol::withCString(key);
+	OSNumber * n = OSNumber::withNumber((unsigned long long) value, 32);
 
-	if (symbol && property) {
-		setPSProperty(symbol, property);
+	if (symbol != NULL && n != NULL) {
+		setPSProperty(symbol, n);
 	}
-	OSSafeReleaseNULL(property);
+	OSSafeReleaseNULL(n);
 	OSSafeReleaseNULL(symbol);
 }
 
 void
-AppleSmartBattery::flag(const char *key, bool value)
+HakiosBattery::flag(const char * key, bool value)
 {
-	const OSSymbol *symbol = OSSymbol::withCString(key);
-	if (symbol) {
+	const OSSymbol * symbol = OSSymbol::withCString(key);
+
+	if (symbol != NULL) {
 		setPSProperty(symbol, value ? kOSBooleanTrue : kOSBooleanFalse);
-		symbol->release();
 	}
+	OSSafeReleaseNULL(symbol);
 }
 
-enum {
-	ChargerTrickle = 2,
-	ChargerBackground = 6,
-	ChargerDone = 7,
-	ChargerFault = 8,
-	ChargerOTG = 15
-};
-
-enum {
-	BlockNoInput = 1u << 0,
-	BlockFault = 1u << 1,
-	BlockOTG = 1u << 2,
-	BlockBATFET = 1u << 3,
-	BlockUnknown = 1u << 4
-};
-
 void
-AppleSmartBattery::publishDiagnostics(const struct hakios_power_sample &sample)
+HakiosBattery::object(const char * key, OSObject * value)
 {
-	flag("HakiosChargerDataValid", sample.charger_error == 0);
-	number("HakiosChargerErrno", sample.charger_error);
-	if (sample.charger_error == 0) {
-		number("HakiosChgTop1", sample.chg_top1);
-		number("HakiosChgTop2", sample.chg_top2);
-		number("HakiosChgStat", sample.chg_stat);
-		number("HakiosChgStat0", sample.chg_stat0);
-		number("HakiosChgEoc", sample.chg_eoc);
+	const OSSymbol * symbol = OSSymbol::withCString(key);
+
+	if (symbol != NULL && value != NULL) {
+		setPSProperty(symbol, value);
 	}
-	number("HakiosBuckConfigErrno", sample.buck_config_error);
-	if (sample.buck_config_error == 0) {
-		number("HakiosChgAicr", sample.chg_aicr);
-		number("HakiosChgIchg", sample.chg_ichg);
-		number("HakiosChgBc12Stat", sample.chg_bc12_stat);
-	}
-	number("HakiosTcpcErrno", sample.tcpc_error);
-	if (sample.tcpc_error == 0) {
-		number("HakiosTcpcRoleCtrl", sample.tcpc_role_ctrl);
-		number("HakiosTcpcCcStatus", sample.tcpc_cc_status);
-		number("HakiosTcpcPowerStatus", sample.tcpc_power_status);
-		number("HakiosTcpcPowerCtrl", sample.tcpc_power_ctrl);
-	}
-	number("HakiosTcpcVbusErrno", sample.tcpc_vbus_error);
-	if (sample.tcpc_vbus_error == 0) {
-		number("HakiosTcpcVbusRaw", sample.tcpc_vbus_raw);
-	}
-	flag("HakiosChgVbusValid", sample.tcpc_error == 0 && sample.chg_vbus_mv >= 0);
-	if (sample.tcpc_error == 0 && sample.chg_vbus_mv >= 0) {
-		number("HakiosChgVbusMv", sample.chg_vbus_mv);
-	}
-	flag("HakiosArbDataValid", sample.arb_valid);
-	if (sample.arb_valid) {
-		number("HakiosArbTargetMa", static_cast<int>(sample.arb_target_ma));
-		number("HakiosArbEnvelopeMa", static_cast<int>(sample.arb_envelope_ma));
-		number("HakiosArbReasons", static_cast<int>(sample.arb_reasons));
+	OSSafeReleaseNULL(symbol);
+}
+
+/*
+ * What Darwin calls the charger by (IOPSKeysPrivate.h's kIOPSFamilyCode*, iokit_family_err(sub_iokit_usb, n)),
+ * from Linux's POWER_SUPPLY_USB_TYPE_*, as the DSP gives it.
+ */
+static unsigned
+family_code(int usb_type)
+{
+	switch (usb_type) {
+	case 1: return 0xe0004000;      /* SDP, a computer's port: kIOPSFamilyCodeUSBHost */
+	case 2: return 0xe0004004;      /* DCP, a charger: kIOPSFamilyCodeUSBChargingPortDedicated */
+	case 3: return 0xe0004005;      /* CDP, a computer's charging port: kIOPSFamilyCodeUSBChargingPortDownstream */
+	case 5: return 0xe0004009;      /* USB-C: kIOPSFamilyCodeUSBCTypeC */
+	case 6: case 7: case 8: return 0xe000400a;      /* USB Power Delivery: kIOPSFamilyCodeUSBCPD */
+	default: return 0xe0004007;     /* kIOPSFamilyCodeUSBUnknown */
 	}
 }
 
 void
-AppleSmartBattery::refresh()
+HakiosBattery::report(const struct hakios_battery_state * b)
 {
-	struct hakios_power_sample sample {};
-	int error = hakios_power_read_sample(&sample);
+	/* (rounded in 64 bits: the DSP's value near INT32_MAX plus 50 would overflow an int) */
+	int percent = (int) (((int64_t) b->percent_hundredths + 50) / 100);
+	bool charging = b->external && b->status == 1;          /* POWER_SUPPLY_STATUS_CHARGING */
 
-	if (error == 0 || published) {
-		publishDiagnostics(sample);
+	percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+	setBatteryInstalled(b->present != 0);
+	setExternalConnected(b->external != 0);
+	setExternalChargeCapable(b->external != 0);
+	setIsCharging(charging);
+	flag("FullyCharged", b->external && (b->status == 4 || percent == 100));    /* POWER_SUPPLY_STATUS_FULL */
+	flag("AppleRawExternalConnected", b->external != 0);
+	setCurrentCapacity((unsigned) percent);
+	setMaxCapacity(100);
+	/* (a negative voltage from the DSP would become about 4 million mV as an unsigned number: 0 instead) */
+	setVoltage(b->voltage_uv > 0 ? (unsigned) (b->voltage_uv / 1000) : 0);
+	setAmperage(b->current_ua / 1000);
+	number("InstantAmperage", b->current_ua / 1000);
+	number("Temperature", b->temperature_hundredths);
+	if (b->charge_uah > 0) {
+		number("AppleRawCurrentCapacity", b->charge_uah / 1000);
 	}
-	if (error != 0) {
-		if (errors++ < 4) {
-			IOLog("hakios-battery: NFG1000B sample failed, errno=%d\n", error);
+	if (b->full_uah > 0) {
+		number("AppleRawMaxCapacity", b->full_uah / 1000);
+		number("NominalChargeCapacity", b->full_uah / 1000);
+	}
+	if (b->design_uah > 0) {
+		number("DesignCapacity", b->design_uah / 1000);
+	}
+	if (b->cycles > 0) {
+		setCycleCount((unsigned) b->cycles);
+	}
+
+	if (b->external) {
+		OSDictionary * adapter = OSDictionary::withCapacity(6);
+		long long mv = b->usb_voltage_uv / 1000, ma = b->usb_current_ua / 1000;
+		OSNumber * n;
+
+		if (adapter != NULL) {
+			if ((n = OSNumber::withNumber((unsigned long long) ((mv * ma + 500000) / 1000000), 32)) != NULL) {
+				adapter->setObject(kIOPMPSAdapterDetailsWattsKey, n);
+				n->release();
+			}
+			if ((n = OSNumber::withNumber((unsigned long long) ma, 32)) != NULL) {
+				adapter->setObject(kIOPMPSAdapterDetailsAmperageKey, n);
+				n->release();
+			}
+			if ((n = OSNumber::withNumber((unsigned long long) mv, 32)) != NULL) {
+				adapter->setObject(kIOPMPSAdapterDetailsVoltage, n);
+				n->release();
+			}
+			if ((n = OSNumber::withNumber((unsigned long long) family_code(b->usb_type), 32)) != NULL) {
+				adapter->setObject(kIOPMPSAdapterDetailsFamilyKey, n);
+				n->release();
+			}
+			adapter->setObject("IsWireless", kOSBooleanFalse);
+			object(kIOPMPSAdapterDetailsKey, adapter);
+			adapter->release();
 		}
-		if (published) {
-			flag("HakiosDataValid", false);
-			setIsCharging(false);
-			setExternalChargeCapable(false);
-			setTimeRemaining(-1);
-			updateStatus();
+	} else {
+		OSDictionary * none = OSDictionary::withCapacity(1);
+		OSNumber * n = OSNumber::withNumber(0ULL, 32);    /* kIOPSFamilyCodeDisconnected */
+
+		if (none != NULL && n != NULL) {
+			none->setObject(kIOPMPSAdapterDetailsFamilyKey, n);
+			object(kIOPMPSAdapterDetailsKey, none);
+		}
+		OSSafeReleaseNULL(n);
+		OSSafeReleaseNULL(none);
+	}
+	updateStatus();
+}
+
+/* With every reading of the battery (drivers/power/hakios.battery.c); the first one makes the service. One caller at a time. */
+void
+HakiosBatteryReport(const void * state, unsigned size)
+{
+	const struct hakios_battery_state * b = (const struct hakios_battery_state *) state;
+	IOService * platform;
+
+	if (size != sizeof(struct hakios_battery_state) || b->size != sizeof(struct hakios_battery_state)) {
+		static bool said;
+
+		if (!said) {
+			said = true;
+			IOLog("HakiosBattery: the battery's state is %u bytes, not %lu: bsd/sys/hakios.input.h and this file disagree\n",
+			    size, sizeof(struct hakios_battery_state));
 		}
 		return;
 	}
-	if (errors) {
-		lastStatus = -1;
-		errors = 0;
-	}
+	if (battery == NULL) {
+		HakiosBattery * made = OSTypeAlloc(HakiosBattery);
 
-	const bool chargerValid = sample.charger_error == 0;
-	const int state = chargerValid ? sample.chg_stat & 0xf : -1;
-	const bool enabled = chargerValid && (sample.chg_top1 & 1u);
-	const bool netCharging = sample.current_ma > 0;
-	/* PWR_RDY and OTG distinguish external input from self-sourced VBUS. */
-	const bool external = chargerValid ?
-	    state != ChargerOTG && (sample.chg_stat0 & 1u) : netCharging;
-	unsigned block = 0;
-	if (chargerValid) {
-		block = (!external ? BlockNoInput : 0) |
-		    (state == ChargerFault ? BlockFault : 0) |
-		    (state == ChargerOTG ? BlockOTG : 0) |
-		    (sample.chg_top1 & 0x40u ? BlockBATFET : 0);
-	} else {
-		block = BlockUnknown;
-	}
-	const bool full = external && (state == ChargerDone || sample.gauge_full);
-	const bool capable = external && (chargerValid ? block == 0 : netCharging);
-	/* The buck can be charging while the gauge measures net discharge under load. */
-	const bool buckCharging = enabled && state >= ChargerTrickle && state <= ChargerBackground;
-	const bool charging = capable && !full && (buckCharging || netCharging);
-
-	setBatteryInstalled(true);
-	setExternalConnected(external);
-	setExternalChargeCapable(capable);
-	setIsCharging(charging);
-	flag("AppleRawExternalConnected", external);
-	flag("FullyCharged", full);
-	flag("HakiosDataValid", true);
-	flag("HakiosChargeEnabled", enabled);
-	number("HakiosChargerState", state);
-	number("HakiosChargeBlock", static_cast<int>(block));
-
-	setCurrentCapacity(sample.soc);
-	setMaxCapacity(100);
-	setAtWarnLevel(sample.soc <= 10);
-	setAtCriticalLevel(sample.soc <= 3);
-	setVoltage(sample.voltage_mv);
-	setAmperage(sample.average_valid ? sample.average_ma : sample.current_ma);
-	number("InstantAmperage", sample.current_ma);
-	if (sample.average_valid) {
-		number("AverageAmperage", sample.average_ma);
-	}
-	/* Apple's iPhone power source publishes Temperature in centi-Celsius. */
-	number("Temperature", static_cast<int>(sample.temperature_dk) * 10 - 27315);
-	number("HakiosTemperatureDeciKelvin", sample.temperature_dk);
-	if (sample.remaining_mah >= 0) {
-		number("AppleRawCurrentCapacity", sample.remaining_mah);
-	}
-	if (sample.full_mah > 0) {
-		number("AppleRawMaxCapacity", sample.full_mah);
-		number("NominalChargeCapacity", sample.full_mah);
-	}
-	if (sample.design_mah > 0) {
-		number("DesignCapacity", sample.design_mah);
-	}
-	int health = sample.soh_percent;
-	if (health < 0 && sample.full_mah > 0 && sample.design_mah > 0) {
-		health = (sample.full_mah * 100 + sample.design_mah / 2) / sample.design_mah;
-	}
-	if (health >= 0) {
-		number("MaximumCapacityPercent", health > 100 ? 100 : health);
-	}
-	if (sample.cycles >= 0) {
-		setCycleCount(static_cast<unsigned>(sample.cycles));
-	}
-
-	int minutes = -1;
-	const int rate = sample.average_valid ? sample.average_ma : sample.current_ma;
-	if (full) {
-		minutes = 0;
-	} else if (charging && rate > 0 && sample.remaining_mah >= 0 &&
-	    sample.full_mah >= sample.remaining_mah) {
-		minutes = (sample.full_mah - sample.remaining_mah) * 60 / rate;
-	} else if (!external && rate < 0 && sample.remaining_mah >= 0) {
-		minutes = sample.remaining_mah * 60 / -rate;
-	}
-	setTimeRemaining(minutes);
-	updateStatus();
-	if (!published) {
-		published = true;
-		registerService();
-		IOLog("hakios-battery: AppleSmartBattery registered (NFG1000B / MT6375)\n");
-	}
-
-	const int status = (external ? 1 : 0) | (charging ? 2 : 0) | (enabled ? 4 : 0) |
-	    (full ? 8 : 0) | ((state + 1) << 4) | (static_cast<int>(block) << 9);
-	if (verbose || status != lastStatus || polls % 30 == 0) {
-		/* The trace uses Android's sign so it can be compared with xaga_maxcharge. */
-		IOLog("hakios-battery: POWER usb=%u chg=%u en=%u state=%d block=%02x %u%% %umV %dmA\n",
-		    static_cast<unsigned>(external), static_cast<unsigned>(charging),
-		    static_cast<unsigned>(enabled), state, block, static_cast<unsigned>(sample.soc),
-		    static_cast<unsigned>(sample.voltage_mv), -static_cast<int>(sample.current_ma));
-		if (sample.charger_error) {
-			IOLog("hakios-battery: MT6375 sample errno=%d\n", sample.charger_error);
+		if ((platform = IOService::getPlatform()) == NULL || made == NULL || !made->init()) {
+			OSSafeReleaseNULL(made);
+			return;
 		}
-	}
-	lastStatus = status;
-	++polls;
-}
-
-void
-AppleSmartBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
-{
-	static_cast<AppleSmartBattery *>(owner)->refresh();
-	sender->setTimeoutMS(2000);
-}
-
-bool
-AppleSmartBattery::start(IOService *provider)
-{
-	if (!IOPMPowerSource::start(provider)) {
-		return false;
-	}
-	loop = IOWorkLoop::workLoop();
-	if (!loop) {
-		return false;
-	}
-	timer = IOTimerEventSource::timerEventSource(this, &AppleSmartBattery::timerFired);
-	if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) {
-		return false;
-	}
-	timerAttached = true;
-	return timer->setTimeoutMS(1) == kIOReturnSuccess;
-}
-
-void
-AppleSmartBattery::stopPolling()
-{
-	if (timer) {
-		timer->disable();
-		if (timerAttached) {
-			loop->removeEventSource(timer);
-			timerAttached = false;
+		made->report(b);        /* (the properties are there before anybody finds the service) */
+		if (!made->attach(platform)) {
+			made->release();
+			return;
 		}
-		timer->cancelTimeout();
-		OSSafeReleaseNULL(timer);
+		made->setName("HakiosBattery");
+		if (!made->start(platform)) {
+			made->detach(platform);
+			made->release();
+			return;
+		}
+		made->registerService();
+		battery = made;
+		/* (64-bit rounding, as in report(): no signed overflow on a large value from the DSP) */
+		IOLog("HakiosBattery: the battery's power source is up: %d%%, %s\n", (int) (((int64_t) b->percent_hundredths + 50) / 100),
+		    b->external ? (b->status == 1 ? "charging" : "on a charger, not charging") : "not on a charger");
+		return;
 	}
-	OSSafeReleaseNULL(loop);
-}
-
-void
-AppleSmartBattery::stop(IOService *provider)
-{
-	stopPolling();
-	IOPMPowerSource::stop(provider);
-}
-
-void
-AppleSmartBattery::free()
-{
-	stopPolling();
-	IOPMPowerSource::free();
-}
-
-bool
-hakios_xaga_battery_start(bool verbose)
-{
-	IOService *platform = IOService::getPlatform();
-	if (!platform) {
-		return false;
-	}
-	AppleSmartBattery *battery = OSTypeAlloc(AppleSmartBattery);
-	if (!battery) {
-		return false;
-	}
-	/* The no-argument IOPMPowerSource initializer allocates its property table. */
-	if (!battery->init() || !battery->attach(platform)) {
-		battery->release();
-		return false;
-	}
-	battery->setName("AppleSmartBattery");
-	battery->setProperty("HakiosBatteryBackend", "NFG1000B / MT6375");
-	battery->setVerbose(verbose);
-	if (!battery->start(platform)) {
-		battery->detach(platform);
-		battery->release();
-		return false;
-	}
-	battery->release(); /* The attached service is retained by the registry. */
-	return true;
+	battery->report(b);
 }

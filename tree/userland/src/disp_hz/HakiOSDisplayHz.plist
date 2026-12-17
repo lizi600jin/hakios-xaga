@@ -6,7 +6,7 @@
     <dict>
       <key>cell</key><string>PSGroupCell</string>
       <key>label</key><string>屏幕刷新率（xaga CSOT 144 Hz 面板）</string>
-      <key>footerText</key><string>选择 60 / 90 / 120 / 144 Hz 将通过 hakios_hz_helper 写入 kern.hakios.display_hz 并持久化到 /private/var/hakios/display_hz；机身 ≥84°C 自动回落 60 Hz 保护。</string>
+      <key>footerText</key><string>选择 60 / 90 / 120 / 144 Hz 将通过 hakios_hz_helper 写入 kern.hakios.display_hz 并持久化到 /private/var/hakios/display_hz；已关闭温控降刷新率。</string>
     </dict>
     <dict>
       <key>cell</key><string>PSLinkListCell</string>

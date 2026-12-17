@@ -34,6 +34,11 @@ int hakios_mt6895_i2c_gauge_sample(struct hakios_power_sample *sample);
 int hakios_mt6895_i2c_mt6375_read8(uint8_t slave, uint8_t command, uint8_t *value);
 int hakios_mt6895_i2c_mt6375_read16(uint8_t slave, uint8_t command, uint16_t *value);
 int hakios_mt6895_i2c_mt6375_write8(uint8_t slave, uint8_t command, uint8_t value);
+bool hakios_power_get_last_sample(struct hakios_power_sample *out);
+int hakios_mt6895_i2c7_read8(uint8_t slave, uint8_t command, uint8_t *value);
+int hakios_mt6895_i2c9_read8(uint8_t slave, uint8_t command, uint8_t *value, uint32_t *diag_out);
+int hakios_mt6895_i2c6_read16_be(uint8_t slave, uint8_t command, uint16_t *val_be, uint32_t *diag_out);
+int hakios_mt6895_i2c6_read8(uint8_t slave, uint8_t command, uint8_t *value, uint32_t *diag_out);
 
 #ifdef __cplusplus
 }

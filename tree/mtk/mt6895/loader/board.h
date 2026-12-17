@@ -23,9 +23,6 @@
 #ifndef BOARD_TITLE
 #define BOARD_TITLE             "XAGA (MT6895)"
 #endif
-/* Display byte order, matching the factory address programmed by the BTIF driver. */
-#define BOARD_BT_LOCAL_ADDRESS  { 0xbc, 0x61, 0x93, 0xb5, 0x10, 0x93 }
-#define BOARD_BT_COMPATIBLE     "mediatek,mt6637-bluetooth"
 /*
  * platform-name, chip-id, board-id and the model numbers are NOT set here: the kernel and the
  * user space in this tree are built for one platform (t8015 / 0x8015 / board-id 6, "redwood"), and
@@ -130,15 +127,8 @@
 #ifndef XNU_PHYS_BASE
 #define XNU_PHYS_BASE           0x100000000ULL
 #endif
-/*
- * Round 11 / A1: the iomem walk says the next block can run to 0x21bb77fff before the first
- * thing in the way. Take 0x11b000000 bytes, ending at 0x21b000000 with 11.47 MiB to spare:
- * +432 MiB of headroom for Metal, the compressor and the daemons a Flutter application brings.
- * Not 0x11bb80000 -- that ends 32 KiB past 0x21bb78000 and faults the box.
- * BOARD_BT_LOCAL_ADDRESS / BOARD_BT_COMPATIBLE above are untouched.
- */
 #ifndef XNU_MEM_SIZE
-#define XNU_MEM_SIZE            0x11b000000ULL
+#define XNU_MEM_SIZE            0x100000000ULL
 #endif
 
 /*
@@ -272,7 +262,7 @@
  * which is 0x1eb1000 bytes and the only framebuffer-sized reservation in the map. The earlier
  * write-up said 0xfe14f000; the map says e000.
  *
- * The panel is "panel-l16-42-02-0a-dsc-vdo" (Tianma, DSC compressed video mode) at 1080x2460. The
+ * The panel is "panel-l16-42-02-0a-dsc-vdo" (CSOT, panel_opt=0x53, DSC compressed video mode) at 1080x2460. The
  * framebuffer is the logical resolution, so 1080 pitch of 4320 bytes, rounded up to 64 (the OVL's
  * alignment) -> 4352. The exact pitch LK uses is settled by what display_find() reads; the
  * fallback only has to be plausible, and PANEL_W/PANEL_H are 1080x2460 either way.
@@ -921,5 +911,7 @@
  * in it is the last thing the loader does.
  */
 #define BOARD_NO_PLOG           1
+/* xaga panel-l16-42-02-0a-dsc-vdo is DisplayMate A+ DCI-P3 (650 nits peak) */
+#define BOARD_DISPLAY_GAMUT     "P3"
 
 #endif /* MTK_MT6895_BOARD_H */

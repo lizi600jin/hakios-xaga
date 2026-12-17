@@ -41,6 +41,12 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include <os/atomic_private.h>
 #include <kern/cpu_number.h>
 
+extern "C" {
+extern processor_t processor_array[];
+extern uint32_t processor_avail_count;
+extern processor_t thread_bind(processor_t processor);
+}
+
 /*
  * The clock of the processor this runs on, in MHz: a chain of dependent adds, one cycle each
  * on the A55 and the A75 alike, against the generic timer, interrupts off. (The PMU's cycle
@@ -65,6 +71,15 @@ hakios_core_mhz(int *cpu)
 	ml_set_interrupts_enabled(on);
 	absolutetime_to_nanoseconds(v1 - v0, &ns);
 	return ns ? (uint32_t)(rounds * 50 * 1000 / ns) : 0;
+}
+
+extern "C" void hakios_tearguard_p3_tl_hw_sample(uint32_t *r0_ff, uint32_t *r0_y,
+    uint32_t *r0_ista, uint32_t *o4_c0, uint32_t *o6_c0);
+extern "C" uint32_t hakios_tearguard_get_flip_mode(void);
+static volatile uint32_t gFbEvenSplit = 0u;
+extern "C" void hakios_fb_set_even_split(int even)
+{
+	os_atomic_store(&gFbEvenSplit, even ? 1u : 0u, relaxed);
 }
 
 #include "MiniIOSurface.h"
@@ -219,7 +234,7 @@ static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 1);
  * drawRows()). Three by default: a frame is in the panel's memory 3 ms after its turn instead of 9
  * to 10 (the phone, 15 October; fb_threads=1 is how it was).
  */
-static TUNABLE(uint32_t, gThreads, "fb_threads", 3);
+static TUNABLE(uint32_t, gThreads, "fb_threads", 4);
 /*
  * Boot-arg fb_dirty=1: keep a cached RAM shadow copy of the panel framebuffer and only write
  * rows that changed to fBase (reduces uncached WC DRAM contention with OVL scanout).
@@ -345,15 +360,53 @@ public:
 	 * start() and preferred over the loader's constants -- see the note there */
 	uint32_t        fScannedBase;
 	uint32_t        fScannedPitch;
-	/* boot-arg fb_flip=1: two of the boot framebuffer's pictures, drawn in turn, the panel's
-	 * scanout (OVL0 layer 0) pointed at the finished one -- see flipStart() */
+	/* boot-arg fb_flip=1 (default ON for MT6895 TearGuard dual-OVL4/6): two pictures drawn in
+	 * turn, the panel's scanout (OVL4+OVL6 on MT6895, or OVL0 on MT6768) pointed atomically at
+	 * the finished one inside VFP+WAIT_SOF -- see flipStart() / finishFlip() */
 	bool            fFlip;
+	bool            fTearGuard;             /* MT6895 Wave 45 Phase 3 dual-OVL4/6 atomic flip */
+	bool            fFlipLateTried;         /* retry flipStart() after BSD ovl_l1_off=2 disables OVL0/1 */
 	unsigned        fFront;                 /* which of the two the panel shows */
 	uint8_t *       fFlipVA[2];             /* start of each full picture */
-	uint32_t        fFlipPA[2];             /* each, the address OVL0 is given */
+	uint32_t        fFlipPA[2];             /* each, the base PA (OVL6 uses +0x870) */
+	uint8_t *       fRowDirtyMask;          /* bit 0/1: Buffer A/B needs row sync from fShadow */
+	uint8_t *       fPrevDirtyRow;          /* Scheme A: rows changed on frame N-1 (must sync to back on N) */
+	uint8_t *       fCurrDirtyRow;          /* Scheme A: rows changed on frame N (becomes fPrevDirtyRow on N+1) */
+	uint64_t        fPrevDirtySyncs;        /* rows written to back buffer via 2-frame union */
 	volatile uint32_t * fOvl;
+	/* Wave 45 Phase 3b: Async non-blocking TearGuard flip worker & mailbox (lock order: fLock -> fFlipLock) */
+	IOLock *        fFlipLock;
+	bool            fFlipWorkerRunning;
+	uint64_t        fFlipPendingGen;
+	uint64_t        fFlipCompletedGen;
+	uint32_t        fFlipPauseReq;
+	bool            fFlipPaused;
+	bool            fFlipIdleSyncNeeded;
+	bool            fFlipLatchLocked;       /* Wave 56 SOF-latch guard: old front locked until VFP fall */
+	uint32_t        fFlipEarlyBlocked;
+	uint32_t        fAsyncSubmitted;
+	uint32_t        fAsyncCoalesced;
+	uint32_t        fAsyncDone;
+	uint32_t        fAsyncIdleSyncs;
+	uint64_t        fAsyncCopyUsSum;
+	uint32_t        fAsyncCopyUsMax;
+	uint32_t *      fFlipStage;             /* cached staging buffer for lock-free WC copy in flipWorker */
+	uint8_t *       fFlipStageRows;         /* per-row flag: row copied to fFlipStage awaiting WC stream */
+	uint32_t        fFullMotionStreak;      /* consecutive full-screen motion frames for adaptive directShadow */
+	void waitSwapSlot(uint32_t type, uint32_t swapId);
+	bool asyncTearGuard(void) const;
 	void flipStart(void);
 	void finishFlip(void);                   /* with fLock held, after all writers finish */
+	void submitAsyncFlip(void);              /* with fLock held: non-blocking handoff to flipWorker */
+	void pauseFlipWorker(void);              /* WITHOUT fLock held */
+	void resumeFlipWorker(void);             /* WITHOUT fLock held */
+	void flipWorker(void);
+	static void flipWorkerMain(void * self, wait_result_t result);
+	void markAllBuffersDirty(void);          /* with fLock held: force next 2 frames full A/B sync */
+	void syncBackFromShadow(unsigned back);  /* with fLock held */
+	bool tearguardBench(uint32_t frames, uint32_t * done_out, uint32_t * in_win_out,
+	    uint32_t * wr_max_out, uint32_t * elapsed_us_out, uint32_t * ur_mask_out);
+	size_t abCheckFormat(char * buf, size_t sz);
 	void showAndFlip(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes);
 	uint32_t        fDirectShows;
 	uint64_t        fDirectHoldUntil;
@@ -475,8 +528,56 @@ public:
 	uint32_t        fDiagCount, fDiagDupSid, fDiagTLPingPong, fDiagTRPingPong;
 	uint32_t        fDiagLastTL[2], fDiagLastTR[2];
 	uint32_t        fSwapDirtyRows, fSwapDirtyY0, fSwapDirtyY1, fSwapDirtyX0, fSwapDirtyX1;
+	/* Read-only top-left double-clock forensic audit (IOSurface vs fShadow vs fSrcShadow) */
+	struct TopAuditEntry {
+		uint32_t swapId, sid, bpr, seed, layerMask, snapCnt, gpuWaitUs;
+		uint32_t srcTlHash, shTlHash, srcTrHash, shTrHash;
+		uint16_t srcClkHi, srcGhostHi, shClkHi, shGhostHi;
+		uint16_t srcGhostMax, shGhostMax, dirtyRows, y0;
+		uint16_t topDx0, topDy0, topDx1, topDy1;
+		uint32_t o4Ista, dsiIsta, r0Ff;
+	};
+	TopAuditEntry   fAuditRing[16];
+	uint32_t        fAuditCount, fAuditRingCount;
+	uint32_t        fAuditMultiLayer, fAuditSnap0, fAuditSrcShMismatch;
+	uint32_t        fAuditFenceRace, fAuditSwapWaitCalls;
+	uint32_t        fAuditMidDrawMut, fAuditSwapWaitBlk, fAuditSwapWaitTo;
+	uint32_t        fAuditLastSwWaitType, fAuditLastSwWaitId;
+	uint32_t        fAuditSrcTlPP, fAuditShTlPP, fAuditSrcTrPP, fAuditShTrPP;
+	uint32_t        fAuditSrcGhostSwaps, fAuditShGhostSwaps;
+	uint32_t        fAuditSrcMaxGhost, fAuditShMaxGhost;
+	uint32_t        fAuditR0FfMin;
+	uint32_t        fAuditLastSrcTL[2], fAuditLastShTL[2];
+	uint32_t        fAuditLastSrcTR[2], fAuditLastShTR[2];
+	uint32_t        fAuditSnap0Mut;
+	uint32_t        fAuditR0LowCnt, fAuditR0ZeroCnt;
+	uint32_t        fLastSidTlHash[4];
+	bool            fLastSidValid[4];
 	void record(MiniIOSurface * s);
 };
+
+/* Top-left pixel/ASCII & RDMA0 forensic trace (file-static to keep sizeof(IOMobileFramebuffer) <= 16 KiB; guarded by fLock) */
+struct FbTlTraceEntry {
+	uint32_t swapId, sid, snapCnt, frontIdx;
+	uint32_t srcTlHash, shTlHash;
+	uint16_t eg[4]; /* sharp horizontal edge counts in 4 top-left zones (x=40..140..240..360..500) */
+	uint16_t r0Ff, r0Y, o4C0, o6C0;
+	uint32_t r0Ista;
+	uint8_t  reason; /* bit0=tl_pp bit1=snap0 bit2=ghost bit3=r0_low bit4=init_chg bit5=edge_zone23 */
+};
+static FbTlTraceEntry gTlTrace[16];
+static uint32_t       gTlTraceCount;
+static bool           gTlAsciiValid;
+static uint32_t       gTlAsciiSwapId, gTlAsciiSid, gTlAsciiReason, gTlAsciiR0Ff;
+static char           gTlAsciiSrc[24][49];
+static char           gTlAsciiSh[24][49];
+static uint32_t       gTlAsciiFastCnt;
+
+/* boot-1348 exact F2051 shifted-clock catcher in raw upstream IOSurface SRC */
+static uint32_t       gShiftFramesChecked, gShiftHits, gShiftDropHits;
+static uint32_t       gShiftMaxWhite, gShiftBestSwapId, gShiftBestSid, gShiftBestOrigW, gShiftBestShiftW;
+static bool           gShiftAsciiValid;
+static char           gShiftAsciiSrc[20][49];
 
 static IOMobileFramebuffer * gPrimaryFB;
 
@@ -511,7 +612,8 @@ IOMobileFramebuffer::publishModes(void)
 	OSDictionary * color = OSDictionary::withCapacity(8);
 	OSArray * timings = OSArray::withCapacity(1);
 	OSArray * colors = OSArray::withCapacity(1);
-	const uint32_t rate = refreshHz() << 16;                /* 16.16 fixed point */
+	const uint32_t hz = refreshHz();
+	const uint32_t rate = hz << 16;                         /* 16.16 fixed point */
 
 	if (timing == NULL || horizontal == NULL || vertical == NULL || color == NULL || timings == NULL || colors == NULL) {
 		return;
@@ -545,6 +647,26 @@ IOMobileFramebuffer::publishModes(void)
 
 	setProperty("TimingElements", timings);
 	setProperty("ColorElements", colors);
+	/*
+	 * Publish IOMFBDisplayRefresh.displayMinRefreshInterval in Q0.32 seconds:
+	 * iOS 16.5 QuartzCore AppleCLCDDisplay (+0x2d8, 0x1882d3930) queries
+	 * IOMobileFramebufferCopyProperty(fb, CFSTR("IOMFBDisplayRefresh")) into [this+0xaf0]
+	 * and computes min_interval = displayMinRefreshInterval * 2^-32; without this key,
+	 * QuartzCore falls back to hardcoded 1/60.0s regardless of TimingElements.SyncRate.
+	 */
+	{
+		OSDictionary * refresh = OSDictionary::withCapacity(2);
+		if (refresh != NULL) {
+			const uint64_t minInterval = ((1ULL << 32) + (hz / 2u)) / hz;
+			OSNumber * minNum = OSNumber::withNumber(minInterval, 64);
+			if (minNum != NULL) {
+				refresh->setObject("displayMinRefreshInterval", minNum);
+				minNum->release();
+			}
+			setProperty("IOMFBDisplayRefresh", refresh);
+			refresh->release();
+		}
+	}
 	OSSafeReleaseNULL(timings);
 	OSSafeReleaseNULL(colors);
 	OSSafeReleaseNULL(timing);
@@ -568,7 +690,25 @@ IOMobileFramebuffer::publishModes(void)
 #define FLIP_LK_FB_SIZE         0x1050000ULL
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
-static TUNABLE(uint32_t, gFlipOn, "fb_flip", 0);
+extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+extern "C" bool hakios_tearguard_p3_attach(uint32_t buf_a_pa, uint32_t pitch, uint32_t * buf_a_out, uint32_t * buf_b_out);
+extern "C" bool hakios_tearguard_p3_flip(uint8_t target_idx, uint32_t timeout_us);
+extern "C" void hakios_tearguard_p3_snapshot_ovl(uint32_t * o4_addr, uint32_t * o6_addr, uint32_t * o4_ista,
+    uint32_t * o6_ista, uint32_t * dsi_ista);
+extern "C" void hakios_tearguard_p3_get_counts(uint32_t * flips, uint32_t * in_win, uint32_t * out_win,
+    uint32_t * timeouts, uint32_t * wr_max_us);
+extern "C" void hakios_tearguard_p3_pipe_stats(uint32_t * o4_ista, uint32_t * o6_ista,
+    uint32_t * r0_ff, uint32_t * r2_ff, uint32_t * o4_fifo_min, uint32_t * o6_fifo_min,
+    uint32_t * o4_urg_hits, uint32_t * o6_urg_hits);
+/* Wave 59 MT6895 display VSync exact-catch PLL + ws_frame handshake (RO, disp_hz_clamp == 0) */
+extern "C" void hakios_disp_vpll_live_init(uint32_t hz);
+extern "C" void hakios_disp_vpll_live_set_hz(uint32_t hz);
+extern "C" bool hakios_disp_vpll_live_feed(uint64_t ts_us, bool after_sleep);
+extern "C" bool hakios_disp_vpll_live_try_flip(uint64_t now_us);
+extern "C" void hakios_disp_vpll_live_mark_ws_frame(uint64_t ts_us);
+extern "C" uint32_t hakios_disp_vpll_live_period_us(void);
+#define HK_FB_WIMG_WCOMB        0x6u
+static TUNABLE(uint32_t, gFlipOn, "fb_flip", 1);
 
 static void shot_pixels(const uint8_t * base, uint32_t full_width, uint32_t full_height,
     uint32_t row_bytes, uint32_t across, uint32_t band, uint32_t bands);
@@ -856,7 +996,59 @@ IOMobileFramebuffer::flipStart(void)
 	if (!gFlipOn) {
 		return;
 	}
-	/* Check the legacy carve-out before touching its SoC-specific registers. */
+	/*
+	 * Wave 45 Phase 3: MT6895 xaga Dual-OVL4/6 TearGuard double-buffering.
+	 * Buffer A = 0xfe14e000 (boot console), Buffer B = 0xff5c4000 (LK slot 2, 16 KiB aligned).
+	 * Map Buffer B via ml_io_map_unmappable (kernel_map, WCOMB) to avoid exhausting 32 MiB io_submap.
+	 */
+	{
+		uint32_t tgPaA = 0, tgPaB = 0;
+		const uint64_t tgBufLen = (uint64_t) fRowBytes * fPanelHeight;
+		if (picture == 0x00a38000ULL && tgBufLen <= mapped &&
+		    hakios_tearguard_p3_attach((uint32_t) phys, fRowBytes, &tgPaA, &tgPaB)) {
+			vm_size_t mapSz = (vm_size_t) round_page(tgBufLen);
+			vm_offset_t second = ml_io_map_unmappable((vm_offset_t) tgPaB, mapSz, HK_FB_WIMG_WCOMB);
+			if (second != 0) {
+				memcpy((void *) second, (const void *) vinfo.v_baseaddr, (size_t) tgBufLen);
+				__builtin_arm_dsb(0xf);
+				fFlipVA[0] = (uint8_t *) vinfo.v_baseaddr;
+				fFlipVA[1] = (uint8_t *) second;
+				fFlipPA[0] = tgPaA;
+				fFlipPA[1] = tgPaB;
+				fFront = 0;
+				fTearGuard = true;
+				fFlip = true;
+				/* Wave 59: arm the VSync PLL at the current nominal rate; TearGuard VFP catches refine it. */
+				hakios_disp_vpll_live_init(refreshHz());
+				if (fShadow != NULL && fPanelHeight != 0) {
+					if (fRowDirtyMask == NULL) {
+						fRowDirtyMask = IONewZero(uint8_t, fPanelHeight);
+					}
+					if (fPrevDirtyRow == NULL) {
+						fPrevDirtyRow = IONewZero(uint8_t, fPanelHeight);
+					}
+					if (fCurrDirtyRow == NULL) {
+						fCurrDirtyRow = IONewZero(uint8_t, fPanelHeight);
+					}
+					markAllBuffersDirty();
+				}
+				if (fFlipLock != NULL && !fFlipWorkerRunning) {
+					thread_t wthread;
+					if (kernel_thread_start(&IOMobileFramebuffer::flipWorkerMain, this, &wthread) == KERN_SUCCESS) {
+						thread_set_thread_name(wthread, "tearguard-async-flip");
+						thread_deallocate(wthread);
+						fFlipWorkerRunning = true;
+					}
+				}
+				hakios_keep("MiniIOMobileFramebuffer: fb_flip: MT6895 TearGuard dual-OVL4/6 active (async=%u), A=%#x B=%#x (len=%#llx)",
+				    (unsigned) fFlipWorkerRunning, fFlipPA[0], fFlipPA[1], (unsigned long long) tgBufLen);
+				return;
+			}
+			hakios_keep("MiniIOMobileFramebuffer: fb_flip: MT6895 TearGuard Buffer B map failed");
+			return;
+		}
+	}
+	/* Check the legacy MT6768 carve-out before touching its SoC-specific registers. */
 	if (phys < FLIP_LK_FB_BASE || phys >= end || picture > (end - phys) / 2 || picture > mapped) {
 		hakios_keep("MiniIOMobileFramebuffer: fb_flip: boot PA %#llx, picture %llu bytes, outside legacy flip layout",
 		    (unsigned long long) phys, (unsigned long long) picture);
@@ -885,12 +1077,658 @@ IOMobileFramebuffer::flipStart(void)
 }
 
 void
+IOMobileFramebuffer::markAllBuffersDirty(void)
+{
+	if (fPanelHeight != 0) {
+		if (fRowDirtyMask != NULL) {
+			memset(fRowDirtyMask, 0x03, fPanelHeight);
+		}
+		if (fPrevDirtyRow != NULL) {
+			memset(fPrevDirtyRow, 1, fPanelHeight);
+		}
+		if (fCurrDirtyRow != NULL) {
+			bzero(fCurrDirtyRow, fPanelHeight);
+		}
+	}
+	fSrcShadowValid = false;
+}
+
+void
 IOMobileFramebuffer::finishFlip(void)
 {
 	__builtin_arm_dsb(0xf);
+	if (fTearGuard) {
+		unsigned next = fFront ^ 1u;
+		if (hakios_tearguard_p3_flip((uint8_t) next, 35000u)) {
+			fFront = next;
+		} else {
+			/* Flip timed out: force full A/B resync on subsequent frames */
+			markAllBuffersDirty();
+		}
+		return;
+	}
 	fFront ^= 1;
 	fOvl[FLIP_OVL_L0_ADDR / 4] = fFlipPA[fFront];
 	__builtin_arm_dsb(0xf);
+}
+
+bool
+IOMobileFramebuffer::asyncTearGuard(void) const
+{
+	return fFlip && fTearGuard && fFlipWorkerRunning && fFlipLock != NULL &&
+	    fShadow != NULL && fRowDirtyMask != NULL;
+}
+
+void
+IOMobileFramebuffer::submitAsyncFlip(void)
+{
+	IOLockLock(fFlipLock);
+	if (fFlipPendingGen != fFlipCompletedGen) {
+		fAsyncCoalesced++;
+	}
+	fFlipPendingGen++;
+	fAsyncSubmitted++;
+	fFlipIdleSyncNeeded = true;
+	IOLockWakeup(fFlipLock, &fFlipPendingGen, true);
+	IOLockUnlock(fFlipLock);
+}
+
+void
+IOMobileFramebuffer::pauseFlipWorker(void)
+{
+	if (!fFlipWorkerRunning || fFlipLock == NULL) {
+		return;
+	}
+	IOLockLock(fFlipLock);
+	fFlipPauseReq++;
+	IOLockWakeup(fFlipLock, &fFlipPendingGen, true);
+	while (!fFlipPaused) {
+		IOLockSleep(fFlipLock, &fFlipPaused, THREAD_UNINT);
+	}
+	IOLockUnlock(fFlipLock);
+}
+
+void
+IOMobileFramebuffer::resumeFlipWorker(void)
+{
+	if (!fFlipWorkerRunning || fFlipLock == NULL) {
+		return;
+	}
+	IOLockLock(fFlipLock);
+	if (fFlipPauseReq > 0) {
+		fFlipPauseReq--;
+	}
+	if (fFlipPauseReq == 0) {
+		IOLockWakeup(fFlipLock, &fFlipPauseReq, true);
+	}
+	IOLockUnlock(fFlipLock);
+}
+
+void
+IOMobileFramebuffer::flipWorkerMain(void * self, wait_result_t result __unused)
+{
+	((IOMobileFramebuffer *) self)->flipWorker();
+}
+
+static inline void
+copy_row_wc64(uint8_t * __restrict dst, const uint8_t * __restrict src, size_t nbytes)
+{
+	if ((((uintptr_t) dst | (uintptr_t) src) & 15u) != 0u) {
+		memcpy(dst, src, nbytes);
+		return;
+	}
+	size_t n64 = nbytes >> 6;
+	while (n64-- != 0u) {
+		uint64_t a, b, c, d, e, f, g, h;
+		__asm__ volatile (
+		    "ldp %0, %1, [%8, #0]\n\t"
+		    "ldp %2, %3, [%8, #16]\n\t"
+		    "ldp %4, %5, [%8, #32]\n\t"
+		    "ldp %6, %7, [%8, #48]\n\t"
+		    "stp %0, %1, [%9, #0]\n\t"
+		    "stp %2, %3, [%9, #16]\n\t"
+		    "stp %4, %5, [%9, #32]\n\t"
+		    "stp %6, %7, [%9, #48]\n\t"
+		    : "=&r"(a), "=&r"(b), "=&r"(c), "=&r"(d),
+		      "=&r"(e), "=&r"(f), "=&r"(g), "=&r"(h)
+		    : "r"(src), "r"(dst)
+		    : "memory");
+		src += 64;
+		dst += 64;
+	}
+	size_t rem = nbytes & 63u;
+	if (rem != 0u) {
+		memcpy(dst, src, rem);
+	}
+}
+
+void
+IOMobileFramebuffer::flipWorker(void)
+{
+	bool flipPinned = false;
+	for (;;) {
+		uint64_t targetGen = 0;
+		bool doIdleSync = false;
+
+		if (!flipPinned && processor_avail_count >= 5u && processor_array[3] != NULL) {
+			/* Keep TearGuard async WC streamer on Cortex-A78 (avoid 999 MHz A55 stalls). */
+			thread_bind(processor_array[3]);
+			flipPinned = true;
+		}
+
+		IOLockLock(fFlipLock);
+		for (;;) {
+			if (fFlipPauseReq != 0) {
+				fFlipPaused = true;
+				IOLockWakeup(fFlipLock, &fFlipPaused, false);
+				while (fFlipPauseReq != 0) {
+					IOLockSleep(fFlipLock, &fFlipPauseReq, THREAD_UNINT);
+				}
+				fFlipPaused = false;
+				continue;
+			}
+			if (fFlipPendingGen != fFlipCompletedGen) {
+				targetGen = fFlipPendingGen;
+				break;
+			}
+			if (fFlipIdleSyncNeeded) {
+				AbsoluteTime dl;
+				clock_interval_to_deadline(20, kMillisecondScale, &dl);
+				IOLockSleepDeadline(fFlipLock, &fFlipPendingGen, dl, THREAD_UNINT);
+				if (fFlipPauseReq != 0 || fFlipPendingGen != fFlipCompletedGen) {
+					continue;
+				}
+				if (fFlipIdleSyncNeeded) {
+					fFlipIdleSyncNeeded = false;
+					doIdleSync = true;
+					break;
+				}
+				continue;
+			}
+			IOLockSleep(fFlipLock, &fFlipPendingGen, THREAD_UNINT);
+		}
+		IOLockUnlock(fFlipLock);
+
+		if (doIdleSync) {
+			/* Screen became static: sync idle back buffer once so A==B (ab_full_diff==0) */
+			unsigned back = 0;
+			bool synced = false;
+			bool staged = false;
+			uint8_t * dstBase = NULL;
+			uint32_t panelW = 0, panelH = 0, rowBytes = 0;
+
+			IOLockLock(fLock);
+			if (fFlipLatchLocked) {
+				fFlipEarlyBlocked++;
+			} else if (fFlip && fTearGuard && fShadow != NULL && fShadowValid && fRowDirtyMask != NULL) {
+				back = fFront ^ 1u;
+				const uint8_t backBit = (uint8_t) (1u << back);
+				dstBase = fFlipVA[back] + fDrawOffset;
+				panelW = fPanelWidth;
+				panelH = fPanelHeight;
+				rowBytes = fRowBytes;
+				const size_t panelRowBytes = (size_t) panelW * 4;
+				if (fFlipStage != NULL && fFlipStageRows != NULL) {
+					uint32_t y = 0;
+					while (y < panelH) {
+						if ((fRowDirtyMask[y] & backBit) != 0) {
+							uint32_t r0 = y;
+							while (y < panelH && (fRowDirtyMask[y] & backBit) != 0) {
+								fFlipStageRows[y] = 1;
+								fRowDirtyMask[y] &= (uint8_t) ~backBit;
+								y++;
+							}
+							memcpy(fFlipStage + (size_t) r0 * panelW,
+							    fShadow + (size_t) r0 * panelW,
+							    (size_t) (y - r0) * panelRowBytes);
+							synced = true;
+						} else {
+							fFlipStageRows[y] = 0;
+							y++;
+						}
+					}
+					if (synced) {
+						fFlipLatchLocked = true;
+						staged = true;
+					}
+				} else {
+					for (uint32_t y = 0; y < panelH; y++) {
+						if ((fRowDirtyMask[y] & backBit) != 0) {
+							copy_row_wc64(dstBase + (size_t) y * rowBytes,
+							    (const uint8_t *) (fShadow + (size_t) y * panelW), panelRowBytes);
+							fRowDirtyMask[y] &= (uint8_t) ~backBit;
+							synced = true;
+						}
+					}
+					if (synced) {
+						__builtin_arm_dsb(0xf);
+					}
+				}
+			}
+			IOLockUnlock(fLock);
+			if (staged) {
+				const size_t panelRowBytes = (size_t) panelW * 4;
+				for (uint32_t y = 0; y < panelH; y++) {
+					if (fFlipStageRows[y] != 0) {
+						copy_row_wc64(dstBase + (size_t) y * rowBytes,
+						    (const uint8_t *) (fFlipStage + (size_t) y * panelW), panelRowBytes);
+					}
+				}
+				__builtin_arm_dsb(0xf);
+				IOLockLock(fLock);
+				fFlipLatchLocked = false;
+				IOLockUnlock(fLock);
+			}
+			if (synced) {
+				IOLockLock(fFlipLock);
+				fAsyncIdleSyncs++;
+				IOLockUnlock(fFlipLock);
+			}
+			continue;
+		}
+
+		/*
+		 * Active async flip pass (Wave 56 SOF-latch guarded, lock-free WC streaming):
+		 * 1) Under fLock, verify !fFlipLatchLocked, then fast cached->cached snapshot of dirty rows
+		 *    from fShadow -> fFlipStage (~0.4 ms) and immediately release fLock so presenter/show()
+		 *    can blend the next frame without stalling on 4.4 ms WC DRAM writes.
+		 * 2) Outside fLock, stream fFlipStage -> WC fFlipVA[back] + dsb sy ON THIS CORE, then
+		 *    wait for VFP+WAIT_SOF, write OVL4/6, and wait for VFP falling edge (SOF latch).
+		 */
+		unsigned back = 0;
+		bool canFlip = false;
+		bool staged = false;
+		uint32_t copied = 0;
+		bool frontClean = true;
+		uint32_t copyUs = 0;
+		uint8_t * dstBase = NULL;
+		uint32_t panelW = 0, panelH = 0, rowBytes = 0;
+		uint64_t ct0 = mach_absolute_time();
+
+		bool singleBufA = (hakios_tearguard_get_flip_mode() == 0u);
+		IOLockLock(fLock);
+		if (fFlipLatchLocked) {
+			fFlipEarlyBlocked++;
+		} else if (fFlip && fTearGuard && fShadow != NULL && fShadowValid && fRowDirtyMask != NULL) {
+			back = singleBufA ? 0u : (fFront ^ 1u);
+			const uint8_t backBit = (uint8_t) (1u << back);
+			const uint8_t frontBit = (uint8_t) (1u << fFront);
+			dstBase = fFlipVA[back] + fDrawOffset;
+			panelW = fPanelWidth;
+			panelH = fPanelHeight;
+			rowBytes = fRowBytes;
+			const size_t panelRowBytes = (size_t) panelW * 4;
+			ct0 = mach_absolute_time();
+			if (fFlipStage != NULL && fFlipStageRows != NULL) {
+				uint32_t y = 0;
+				while (y < panelH) {
+					uint8_t dm = fRowDirtyMask[y];
+					if ((dm & frontBit) != 0) {
+						frontClean = false;
+					}
+					if ((dm & backBit) != 0) {
+						uint32_t r0 = y;
+						while (y < panelH) {
+							uint8_t dm2 = fRowDirtyMask[y];
+							if ((dm2 & frontBit) != 0) {
+								frontClean = false;
+							}
+							if ((dm2 & backBit) == 0) {
+								break;
+							}
+							fFlipStageRows[y] = 1;
+							fRowDirtyMask[y] = (uint8_t) (dm2 & ~backBit);
+							y++;
+						}
+						uint32_t run = y - r0;
+						memcpy(fFlipStage + (size_t) r0 * panelW,
+						    fShadow + (size_t) r0 * panelW,
+						    (size_t) run * panelRowBytes);
+						copied += run;
+					} else {
+						fFlipStageRows[y] = 0;
+						y++;
+					}
+				}
+				canFlip = singleBufA ? (copied > 0 || fFront != 0u) : (copied > 0 || !frontClean);
+				if (canFlip) {
+					fFlipLatchLocked = true;
+					staged = (copied > 0);
+				}
+			} else {
+				for (uint32_t y = 0; y < panelH; y++) {
+					uint8_t dm = fRowDirtyMask[y];
+					if ((dm & frontBit) != 0) {
+						frontClean = false;
+					}
+					if ((dm & backBit) != 0) {
+						copy_row_wc64(dstBase + (size_t) y * rowBytes,
+						    (const uint8_t *) (fShadow + (size_t) y * panelW), panelRowBytes);
+						fRowDirtyMask[y] &= (uint8_t) ~backBit;
+						copied++;
+					}
+				}
+				if (copied > 0) {
+					__builtin_arm_dsb(0xf);
+					copyUs = (uint32_t) micros(mach_absolute_time() - ct0);
+				}
+				canFlip = singleBufA ? (copied > 0 || fFront != 0u) : (copied > 0 || !frontClean);
+				if (canFlip) {
+					fFlipLatchLocked = true;
+				}
+			}
+		}
+		bool needHwFlip = !singleBufA || (fFront != 0u);
+		IOLockUnlock(fLock);
+
+		if (!canFlip) {
+			IOLockLock(fFlipLock);
+			fFlipCompletedGen = targetGen;
+			IOLockWakeup(fFlipLock, &fFlipCompletedGen, false);
+			IOLockUnlock(fFlipLock);
+			continue;
+		}
+
+		if (staged) {
+			const size_t panelRowBytes = (size_t) panelW * 4;
+			for (uint32_t y = 0; y < panelH; y++) {
+				if (fFlipStageRows[y] != 0) {
+					copy_row_wc64(dstBase + (size_t) y * rowBytes,
+					    (const uint8_t *) (fFlipStage + (size_t) y * panelW), panelRowBytes);
+				}
+			}
+			__builtin_arm_dsb(0xf);
+			copyUs = (uint32_t) micros(mach_absolute_time() - ct0);
+		}
+
+		bool ok = needHwFlip ? hakios_tearguard_p3_flip((uint8_t) back, 35000u) : true;
+
+		IOLockLock(fLock);
+		fFlipLatchLocked = false;
+		if (ok) {
+			fFront = back;
+		} else {
+			markAllBuffersDirty();
+		}
+		IOLockLock(fFlipLock);
+		fFlipCompletedGen = targetGen;
+		if (ok) {
+			fAsyncDone++;
+			fAsyncCopyUsSum += copyUs;
+			if (copyUs > fAsyncCopyUsMax) {
+				fAsyncCopyUsMax = copyUs;
+			}
+		}
+		IOLockWakeup(fFlipLock, &fFlipCompletedGen, false);
+		IOLockUnlock(fFlipLock);
+		IOLockUnlock(fLock);
+	}
+}
+
+extern "C" void
+hakios_fb_async_stats(uint32_t * enabled, uint32_t * submitted, uint32_t * coalesced,
+    uint32_t * done, uint32_t * idle_syncs, uint32_t * copy_avg_us, uint32_t * copy_max_us)
+{
+	IOMobileFramebuffer * fb = os_atomic_load(&gPrimaryFB, acquire);
+	if (fb == NULL || fb->fFlipLock == NULL) {
+		if (enabled)     *enabled     = 0;
+		if (submitted)   *submitted   = 0;
+		if (coalesced)   *coalesced   = 0;
+		if (done)        *done        = 0;
+		if (idle_syncs)  *idle_syncs  = 0;
+		if (copy_avg_us) *copy_avg_us = 0;
+		if (copy_max_us) *copy_max_us = 0;
+		return;
+	}
+	IOLockLock(fb->fFlipLock);
+	uint32_t en = (uint32_t) fb->asyncTearGuard();
+	uint32_t sub = fb->fAsyncSubmitted;
+	uint32_t coal = fb->fAsyncCoalesced;
+	uint32_t dn = fb->fAsyncDone;
+	uint32_t idl = fb->fAsyncIdleSyncs;
+	uint32_t cavg = dn > 0 ? (uint32_t) (fb->fAsyncCopyUsSum / dn) : 0;
+	uint32_t cmax = fb->fAsyncCopyUsMax;
+	IOLockUnlock(fb->fFlipLock);
+	if (enabled)     *enabled     = en;
+	if (submitted)   *submitted   = sub;
+	if (coalesced)   *coalesced   = coal;
+	if (done)        *done        = dn;
+	if (idle_syncs)  *idle_syncs  = idl;
+	if (copy_avg_us) *copy_avg_us = cavg;
+	if (copy_max_us) *copy_max_us = cmax;
+}
+
+void
+IOMobileFramebuffer::syncBackFromShadow(unsigned back)
+{
+	if (!fFlip || fShadow == NULL || !fShadowValid || fRowDirtyMask == NULL) {
+		return;
+	}
+	const uint8_t backBit = (uint8_t) (1u << back);
+	uint8_t * dstBase = fFlipVA[back] + fDrawOffset;
+	const size_t panelRowBytes = (size_t) fPanelWidth * 4;
+	bool wroteAny = false;
+
+	for (uint32_t y = 0; y < fPanelHeight; y++) {
+		if ((fRowDirtyMask[y] & backBit) != 0) {
+			memcpy(dstBase + (size_t) y * fRowBytes, fShadow + (size_t) y * fPanelWidth, panelRowBytes);
+			fRowDirtyMask[y] &= (uint8_t) ~backBit;
+			wroteAny = true;
+		}
+	}
+	if (wroteAny) {
+		__builtin_arm_dsb(0xf);
+	}
+}
+
+bool
+IOMobileFramebuffer::tearguardBench(uint32_t frames, uint32_t * done_out, uint32_t * in_win_out,
+    uint32_t * wr_max_out, uint32_t * elapsed_us_out, uint32_t * ur_mask_out)
+{
+	if (frames == 0 || frames > 240u) {
+		return false;
+	}
+	pauseFlipWorker();
+	IOLockLock(fLock);
+	if (!fFlip && gFlipOn) {
+		flipStart();
+	}
+	if (!fFlip || !fTearGuard) {
+		IOLockUnlock(fLock);
+		resumeFlipWorker();
+		return false;
+	}
+	/* Ensure both A & B hold identical live screen contents before flipping */
+	if (fShadow != NULL && fShadowValid && fRowDirtyMask != NULL) {
+		syncBackFromShadow(fFront);
+		syncBackFromShadow(fFront ^ 1u);
+		if (fPrevDirtyRow != NULL) {
+			bzero(fPrevDirtyRow, fPanelHeight);
+		}
+	} else {
+		memcpy(fFlipVA[fFront ^ 1u], fFlipVA[fFront], (size_t) fRowBytes * fPanelHeight);
+	}
+	__builtin_arm_dsb(0xf);
+
+	uint32_t o4_pre = 0, o6_pre = 0, dsi_pre = 0;
+	uint32_t fl_pre = 0, iw_pre = 0, ow_pre = 0, to_pre = 0, wm_pre = 0;
+	hakios_tearguard_p3_snapshot_ovl(NULL, NULL, &o4_pre, &o6_pre, &dsi_pre);
+	hakios_tearguard_p3_get_counts(&fl_pre, &iw_pre, &ow_pre, &to_pre, &wm_pre);
+
+	uint64_t t0 = mach_absolute_time();
+	uint32_t done = 0;
+	for (uint32_t i = 0; i < frames; i++) {
+		unsigned back = fFront ^ 1u;
+		/* Perform a real WC DRAM back-buffer write of row 0 (preserving exact pixels, zero visual glitch) */
+		if (fShadow != NULL && fShadowValid) {
+			memcpy(fFlipVA[back] + fDrawOffset, fShadow, (size_t) fPanelWidth * 4);
+		} else {
+			volatile uint32_t * p = (volatile uint32_t *) fFlipVA[back];
+			p[0] = p[0];
+		}
+		unsigned before = fFront;
+		finishFlip();
+		if (fFront != before) {
+			done++;
+		}
+	}
+	uint64_t t1 = mach_absolute_time();
+
+	uint32_t o4_post = 0, o6_post = 0, dsi_post = 0;
+	uint32_t fl_post = 0, iw_post = 0, ow_post = 0, to_post = 0, wm_post = 0;
+	hakios_tearguard_p3_snapshot_ovl(NULL, NULL, &o4_post, &o6_post, &dsi_post);
+	hakios_tearguard_p3_get_counts(&fl_post, &iw_post, &ow_post, &to_post, &wm_post);
+	IOLockUnlock(fLock);
+	resumeFlipWorker();
+
+	uint32_t ur_mask = 0;
+	if (((o4_post  & ~o4_pre)  & 0x4u)    != 0u) ur_mask |= 1u;
+	if (((o6_post  & ~o6_pre)  & 0x4u)    != 0u) ur_mask |= 2u;
+	if (((dsi_post & ~dsi_pre) & 0x1000u) != 0u) ur_mask |= 4u;
+
+	if (done_out)       *done_out       = done;
+	if (in_win_out)     *in_win_out     = iw_post - iw_pre;
+	if (wr_max_out)     *wr_max_out     = wm_post;
+	if (elapsed_us_out) *elapsed_us_out = (uint32_t) micros(t1 - t0);
+	if (ur_mask_out)    *ur_mask_out    = ur_mask;
+	return done == frames;
+}
+
+extern "C" bool
+hakios_fb_tearguard_bench(uint32_t frames, uint32_t * done_out, uint32_t * in_win_out,
+    uint32_t * wr_max_out, uint32_t * elapsed_us_out, uint32_t * ur_mask_out)
+{
+	IOMobileFramebuffer * fb = os_atomic_load(&gPrimaryFB, acquire);
+	if (fb == NULL) {
+		return false;
+	}
+	return fb->tearguardBench(frames, done_out, in_win_out, wr_max_out, elapsed_us_out, ur_mask_out);
+}
+
+size_t
+IOMobileFramebuffer::abCheckFormat(char * buf, size_t sz)
+{
+	if (buf == NULL || sz == 0) {
+		return 0;
+	}
+	if (fFlipWorkerRunning && fFlipLock != NULL) {
+		IOLockLock(fFlipLock);
+		uint64_t waitGen = fFlipPendingGen;
+		AbsoluteTime dl;
+		clock_interval_to_deadline(50, kMillisecondScale, &dl);
+		while (fFlipCompletedGen < waitGen && fFlipPauseReq == 0) {
+			if (IOLockSleepDeadline(fFlipLock, &fFlipCompletedGen, dl, THREAD_UNINT) == THREAD_TIMED_OUT) {
+				break;
+			}
+		}
+		IOLockUnlock(fFlipLock);
+	}
+	pauseFlipWorker();
+	IOLockLock(fLock);
+	if (!fFlip || fFlipVA[0] == NULL || fFlipVA[1] == NULL || fPanelWidth == 0 || fPanelHeight == 0) {
+		unsigned fl = (unsigned) fFlip;
+		unsigned tg = (unsigned) fTearGuard;
+		IOLockUnlock(fLock);
+		resumeFlipWorker();
+		return (size_t) snprintf(buf, sz, "fb_ab_check: ok=0 active=0 flip=%u tg=%u", fl, tg);
+	}
+	const unsigned front = fFront & 1u;
+	const unsigned back = front ^ 1u;
+	const uint8_t frontBit = (uint8_t) (1u << front);
+	const uint8_t backBit = (uint8_t) (1u << back);
+	const uint8_t * baseA = fFlipVA[0] + fDrawOffset;
+	const uint8_t * baseB = fFlipVA[1] + fDrawOffset;
+	const uint8_t * baseFront = fFlipVA[front] + fDrawOffset;
+	const uint32_t w = fPanelWidth;
+	const uint32_t h = fPanelHeight;
+	const uint32_t statusH = h < 160u ? h : 160u;
+
+	uint32_t ab_status_diff = 0;
+	uint32_t ab_full_diff = 0;
+	uint32_t ab_untracked_diff = 0;
+	uint32_t front_sh_diff = 0;
+	uint32_t mask_a = 0, mask_b = 0, prev_d = 0;
+	int32_t first_diff_y = -1;
+
+	__builtin_arm_dsb(0xf);
+	for (uint32_t y = 0; y < h; y++) {
+		const uint32_t * rowA = (const uint32_t *) (baseA + (size_t) y * fRowBytes);
+		const uint32_t * rowB = (const uint32_t *) (baseB + (size_t) y * fRowBytes);
+		const uint8_t dm = (fRowDirtyMask != NULL) ? fRowDirtyMask[y] : 0u;
+		const uint8_t pd = (fPrevDirtyRow != NULL) ? fPrevDirtyRow[y] : 0u;
+		if ((dm & 0x01u) != 0u) mask_a++;
+		if ((dm & 0x02u) != 0u) mask_b++;
+		if (pd != 0u) prev_d++;
+
+		uint32_t rdiff = 0;
+		uint32_t x = 0;
+		for (; x + 1u < w; x += 2u) {
+			uint64_t va, vb;
+			__builtin_memcpy(&va, rowA + x, 8);
+			__builtin_memcpy(&vb, rowB + x, 8);
+			if (va != vb) {
+				if (rowA[x] != rowB[x]) rdiff++;
+				if (rowA[x + 1u] != rowB[x + 1u]) rdiff++;
+			}
+		}
+		if (x < w && rowA[x] != rowB[x]) rdiff++;
+		if (rdiff != 0u) {
+			if (first_diff_y < 0) first_diff_y = (int32_t) y;
+			ab_full_diff += rdiff;
+			if (y < statusH) ab_status_diff += rdiff;
+			if ((dm & (frontBit | backBit)) == 0u && pd == 0u) {
+				ab_untracked_diff += rdiff;
+			}
+		}
+
+		if (fShadow != NULL && fShadowValid && (dm & frontBit) == 0u) {
+			const uint32_t * rowF = (const uint32_t *) (baseFront + (size_t) y * fRowBytes);
+			const uint32_t * rowS = fShadow + (size_t) y * w;
+			uint32_t sx = 0;
+			for (; sx + 1u < w; sx += 2u) {
+				uint64_t vf, vs;
+				__builtin_memcpy(&vf, rowF + sx, 8);
+				__builtin_memcpy(&vs, rowS + sx, 8);
+				if (vf != vs) {
+					if (rowF[sx] != rowS[sx]) front_sh_diff++;
+					if (rowF[sx + 1u] != rowS[sx + 1u]) front_sh_diff++;
+				}
+			}
+			if (sx < w && rowF[sx] != rowS[sx]) front_sh_diff++;
+		}
+	}
+	uint32_t cnt = fDiagCount;
+	uint64_t psyncs = os_atomic_load(&fPrevDirtySyncs, relaxed);
+	uint64_t dw = os_atomic_load(&fDirtyWritten, relaxed);
+	uint64_t ds = os_atomic_load(&fDirtySkipped, relaxed);
+	uint64_t fs = os_atomic_load(&fSrcRowFastSkip, relaxed);
+	IOLockUnlock(fLock);
+	resumeFlipWorker();
+
+	int ok = (ab_untracked_diff == 0u && front_sh_diff == 0u) ? 1 : 0;
+	return (size_t) snprintf(buf, sz,
+	    "fb_ab_check: ok=%d active=1 front=%c cnt=%u ab_status_diff=%u ab_full_diff=%u "
+	    "ab_untracked_diff=%u front_sh_diff=%u first_y=%d dirty_rem(a=%u b=%u prev=%u) "
+	    "prev_syncs=%llu dirty=%llu/%llu src_skip=%llu",
+	    ok, front ? 'B' : 'A', cnt, ab_status_diff, ab_full_diff,
+	    ab_untracked_diff, front_sh_diff, first_diff_y,
+	    mask_a, mask_b, prev_d,
+	    (unsigned long long) psyncs,
+	    (unsigned long long) dw, (unsigned long long) (dw + ds),
+	    (unsigned long long) fs);
+}
+
+extern "C" size_t
+hakios_fb_ab_check_format(char * buf, size_t sz)
+{
+	IOMobileFramebuffer * fb = os_atomic_load(&gPrimaryFB, acquire);
+	if (buf == NULL || sz == 0) {
+		return 0;
+	}
+	if (fb == NULL) {
+		return (size_t) snprintf(buf, sz, "fb_ab_check: ok=0 err=no_primary_fb");
+	}
+	return fb->abCheckFormat(buf, sz);
 }
 
 /* The GPU diagnostic supplies a whole image starting at the panel's top left. */
@@ -911,18 +1749,41 @@ IOMobileFramebuffer::showAndFlip(const uint8_t * pixels, uint32_t width, uint32_
 		rows = (uint32_t) mappedRows;
 	}
 
+	pauseFlipWorker();
 	IOLockLock(fLock);
-	uint8_t * target = fFlip ? fFlipVA[fFront ^ 1] : (uint8_t *) vinfo.v_baseaddr;
+	const unsigned back = fFront ^ 1u;
+	const uint8_t frontBit = (uint8_t) (1u << fFront);
+	uint8_t * target = fFlip ? fFlipVA[back] : (uint8_t *) vinfo.v_baseaddr;
 
+	if (fFlip) {
+		if (fShadow != NULL && fShadowValid && fRowDirtyMask != NULL) {
+			syncBackFromShadow(back);
+		} else if (fFlipVA[0] != NULL && fFlipVA[1] != NULL) {
+			memcpy(fFlipVA[back], fFlipVA[fFront], (size_t) fRowBytes * fPanelHeight);
+		}
+	}
 	for (uint32_t y = 0; y < rows; y++) {
 		memcpy(target + (size_t) y * fRowBytes, pixels + (size_t) y * rowBytes, rowSize);
-		if (fShadow != NULL && !fFlip && fDrawOffset == 0 && y < fPanelHeight) {
+		if (fShadow != NULL && fDrawOffset == 0 && y < fPanelHeight) {
 			memcpy(fShadow + (size_t) y * fPanelWidth, pixels + (size_t) y * rowBytes, rowSize);
+		}
+		if (fFlip && y < fPanelHeight) {
+			if (fRowDirtyMask != NULL) {
+				fRowDirtyMask[y] |= frontBit;
+			}
+			if (fPrevDirtyRow != NULL) {
+				fPrevDirtyRow[y] = 1;
+			}
 		}
 	}
 	__builtin_arm_dsb(0xf);
 	if (fFlip) {
 		finishFlip();
+		if (fFlipLock != NULL) {
+			IOLockLock(fFlipLock);
+			fFlipIdleSyncNeeded = true;
+			IOLockUnlock(fFlipLock);
+		}
 	}
 	{
 		uint64_t holdAbs;
@@ -938,6 +1799,7 @@ IOMobileFramebuffer::showAndFlip(const uint8_t * pixels, uint32_t width, uint32_
 		shot_pixels(target, columns, rows, fRowBytes, 90, 0, 1);
 	}
 	IOLockUnlock(fLock);
+	resumeFlipWorker();
 }
 
 bool
@@ -958,6 +1820,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	fLock = IOLockAlloc();
 	fSwapLock = IOLockAlloc();
+	fFlipLock = IOLockAlloc();
 	if (kernel_thread_start(&IOMobileFramebuffer::presenterMain, this, &thread) != KERN_SUCCESS) {
 		IOLog("MiniIOMobileFramebuffer: no thread to put frames on the panel with\n");
 		return false;
@@ -1148,9 +2011,15 @@ IOMobileFramebuffer::start(IOService * provider)
 	fColumn = IONewZero(uint32_t, fPanelWidth);
 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
 	if (gDirty != 0 && fPanelWidth != 0 && fPanelHeight != 0 && (size_t) fPanelWidth * 4 <= fRowBytes) {
-		fShadow = IONew(uint32_t, (size_t) fPanelWidth * fPanelHeight);
+		fShadow = IONewZero(uint32_t, (size_t) fPanelWidth * fPanelHeight);
 		fRowTmp = IONew(uint32_t, fPanelWidth);
-		bool ok = fShadow != NULL && fRowTmp != NULL;
+		if (fFlip) {
+			fRowDirtyMask = IONewZero(uint8_t, fPanelHeight);
+			fPrevDirtyRow = IONewZero(uint8_t, fPanelHeight);
+			fCurrDirtyRow = IONewZero(uint8_t, fPanelHeight);
+		}
+		bool ok = fShadow != NULL && fRowTmp != NULL &&
+		    (!fFlip || (fRowDirtyMask != NULL && fPrevDirtyRow != NULL && fCurrDirtyRow != NULL));
 
 		for (unsigned i = 0; i + 1 < fThreads; i++) {
 			fHelperRowTmp[i] = IONew(uint32_t, fPanelWidth);
@@ -1173,8 +2042,21 @@ IOMobileFramebuffer::start(IOService * provider)
 			}
 			IOLog("MiniIOMobileFramebuffer: fb_dirty=%u: shadow alloc failed; falling back to direct writes\n", gDirty);
 		} else {
-			IOLog("MiniIOMobileFramebuffer: fb_dirty=%u: shadow %ux%u (%zu KB), threads=%u\n",
-			    gDirty, fPanelWidth, fPanelHeight, ((size_t) fPanelWidth * fPanelHeight * 4) >> 10, fThreads);
+			fFlipStage = IONew(uint32_t, (size_t) fPanelWidth * fPanelHeight);
+			fFlipStageRows = IONewZero(uint8_t, fPanelHeight);
+			if (fFlipStage == NULL || fFlipStageRows == NULL) {
+				if (fFlipStage != NULL) {
+					IODelete(fFlipStage, uint32_t, (size_t) fPanelWidth * fPanelHeight);
+					fFlipStage = NULL;
+				}
+				if (fFlipStageRows != NULL) {
+					IODelete(fFlipStageRows, uint8_t, fPanelHeight);
+					fFlipStageRows = NULL;
+				}
+			}
+			IOLog("MiniIOMobileFramebuffer: fb_dirty=%u: shadow %ux%u (%zu KB), stage=%u, threads=%u\n",
+			    gDirty, fPanelWidth, fPanelHeight, ((size_t) fPanelWidth * fPanelHeight * 4) >> 10,
+			    (unsigned) (fFlipStage != NULL), fThreads);
 			if (fWidth != 0 && fHeight != 0) {
 				fSrcShadow = IONew(uint32_t, (size_t) fWidth * fHeight);
 				fSrcRowDirty = IONewZero(uint8_t, fHeight);
@@ -1251,6 +2133,8 @@ hakios_fb_set_refresh_hz(uint32_t hz)
 		return;
 	}
 	os_atomic_store(&gRefreshHz, hz, relaxed);
+	/* Wave 59: re-arm the VSync PLL for the new nominal cadence (60/90/120/144 Hz). */
+	hakios_disp_vpll_live_set_hz(hz);
 	IOMobileFramebuffer * fb = os_atomic_load(&gPrimaryFB, acquire);
 	if (fb != NULL) {
 		fb->publishModes();
@@ -1370,8 +2254,18 @@ IOMobileFramebuffer::defaultSurface(void)
 static inline uint32_t
 blend(uint32_t a, uint32_t b, uint32_t w)
 {
-	uint32_t rb = ((a & 0xff00ff) * (256 - w) + (b & 0xff00ff) * w) >> 8 & 0xff00ff;
-	uint32_t ga = ((a >> 8 & 0xff00ff) * (256 - w) + (b >> 8 & 0xff00ff) * w) & 0xff00ff00;
+	uint32_t iw = 256u - w;
+	uint32_t rb = ((a & 0xff00ff) * iw + (b & 0xff00ff) * w) >> 8 & 0xff00ff;
+	uint32_t ga = ((a >> 8 & 0xff00ff) * iw + (b >> 8 & 0xff00ff) * w) & 0xff00ff00;
+
+	return rb | ga;
+}
+
+static inline uint32_t
+blend_iw(uint32_t a, uint32_t b, uint32_t w, uint32_t iw)
+{
+	uint32_t rb = ((a & 0xff00ff) * iw + (b & 0xff00ff) * w) >> 8 & 0xff00ff;
+	uint32_t ga = ((a >> 8 & 0xff00ff) * iw + (b >> 8 & 0xff00ff) * w) & 0xff00ff00;
 
 	return rb | ga;
 }
@@ -1462,7 +2356,7 @@ struct RowJob {
 	uint32_t        stride;
 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
 	int32_t         ry0, ry1;       /* the rows of the rectangle that are on the panel: all that is looked at, whatever its size */
-	bool            filter, unscaled, useSrcShadow;
+	bool            filter, unscaled, useSrcShadow, directShadow;
 };
 
 void
@@ -1473,10 +2367,19 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	int32_t sx = job->sx, sy = job->sy, sw = job->sw, sh = job->sh;
 	int32_t px0 = job->px0, py0 = job->py0, px1 = job->px1, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
 	bool filter = job->filter;
-	bool useShadow = fShadow != NULL && rowTmp != NULL && !fFlip && !fDiff && cx0 == 0 && cx1 == (int32_t) fPanelWidth;
+	bool useShadow = fShadow != NULL && rowTmp != NULL && !fDiff && cx0 == 0 && cx1 == (int32_t) fPanelWidth &&
+	    (!fFlip || (fRowDirtyMask != NULL && fPrevDirtyRow != NULL && fCurrDirtyRow != NULL));
+	const bool asyncMode = asyncTearGuard() && useShadow;
+	const bool directSh = asyncMode && job->directShadow;
+	const bool asyncPartial = asyncTearGuard() && !useShadow && fShadow != NULL && fRowDirtyMask != NULL && !fDiff;
+	const unsigned backIdx = fFront ^ 1u;
+	const uint8_t backBit = (uint8_t) (1u << backIdx);
+	const uint8_t frontBit = (uint8_t) (1u << fFront);
 	const size_t panelRowBytes = (size_t) fPanelWidth * 4;
 	int32_t srcCacheRow[2] = { -1, -1 };
 	bool srcCacheDirty[2] = { false, false };
+	uint32_t locDirtyRows = 0, locY0 = ~0u, locY1 = 0, locX0 = ~0u, locX1 = 0;
+	uint64_t locWritten = 0, locSkipped = 0, locSrcSkip = 0, locPrevSync = 0;
 
 	for (int32_t y = y0; y < y1; y++) {
 		const uint32_t * from;
@@ -1485,24 +2388,49 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 		if (y < 0 || (uint32_t) y >= fPanelHeight) {
 			continue;
 		}
-		to = (uint32_t *) (fBase + (size_t) y * fRowBytes);
+		const bool needBackSync = !asyncMode && useShadow && fFlip &&
+		    (fPrevDirtyRow[y] != 0 || (fRowDirtyMask[y] & backBit) != 0);
+		to = asyncPartial ? (fShadow + (size_t) y * fPanelWidth) : (uint32_t *) (fBase + (size_t) y * fRowBytes);
 		if (job->unscaled) {
 			const uint8_t * srcRow = pixels + (size_t) (sy + y - py0) * stride + (size_t) (sx + cx0 - px0) * 4;
 
 			if (useShadow) {
 				uint32_t * shadowRow = fShadow + (size_t) y * fPanelWidth;
 
-				if (fShadowValid && rows_equal_u64(srcRow, shadowRow, panelRowBytes)) {
-					os_atomic_inc(&fDirtySkipped, relaxed);
+				if (fShadowValid && !directSh && rows_equal_u64(srcRow, shadowRow, panelRowBytes)) {
+					if (needBackSync) {
+						memcpy(to, shadowRow, panelRowBytes);
+						fRowDirtyMask[y] &= (uint8_t) ~backBit;
+						locWritten++;
+						locPrevSync++;
+					} else {
+						locSkipped++;
+					}
 					continue;
 				}
 				memcpy(shadowRow, srcRow, panelRowBytes);
-				memcpy(to, srcRow, panelRowBytes);
-				os_atomic_inc(&fDirtyWritten, relaxed);
+				if (asyncMode) {
+					fRowDirtyMask[y] = 0x03u;
+				} else {
+					memcpy(to, srcRow, panelRowBytes);
+					if (fFlip) {
+						fCurrDirtyRow[y] = 1;
+						fRowDirtyMask[y] = frontBit;
+					}
+				}
+				locWritten++;
+				locDirtyRows++;
+				if ((uint32_t) y < locY0) locY0 = (uint32_t) y;
+				if ((uint32_t) y > locY1) locY1 = (uint32_t) y;
+				locX0 = 0;
+				locX1 = fPanelWidth - 1u;
 				continue;
 			}
 			/* not scaled at all */
 			memcpy(to + cx0, srcRow, (size_t) (cx1 - cx0) * 4);
+			if (asyncPartial) {
+				fRowDirtyMask[y] = 0x03u;
+			}
 			continue;
 		}
 		if (filter) {
@@ -1510,7 +2438,12 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			uint32_t row = (uint32_t) (at >> 8), weight = (uint32_t) (at & 255);
 			const uint32_t * upper = (const uint32_t *) (pixels + (size_t) (sy + row) * stride) + sx;
 
-			if (useShadow && job->useSrcShadow) {
+			/*
+			 * Top status-bar / clock band (y < 180) always blends directly from pixels and diffs
+			 * against fShadow rather than trusting fSrcShadow fast-skip, preventing concurrent
+			 * IOSurface mutation from poisoning fSrcShadow and leaving stale clock/status pixels.
+			 */
+			if (useShadow && job->useSrcShadow && y >= 180) {
 				const size_t srcRowBytes = (size_t) sw * 4;
 				int32_t uIdx = sy + (int32_t) row;
 				bool upChanged;
@@ -1543,8 +2476,15 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 					}
 				}
 				if (!upChanged && !loChanged) {
-					os_atomic_inc(&fDirtySkipped, relaxed);
-					os_atomic_inc(&fSrcRowFastSkip, relaxed);
+					if (needBackSync) {
+						memcpy(to, fShadow + (size_t) y * fPanelWidth, panelRowBytes);
+						fRowDirtyMask[y] &= (uint8_t) ~backBit;
+						locWritten++;
+						locPrevSync++;
+					} else {
+						locSkipped++;
+						locSrcSkip++;
+					}
 					continue;
 				}
 				if (upChanged) {
@@ -1560,13 +2500,27 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			} else {
 				const uint32_t * lower = (const uint32_t *) (pixels + (size_t) (sy + row + 1) * stride) + sx;
 				uint32_t first = fColumn[cx0], last = fColumn[cx1 - 1] + 1 < (uint32_t) sw ? fColumn[cx1 - 1] + 1 : fColumn[cx1 - 1];
+				const uint32_t iw = 256u - weight;
 
 				uint32_t * __restrict mixed = blendRow;
+				uint32_t c = first;
 
-				for (uint32_t c = first; c <= last; c++) {
-					uint32_t a = upper[c], b = lower[c];
-
-					mixed[c] = a == b ? a : blend(a, b, weight);           /* (most of a screen is the same as next to it) */
+				/* Pairwise fast-skip for flat spans + branchless exact blend_iw on gradients/text. */
+				for (; c + 1u <= last; c += 2u) {
+					uint64_t ua, ub;
+					__builtin_memcpy(&ua, upper + c, 8);
+					__builtin_memcpy(&ub, lower + c, 8);
+					if (ua == ub) {
+						__builtin_memcpy(mixed + c, &ua, 8);
+					} else {
+						uint32_t r0 = blend_iw((uint32_t) ua, (uint32_t) ub, weight, iw);
+						uint32_t r1 = blend_iw((uint32_t) (ua >> 32), (uint32_t) (ub >> 32), weight, iw);
+						uint64_t out2 = (uint64_t) r0 | ((uint64_t) r1 << 32);
+						__builtin_memcpy(mixed + c, &out2, 8);
+					}
+				}
+				if (c <= last) {
+					mixed[c] = blend_iw(upper[c], lower[c], weight, iw);
 				}
 				from = blendRow;
 			}
@@ -1576,15 +2530,61 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 		if (useShadow) {
 			uint32_t * shadowRow = fShadow + (size_t) y * fPanelWidth;
 
+			if (directSh) {
+				if (filter) {
+					const uint32_t * __restrict column = fColumn;
+					const uint16_t * __restrict weights = fColumnWeight;
+					uint32_t * __restrict out = shadowRow;
+					const uint32_t n = fPanelWidth;
+					const uint32_t nSafe = (n > 0u) ? (n - 1u) : 0u;
+					uint32_t i = 0u;
+
+					for (; i + 1u < nSafe; i += 2u) {
+						uint32_t c0 = column[i], w0 = weights[i];
+						uint32_t c1 = column[i + 1u], w1 = weights[i + 1u];
+						uint32_t p0 = blend_iw(from[c0], from[c0 + 1u], w0, 256u - w0);
+						uint32_t p1 = blend_iw(from[c1], from[c1 + 1u], w1, 256u - w1);
+						uint64_t out2 = (uint64_t) p0 | ((uint64_t) p1 << 32);
+						__builtin_memcpy(out + i, &out2, 8);
+					}
+					for (; i < n; i++) {
+						uint32_t c = column[i], w = weights[i], a = from[c];
+						out[i] = w == 0u ? a : blend_iw(a, from[c + 1u], w, 256u - w);
+					}
+				} else {
+					for (uint32_t x = 0; x < fPanelWidth; x++) {
+						shadowRow[x] = from[fColumn[x]];
+					}
+				}
+				fRowDirtyMask[y] = 0x03u;
+				locDirtyRows++;
+				if ((uint32_t) y < locY0) locY0 = (uint32_t) y;
+				if ((uint32_t) y > locY1) locY1 = (uint32_t) y;
+				locX0 = 0;
+				locX1 = fPanelWidth - 1u;
+				locWritten++;
+				continue;
+			}
+
 			if (filter) {
 				const uint32_t * __restrict column = fColumn;
 				const uint16_t * __restrict weights = fColumnWeight;
 				uint32_t * __restrict out = rowTmp;
+				const uint32_t n = fPanelWidth;
+				const uint32_t nSafe = (n > 0u) ? (n - 1u) : 0u;
+				uint32_t i = 0u;
 
-				for (uint32_t i = 0, n = fPanelWidth; i < n; i++) {
+				for (; i + 1u < nSafe; i += 2u) {
+					uint32_t c0 = column[i], w0 = weights[i];
+					uint32_t c1 = column[i + 1u], w1 = weights[i + 1u];
+					uint32_t p0 = blend_iw(from[c0], from[c0 + 1u], w0, 256u - w0);
+					uint32_t p1 = blend_iw(from[c1], from[c1 + 1u], w1, 256u - w1);
+					uint64_t out2 = (uint64_t) p0 | ((uint64_t) p1 << 32);
+					__builtin_memcpy(out + i, &out2, 8);
+				}
+				for (; i < n; i++) {
 					uint32_t c = column[i], w = weights[i], a = from[c];
-
-					out[i] = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
+					out[i] = w == 0u ? a : blend_iw(a, from[c + 1u], w, 256u - w);
 				}
 			} else {
 				for (uint32_t x = 0; x < fPanelWidth; x++) {
@@ -1616,30 +2616,52 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 					rx1 = x;
 				}
 				if (rx0 == fPanelWidth) {
-					os_atomic_inc(&fDirtySkipped, relaxed);
+					if (needBackSync) {
+						memcpy(to, shadowRow, panelRowBytes);
+						fRowDirtyMask[y] &= (uint8_t) ~backBit;
+						locWritten++;
+						locPrevSync++;
+					} else {
+						locSkipped++;
+					}
 					continue;
 				}
-				os_atomic_inc(&fSwapDirtyRows, relaxed);
-				uint32_t uy = (uint32_t) y;
-				uint32_t cur;
-				cur = os_atomic_load(&fSwapDirtyY0, relaxed);
-				while (uy < cur && !os_atomic_cmpxchg(&fSwapDirtyY0, cur, uy, relaxed)) cur = os_atomic_load(&fSwapDirtyY0, relaxed);
-				cur = os_atomic_load(&fSwapDirtyY1, relaxed);
-				while (uy > cur && !os_atomic_cmpxchg(&fSwapDirtyY1, cur, uy, relaxed)) cur = os_atomic_load(&fSwapDirtyY1, relaxed);
-				cur = os_atomic_load(&fSwapDirtyX0, relaxed);
-				while (rx0 < cur && !os_atomic_cmpxchg(&fSwapDirtyX0, cur, rx0, relaxed)) cur = os_atomic_load(&fSwapDirtyX0, relaxed);
-				cur = os_atomic_load(&fSwapDirtyX1, relaxed);
-				while (rx1 > cur && !os_atomic_cmpxchg(&fSwapDirtyX1, cur, rx1, relaxed)) cur = os_atomic_load(&fSwapDirtyX1, relaxed);
+				locDirtyRows++;
+				if ((uint32_t) y < locY0) locY0 = (uint32_t) y;
+				if ((uint32_t) y > locY1) locY1 = (uint32_t) y;
+				if (rx0 < locX0) locX0 = rx0;
+				if (rx1 > locX1) locX1 = rx1;
 				size_t b0 = ((size_t) rx0 * 4u) & ~(size_t) 63u;
 				size_t b1 = (((size_t) (rx1 + 1u) * 4u) + 63u) & ~(size_t) 63u;
 				if (b1 > panelRowBytes) b1 = panelRowBytes;
 				memcpy((uint8_t *) shadowRow + b0, (const uint8_t *) rowTmp + b0, b1 - b0);
-				memcpy((uint8_t *) to + b0, (const uint8_t *) rowTmp + b0, b1 - b0);
+				if (asyncMode) {
+					fRowDirtyMask[y] = 0x03u;
+				} else {
+					if (needBackSync) {
+						/* Back buffer also had stale pixels outside [b0..b1); sync full row */
+						memcpy(to, shadowRow, panelRowBytes);
+					} else {
+						memcpy((uint8_t *) to + b0, (const uint8_t *) rowTmp + b0, b1 - b0);
+					}
+					if (fFlip) {
+						fCurrDirtyRow[y] = 1;
+						fRowDirtyMask[y] = frontBit;
+					}
+				}
 			} else {
 				memcpy(shadowRow, rowTmp, panelRowBytes);
-				memcpy(to, rowTmp, panelRowBytes);
+				if (asyncMode) {
+					fRowDirtyMask[y] = 0x03u;
+				} else {
+					memcpy(to, rowTmp, panelRowBytes);
+					if (fFlip) {
+						fCurrDirtyRow[y] = 1;
+						fRowDirtyMask[y] = frontBit;
+					}
+				}
 			}
-			os_atomic_inc(&fDirtyWritten, relaxed);
+			locWritten++;
 			continue;
 		}
 		if (fDiff) {
@@ -1671,6 +2693,33 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 				to[x] = from[fColumn[x]];
 			}
 		}
+		if (asyncPartial) {
+			fRowDirtyMask[y] = 0x03u;
+		}
+	}
+	/* Merge per-thread dirty stats once instead of bouncing atomics per row */
+	if (locWritten != 0)  os_atomic_add(&fDirtyWritten, locWritten, relaxed);
+	if (locSkipped != 0)  os_atomic_add(&fDirtySkipped, locSkipped, relaxed);
+	if (locSrcSkip != 0)  os_atomic_add(&fSrcRowFastSkip, locSrcSkip, relaxed);
+	if (locPrevSync != 0) os_atomic_add(&fPrevDirtySyncs, locPrevSync, relaxed);
+	if (locDirtyRows != 0) {
+		os_atomic_add(&fSwapDirtyRows, locDirtyRows, relaxed);
+		uint32_t cur;
+		cur = os_atomic_load(&fSwapDirtyY0, relaxed);
+		while (locY0 < cur && !os_atomic_cmpxchg(&fSwapDirtyY0, cur, locY0, relaxed)) cur = os_atomic_load(&fSwapDirtyY0, relaxed);
+		cur = os_atomic_load(&fSwapDirtyY1, relaxed);
+		while (locY1 > cur && !os_atomic_cmpxchg(&fSwapDirtyY1, cur, locY1, relaxed)) cur = os_atomic_load(&fSwapDirtyY1, relaxed);
+		cur = os_atomic_load(&fSwapDirtyX0, relaxed);
+		while (locX0 < cur && !os_atomic_cmpxchg(&fSwapDirtyX0, cur, locX0, relaxed)) cur = os_atomic_load(&fSwapDirtyX0, relaxed);
+		cur = os_atomic_load(&fSwapDirtyX1, relaxed);
+		while (locX1 > cur && !os_atomic_cmpxchg(&fSwapDirtyX1, cur, locX1, relaxed)) cur = os_atomic_load(&fSwapDirtyX1, relaxed);
+	}
+	/*
+	 * Ensure any direct Write-Combining DRAM stores made on this core (including helperMain threads
+	 * on non-async paths) are drained to PoC before unlocking/signaling completion.
+	 */
+	if (!asyncMode && !asyncPartial) {
+		__builtin_arm_dsb(0xf);
 	}
 	/*
 	 * Parallel source-shadow update for strictly disjoint interior source rows [ownLo, ownHi).
@@ -1711,6 +2760,7 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 	IOMobileFramebuffer * fb = (IOMobileFramebuffer *) self;
 	unsigned index;
 	uint64_t done = 0;
+	bool pinned = false;
 
 	IOLockLock(fb->fHelperLock);
 	index = fb->fHelpersStarted++;
@@ -1720,6 +2770,10 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 		int32_t rows, y0, y1;
 		uint32_t * blend;
 
+		if (!pinned && index < 3u && processor_avail_count >= 5u && processor_array[1u + index] != NULL) {
+			thread_bind(processor_array[1u + index]);
+			pinned = true;
+		}
 		IOLockLock(fb->fHelperLock);
 		while (fb->fHelperGeneration == done) {
 			IOLockSleep(fb->fHelperLock, &fb->fHelperGeneration, THREAD_UNINT);
@@ -1727,10 +2781,21 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 		done = fb->fHelperGeneration;
 		job = fb->fHelperJob;
 		IOLockUnlock(fb->fHelperLock);
-		/* share index + 1 of fThreads (the presenter takes share 0) */
+		/*
+		 * Proportional split across MT6895's 4 Cortex-A78 cores when fThreads==4:
+		 *   presenter (cpu 4, A78@2850MHz): [0/5 .. 2/5) = 40%
+		 *   helper 0  (cpu 1, A78@1424MHz): [2/5 .. 3/5) = 20%
+		 *   helper 1  (cpu 2, A78@1424MHz): [3/5 .. 4/5) = 20%
+		 *   helper 2  (cpu 3, A78@1425MHz): [4/5 .. 5/5) = 20%
+		 */
 		rows = job->ry1 - job->ry0;
-		y0 = job->ry0 + (int32_t) ((int64_t) rows * (index + 1) / fb->fThreads);
-		y1 = job->ry0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
+		if (fb->fThreads == 4u && index < 3u && os_atomic_load(&gFbEvenSplit, relaxed) == 0u) {
+			y0 = job->ry0 + (int32_t) ((int64_t) rows * (index + 2u) / 5);
+			y1 = job->ry0 + (int32_t) ((int64_t) rows * (index + 3u) / 5);
+		} else {
+			y0 = job->ry0 + (int32_t) ((int64_t) rows * (index + 1) / fb->fThreads);
+			y1 = job->ry0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
+		}
 		blend = fb->fHelperBlend[index];
 		fb->drawRows(job, y0, y1, blend, fb->fHelperRowTmp[index]);
 		IOLockLock(fb->fHelperLock);
@@ -1861,28 +2926,52 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.filter = filter;
 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && cx1 > cx0;     /* (cut at the sides: fbfit=3) */
 	bool fullSrcMatch = (fShadow != NULL && fSrcShadow != NULL && fSrcRowDirty != NULL &&
-	    !fFlip && !fDiff && filter && !job.unscaled &&
+	    (!fFlip || (fRowDirtyMask != NULL && fPrevDirtyRow != NULL && fCurrDirtyRow != NULL)) &&
+	    !fDiff && filter && !job.unscaled &&
 	    sx == 0 && sy == 0 && sw == (int32_t) fSrcShadowW && sh == (int32_t) fSrcShadowH &&
 	    cx0 == 0 && cx1 == (int32_t) fPanelWidth && job.ry0 == 0 && job.ry1 == (int32_t) fPanelHeight);
-	job.useSrcShadow = fullSrcMatch && fShadowValid && fSrcShadowValid;
+	bool fullPanelShadow = (fShadow != NULL &&
+	    (!fFlip || (fRowDirtyMask != NULL && fPrevDirtyRow != NULL && fCurrDirtyRow != NULL)) &&
+	    !fDiff && cx0 == 0 && cx1 == (int32_t) fPanelWidth &&
+	    job.ry0 == 0 && job.ry1 == (int32_t) fPanelHeight);
+	job.directShadow = asyncTearGuard() && fullPanelShadow && fShadowValid &&
+	    fFullMotionStreak >= 2u && (fFullMotionStreak & 7u) != 0u;
+	job.useSrcShadow = fullSrcMatch && fShadowValid && fSrcShadowValid &&
+	    !job.directShadow && fFullMotionStreak == 0u;
 	if (job.useSrcShadow) {
 		bzero(fSrcRowDirty, fSrcShadowH);
 	}
-	if (fShadow != NULL && (cx0 != 0 || cx1 != (int32_t) fPanelWidth)) {
+	if (fFlip && fCurrDirtyRow != NULL && fPanelHeight != 0) {
+		bzero(fCurrDirtyRow, fPanelHeight);
+	}
+	if (fShadow != NULL && !asyncTearGuard() && (cx0 != 0 || cx1 != (int32_t) fPanelWidth)) {
+		if (fFlip && fShadowValid && fRowDirtyMask != NULL) {
+			syncBackFromShadow(fFront ^ 1u);
+		}
 		fShadowValid = false;
-		fSrcShadowValid = false;
+		markAllBuffersDirty();
 	}
 	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
 		drawRows(&job, job.ry0, job.ry1, fBlendRow, fRowTmp);
-		if (fShadow != NULL && !fFlip && !fDiff && cx0 == 0 && cx1 == (int32_t) fPanelWidth &&
-		    job.ry0 == 0 && job.ry1 == (int32_t) fPanelHeight) {
+		if (fullPanelShadow) {
+			fShadowValid = true;
+			if (fFlip && !asyncTearGuard()) {
+				uint8_t * tmp = fPrevDirtyRow;
+				fPrevDirtyRow = fCurrDirtyRow;
+				fCurrDirtyRow = tmp;
+			}
+		} else if (fFlip && !asyncTearGuard()) {
+			fShadowValid = false;
+			markAllBuffersDirty();
+		} else if (asyncTearGuard()) {
 			fShadowValid = true;
 		}
-		if (fullSrcMatch) {
+		if (fullSrcMatch && !job.directShadow && (job.useSrcShadow || fFullMotionStreak == 0u)) {
 			const size_t srcRowBytes = (size_t) fSrcShadowW * 4;
 			if (job.useSrcShadow) {
+				uint32_t topSync = fSrcShadowH < 180u ? fSrcShadowH : 180u;
 				for (uint32_t r = 0; r < fSrcShadowH; r++) {
-					if (fSrcRowDirty[r] != 0) {
+					if (r < topSync || fSrcRowDirty[r] != 0) {
 						memcpy(fSrcShadow + (size_t) r * fSrcShadowW,
 						    job.pixels + (size_t) r * job.stride, srcRowBytes);
 					}
@@ -1906,21 +2995,34 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	fHelperGeneration++;
 	IOLockWakeup(fHelperLock, &fHelperGeneration, false);
 	IOLockUnlock(fHelperLock);
-	drawRows(&job, job.ry0, job.ry0 + (int32_t) ((int64_t) (job.ry1 - job.ry0) / fThreads), fBlendRow, fRowTmp);
+	int32_t firstEnd = (fThreads == 4u && os_atomic_load(&gFbEvenSplit, relaxed) == 0u)
+	    ? (job.ry0 + (int32_t) ((int64_t) (job.ry1 - job.ry0) * 2 / 5))
+	    : (job.ry0 + (int32_t) ((int64_t) (job.ry1 - job.ry0) / fThreads));
+	drawRows(&job, job.ry0, firstEnd, fBlendRow, fRowTmp);
 	IOLockLock(fHelperLock);
 	while (fHelpersBusy != 0) {
 		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
 	}
 	IOLockUnlock(fHelperLock);
-	if (fShadow != NULL && !fFlip && !fDiff && cx0 == 0 && cx1 == (int32_t) fPanelWidth &&
-	    job.ry0 == 0 && job.ry1 == (int32_t) fPanelHeight) {
+	if (fullPanelShadow) {
+		fShadowValid = true;
+		if (fFlip && !asyncTearGuard()) {
+			uint8_t * tmp = fPrevDirtyRow;
+			fPrevDirtyRow = fCurrDirtyRow;
+			fCurrDirtyRow = tmp;
+		}
+	} else if (fFlip && !asyncTearGuard()) {
+		fShadowValid = false;
+		markAllBuffersDirty();
+	} else if (asyncTearGuard()) {
 		fShadowValid = true;
 	}
-	if (fullSrcMatch) {
+	if (fullSrcMatch && !job.directShadow && (job.useSrcShadow || fFullMotionStreak == 0u)) {
 		const size_t srcRowBytes = (size_t) fSrcShadowW * 4;
 		if (job.useSrcShadow) {
+			uint32_t topSync = fSrcShadowH < 180u ? fSrcShadowH : 180u;
 			for (uint32_t r = 0; r < fSrcShadowH; r++) {
-				if (fSrcRowDirty[r] != 0) {
+				if (r < topSync || fSrcRowDirty[r] != 0) {
 					memcpy(fSrcShadow + (size_t) r * fSrcShadowW,
 					    job.pixels + (size_t) r * job.stride, srcRowBytes);
 				}
@@ -2149,6 +3251,8 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz() * 5 / 4, &period);
 	nanoseconds_to_absolutetime(FRAME_PAUSE * NSEC_PER_MSEC, &pause);
 	clock_interval_to_deadline(SWAP_HELD_MS, kMillisecondScale, &deadline);
+	/* Wave 59: record each swap's arrival as the ws_frame mark (RO telemetry / zero-grace handshake). */
+	hakios_disp_vpll_live_mark_ws_frame((uint64_t) micros(now));
 	if (gTouchLat) {
 		hakios_tl("tl: s %u at %llu\n", swapWord(swap, SWAP_ID), micros(now));
 	}
@@ -2229,6 +3333,34 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 }
 
 void
+IOMobileFramebuffer::waitSwapSlot(uint32_t type, uint32_t swapId)
+{
+	IOLockLock(fSwapLock);
+	fAuditLastSwWaitType = type;
+	fAuditLastSwWaitId = swapId;
+	/*
+	 * backboardd uses a 2-surface display swap chain (sid=1, sid=2). When
+	 * fSwapsWaiting >= 2, both surfaces are held by the display queue (slot 0
+	 * currently in show(), slot 1 queued). Block SwapWait until show() finishes
+	 * and drops fSwapsWaiting < 2 so Mali cannot overwrite the surface show()
+	 * is reading, while preserving full 2-buffer pipelining when fSwapsWaiting <= 1.
+	 */
+	if (fSwapsWaiting >= 2u) {
+		fAuditSwapWaitBlk++;
+		AbsoluteTime dl;
+		clock_interval_to_deadline(150, kMillisecondScale, &dl);
+		while (fSwapsWaiting >= 2u) {
+			if (IOLockSleepDeadline(fSwapLock, &fSwapsWaiting, dl, THREAD_UNINT) == THREAD_TIMED_OUT &&
+			    fSwapsWaiting >= 2u) {
+				fAuditSwapWaitTo++;
+				break;
+			}
+		}
+	}
+	IOLockUnlock(fSwapLock);
+}
+
+void
 IOMobileFramebuffer::presenterMain(void * self, wait_result_t result __unused)
 {
 	((IOMobileFramebuffer *) self)->presenter();
@@ -2240,8 +3372,13 @@ IOMobileFramebuffer::presenter(void)
 	static uint8_t swap[SWAP_SIZE];         /* (one thread) */
 	MiniIOSurface * surfaces[SWAP_LAYERS];
 	struct minisurf_mali_snap snaps[SWAP_LAYERS];
+	bool pinned = false;
 
 	for (;;) {
+		if (!pinned && processor_avail_count >= 5u && processor_array[4] != NULL) {
+			thread_bind(processor_array[4]);
+			pinned = true;
+		}
 		IOLockLock(fSwapLock);
 		while (fSwapsWaiting == 0) {
 			IOLockSleep(fSwapLock, fSwap, THREAD_UNINT);
@@ -2276,6 +3413,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, struc
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), nanos, ready, shown, drawn;
 	uint32_t layers = 0;
+	uint32_t layer0SnapCnt = snaps ? snaps[0].count : 0u;
 	MiniIOSurface * recorded = NULL;
 	bool report;
 
@@ -2301,10 +3439,16 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, struc
 	uint64_t gpuWaitAbs = mach_absolute_time() - began;
 	fStatWaiting += gpuWaitAbs;
 	began = ready = mach_absolute_time();
-	if (gOnTheBeat) {
+	if (gOnTheBeat && !fTearGuard) {
 		uint64_t period, aim, next;
+		uint32_t pll_us = hakios_disp_vpll_live_period_us();
 
-		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+		if (pll_us >= 1000u && pll_us <= 20000u) {
+			/* Wave 59: follow the panel's exact VFP cadence learned by the VSync PLL */
+			nanoseconds_to_absolutetime((uint64_t) pll_us * 1000ull, &period);
+		} else {
+			nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+		}
 		aim = period * 3 / 8;
 		next = fReady;
 		fReady = began;
@@ -2355,6 +3499,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, struc
 		 */
 		dispDump();
 	}
+	if (gFlipOn && !fFlip && !fFlipLateTried) {
+		fFlipLateTried = true;
+		flipStart();
+		if (fFlip) {
+			setProperty("HakiosFramebufferFlipActive", kOSBooleanTrue);
+		}
+	}
 	if (fFlip) {
 		fBase = fFlipVA[fFront ^ 1] + fDrawOffset;
 	}
@@ -2368,8 +3519,16 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, struc
 		fDirectNeedsRestore = false;
 		fDirectHoldUntil = 0;
 		fDirectW = fDirectH = 0;
-		fSrcShadowValid = false;
+		fShadowValid = false;
+		markAllBuffersDirty();
 	}
+	bool drewAny = false;
+	/* Pre-drawLayer read-only forensic snapshot on raw upstream IOSurface s->pixels() */
+	uint32_t audSrcTlHash = 2166136261u, audSrcTrHash = 2166136261u;
+	uint16_t audSrcClkHi = 0, audSrcGhostHi = 0, audSrcGhostMax = 0;
+	uint16_t audTopDx0 = 0, audTopDy0 = 0, audTopDx1 = 0, audTopDy1 = 0;
+	uint32_t audSrcBpr = 0, audSrcSeed = 0;
+	bool audHasSrc = false;
 	for (unsigned layer = 0; !directHolding && layer < SWAP_LAYERS; layer++) {
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 		uint32_t enabled = swapWord(swap, SWAP_ENABLED(layer));
@@ -2378,11 +3537,19 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, struc
 		if (sid == 0) {
 			/* the bottom layer taken away: nothing is shown, the screen is black */
 			if (layer == 0 && (set & 1) && fGraphics) {
-				fShadowValid = false;
-				fSrcShadowValid = false;
-				for (uint32_t y = 0; y < fPanelHeight; y++) {
-					bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
+				if (asyncTearGuard()) {
+					bzero(fShadow, (size_t) fPanelWidth * fPanelHeight * 4);
+					fShadowValid = true;
+					markAllBuffersDirty();
+				} else {
+					fShadowValid = false;
+					markAllBuffersDirty();
+					for (uint32_t y = 0; y < fPanelHeight; y++) {
+						bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
+					}
+					__builtin_arm_dsb(0xf);
 				}
+				drewAny = true;
 			}
 			continue;
 		}
@@ -2435,14 +3602,160 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, struc
 				}
 				fBadRectSwaps++;
 			}
+			if (layer == 0 && s->pixels() != NULL && s->info.width >= 1080 && s->info.height >= 180 &&
+			    surfaceHolds(s, 180u, 1080u)) {
+				const uint8_t * sp = s->pixels();
+				const uint32_t sbpr = s->info.bytesPerRow;
+				/* boot-1348 exact F2051 shifted-clock detector in raw upstream IOSurface */
+				{
+					uint32_t ow = 0u, swp = 0u;
+					for (uint32_t sy_c = 44u; sy_c < 94u; sy_c += 2u) {
+						const uint32_t * rr0 = (const uint32_t *) (sp + (size_t) sy_c * sbpr);
+						for (uint32_t sx_c = 70u; sx_c < 210u; sx_c += 2u) {
+							uint32_t px = rr0[sx_c];
+							if (((px >> 16) & 0xffu) + ((px >> 8) & 0xffu) + (px & 0xffu) > 450u) ow++;
+						}
+					}
+					for (uint32_t sy_c = 76u; sy_c < 116u; sy_c += 2u) {
+						const uint32_t * rr0 = (const uint32_t *) (sp + (size_t) sy_c * sbpr);
+						for (uint32_t sx_c = 290u; sx_c < 440u; sx_c += 2u) {
+							uint32_t px = rr0[sx_c];
+							if (((px >> 16) & 0xffu) + ((px >> 8) & 0xffu) + (px & 0xffu) > 450u) swp++;
+						}
+					}
+					gShiftFramesChecked++;
+					if (swp >= 8u) {
+						gShiftHits++;
+						if (ow < 80u) gShiftDropHits++;
+						if (swp > gShiftMaxWhite) {
+							gShiftMaxWhite = swp;
+							gShiftBestSwapId = swapWord(swap, SWAP_ID);
+							gShiftBestSid = sid;
+							gShiftBestOrigW = ow;
+							gShiftBestShiftW = swp;
+							gShiftAsciiValid = true;
+							static const char kRampS[11] = " .:-=+*#%@";
+							for (uint32_t gy = 0u; gy < 20u; gy++) {
+								uint32_t sy0 = 20u + gy * 8u;
+								const uint32_t * sr0 = (const uint32_t *) (sp + (size_t) sy0 * sbpr);
+								for (uint32_t gx = 0u; gx < 48u; gx++) {
+									uint32_t p = sr0[gx * 10u];
+									uint32_t l = (((p >> 16) & 0xffu) + ((p >> 8) & 0xffu) + (p & 0xffu)) / 3u;
+									uint32_t idx = (l * 9u) / 255u;
+									gShiftAsciiSrc[gy][gx] = kRampS[idx > 9u ? 9u : idx];
+								}
+								gShiftAsciiSrc[gy][48] = '\0';
+							}
+						}
+					}
+				}
+				const uint32_t * refR = (const uint32_t *) (sp + (size_t) 20u * sbpr);
+				uint32_t rp = refR[500];
+				int rr = (int) ((rp >> 16) & 0xff), rg = (int) ((rp >> 8) & 0xff), rb = (int) (rp & 0xff);
+				uint32_t gMax = 0, gHi = 0, cHi = 0;
+				uint32_t dx0 = 65535u, dy0 = 65535u, dx1 = 0u, dy1 = 0u;
+				const bool canCmpPrev = (fSrcShadow != NULL && fSrcShadowValid &&
+				    fSrcShadowW == s->info.width && fSrcShadowH >= 180u);
+
+				for (uint32_t y = 30; y < 150; y += 2) {
+					const uint32_t * r = (const uint32_t *) (sp + (size_t) y * sbpr);
+					for (uint32_t x = 0; x < 540; x += 4) {
+						audSrcTlHash = (audSrcTlHash ^ r[x]) * 16777619u;
+					}
+					for (uint32_t x = 540; x < 1080; x += 4) {
+						audSrcTrHash = (audSrcTrHash ^ r[x]) * 16777619u;
+					}
+					if (canCmpPrev) {
+						const uint32_t * pr = fSrcShadow + (size_t) y * fSrcShadowW;
+						for (uint32_t x = 0; x < 1080; x += 4) {
+							if (r[x] != pr[x]) {
+								if (x < dx0) dx0 = x;
+								if (x > dx1) dx1 = x;
+								if (y < dy0) dy0 = y;
+								if (y > dy1) dy1 = y;
+							}
+						}
+					}
+					if (y >= 45 && y < 95) {
+						for (uint32_t x = 70; x < 210; x += 2) {
+							uint32_t p = r[x];
+							if (((p >> 16) & 0xff) + ((p >> 8) & 0xff) + (p & 0xff) > 120) cHi++;
+						}
+					}
+					if (y >= 70 && y < 130) {
+						for (uint32_t x = 240; x < 440; x += 2) {
+							uint32_t p = r[x];
+							int dr = (int) ((p >> 16) & 0xff) - rr;
+							int dg = (int) ((p >> 8) & 0xff) - rg;
+							int db = (int) (p & 0xff) - rb;
+							if (dr < 0) dr = -dr;
+							if (dg < 0) dg = -dg;
+							if (db < 0) db = -db;
+							uint32_t d = (uint32_t) (dr + dg + db);
+							if (d > gMax) gMax = d;
+							if (d > 45) gHi++;
+						}
+					}
+				}
+				audSrcClkHi = (uint16_t) (cHi > 65535u ? 65535u : cHi);
+				audSrcGhostHi = (uint16_t) (gHi > 65535u ? 65535u : gHi);
+				audSrcGhostMax = (uint16_t) (gMax > 65535u ? 65535u : gMax);
+				if (dx0 <= dx1 && dy0 <= dy1) {
+					audTopDx0 = (uint16_t) dx0;
+					audTopDy0 = (uint16_t) dy0;
+					audTopDx1 = (uint16_t) dx1;
+					audTopDy1 = (uint16_t) dy1;
+				}
+				audSrcBpr = sbpr;
+				audSrcSeed = s->kbase != NULL ? s->shared()->seed : 0u;
+				audHasSrc = true;
+			}
+			uint64_t preFenceVer = (layer == 0) ? s->maliFenceVersion : 0ull;
+			if (layer == 0) {
+				os_atomic_inc(&s->fbReading, acq_rel);
+			}
 			drawLayer(s, src, dst);
+			if (layer == 0) {
+				os_atomic_dec(&s->fbReading, acq_rel);
+				if (s->maliFenceVersion != preFenceVer) {
+					fAuditFenceRace++;
+				}
+				if (audHasSrc && s->pixels() != NULL && s->info.width >= 1080 && s->info.height >= 180 &&
+				    surfaceHolds(s, 180u, 1080u)) {
+					const uint8_t * sp = s->pixels();
+					const uint32_t sbpr = s->info.bytesPerRow;
+					uint32_t postTl = 2166136261u, postTr = 2166136261u;
+					for (uint32_t y = 30; y < 150; y += 2) {
+						const uint32_t * r = (const uint32_t *) (sp + (size_t) y * sbpr);
+						for (uint32_t x = 0; x < 540; x += 4) postTl = (postTl ^ r[x]) * 16777619u;
+						for (uint32_t x = 540; x < 1080; x += 4) postTr = (postTr ^ r[x]) * 16777619u;
+					}
+					if (postTl != audSrcTlHash || postTr != audSrcTrHash) {
+						fAuditMidDrawMut++;
+					}
+				}
+				uint32_t drowNow = os_atomic_load(&fSwapDirtyRows, relaxed);
+				if (drowNow > fPanelHeight / 2u) {
+					fFullMotionStreak++;
+				} else {
+					fFullMotionStreak = 0u;
+				}
+			}
+			drewAny = true;
 			if (layer == 0) {
 				recorded = s;   /* (recorded once the frame is in the panel's memory: see below) */
 			}
 		}
 	}
-	if (fFlip) {
-		finishFlip();
+	if (fFlip && !directHolding && drewAny) {
+		if (asyncTearGuard()) {
+			submitAsyncFlip();
+		} else {
+			if (fShadow != NULL && fShadowValid && fRowDirtyMask != NULL) {
+				syncBackFromShadow(fFront ^ 1u);
+			}
+			finishFlip();
+		}
 	}
 	drawn = mach_absolute_time();
 	{
@@ -2479,6 +3792,234 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, struc
 		e.tlHash = tlh;
 		e.trHash = trh;
 		fDiagCount++;
+
+		/* Post-drawLayer top-left forensic audit: compare raw IOSurface vs fShadow vs fSrcShadow */
+		if (audHasSrc) {
+			uint16_t shClkHi = 0, shGhostHi = 0, shGhostMax = 0;
+			if (fShadow != NULL && fShadowValid && fPanelWidth >= 540 && fPanelHeight >= 160) {
+				const uint32_t * refS = fShadow + (size_t) 20u * fPanelWidth;
+				uint32_t rp = refS[500];
+				int rr = (int) ((rp >> 16) & 0xff), rg = (int) ((rp >> 8) & 0xff), rb = (int) (rp & 0xff);
+				uint32_t gMax = 0, gHi = 0, cHi = 0;
+				for (uint32_t y = 45; y < 130; y += 2) {
+					const uint32_t * r = fShadow + (size_t) y * fPanelWidth;
+					if (y < 95) {
+						for (uint32_t x = 70; x < 210; x += 2) {
+							uint32_t p = r[x];
+							if (((p >> 16) & 0xff) + ((p >> 8) & 0xff) + (p & 0xff) > 120) cHi++;
+						}
+					}
+					if (y >= 70) {
+						for (uint32_t x = 240; x < 440; x += 2) {
+							uint32_t p = r[x];
+							int dr = (int) ((p >> 16) & 0xff) - rr;
+							int dg = (int) ((p >> 8) & 0xff) - rg;
+							int db = (int) (p & 0xff) - rb;
+							if (dr < 0) dr = -dr;
+							if (dg < 0) dg = -dg;
+							if (db < 0) db = -db;
+							uint32_t d = (uint32_t) (dr + dg + db);
+							if (d > gMax) gMax = d;
+							if (d > 45) gHi++;
+						}
+					}
+				}
+				shClkHi = (uint16_t) (cHi > 65535u ? 65535u : cHi);
+				shGhostHi = (uint16_t) (gHi > 65535u ? 65535u : gHi);
+				shGhostMax = (uint16_t) (gMax > 65535u ? 65535u : gMax);
+			}
+			if (recorded != NULL && fSrcShadow != NULL && fSrcShadowValid &&
+			    recorded->pixels() != NULL && fSrcShadowW == recorded->info.width && fSrcShadowH >= 160u) {
+				bool mm = false;
+				const size_t rb = (size_t) fSrcShadowW * 4u;
+				for (uint32_t r = 0; r < 160u; r += 4u) {
+					if (!rows_equal_u64(recorded->pixels() + (size_t) r * recorded->info.bytesPerRow,
+					    fSrcShadow + (size_t) r * fSrcShadowW, rb)) {
+						mm = true;
+						break;
+					}
+				}
+				if (mm) {
+					fAuditSrcShMismatch++;
+					fSrcShadowValid = false;
+					if (fRowDirtyMask != NULL) {
+						uint32_t healRows = fPanelHeight < 180u ? fPanelHeight : 180u;
+						memset(fRowDirtyMask, 0x03, healRows);
+					}
+				}
+			}
+			bool srcChanged = (fAuditCount > 0 && audSrcTlHash != fAuditLastSrcTL[1]);
+			bool shChanged  = (fAuditCount > 0 && tlh != fAuditLastShTL[1]);
+			bool srcTrChg   = (fAuditCount > 0 && audSrcTrHash != fAuditLastSrcTR[1]);
+			bool hitTlPP = false;
+			if (fAuditCount >= 2 && audSrcTlHash == fAuditLastSrcTL[0] && audSrcTlHash != fAuditLastSrcTL[1]) {
+				fAuditSrcTlPP++;
+				hitTlPP = true;
+			}
+			if (fAuditCount >= 2 && tlh == fAuditLastShTL[0] && tlh != fAuditLastShTL[1]) {
+				fAuditShTlPP++;
+				hitTlPP = true;
+			}
+			if (fAuditCount >= 2 && audSrcTrHash == fAuditLastSrcTR[0] && audSrcTrHash != fAuditLastSrcTR[1]) {
+				fAuditSrcTrPP++;
+			}
+			if (fAuditCount >= 2 && trh == fAuditLastShTR[0] && trh != fAuditLastShTR[1]) {
+				fAuditShTrPP++;
+			}
+			fAuditLastSrcTL[0] = fAuditLastSrcTL[1];
+			fAuditLastSrcTL[1] = audSrcTlHash;
+			fAuditLastShTL[0]  = fAuditLastShTL[1];
+			fAuditLastShTL[1]  = tlh;
+			fAuditLastSrcTR[0] = fAuditLastSrcTR[1];
+			fAuditLastSrcTR[1] = audSrcTrHash;
+			fAuditLastShTR[0]  = fAuditLastShTR[1];
+			fAuditLastShTR[1]  = trh;
+			if ((layers & ~1u) != 0u) fAuditMultiLayer++;
+			if (layer0SnapCnt == 0u) {
+				fAuditSnap0++;
+				if (e.sid < 4u && fLastSidValid[e.sid] && audSrcTlHash != fLastSidTlHash[e.sid]) {
+					fAuditSnap0Mut++;
+				}
+			}
+			if (e.sid < 4u) {
+				fLastSidTlHash[e.sid] = audSrcTlHash;
+				fLastSidValid[e.sid] = true;
+			}
+			if (audSrcGhostHi > 0u) fAuditSrcGhostSwaps++;
+			if (shGhostHi > 0u) fAuditShGhostSwaps++;
+			if (audSrcGhostMax > fAuditSrcMaxGhost) fAuditSrcMaxGhost = audSrcGhostMax;
+			if (shGhostMax > fAuditShMaxGhost) fAuditShMaxGhost = shGhostMax;
+			fAuditCount++;
+
+			uint32_t trR0Ff = 0x3fffu, trR0Y = 0u, trR0Ista = 0u, trO4C0 = 0u, trO6C0 = 0u;
+			hakios_tearguard_p3_tl_hw_sample(&trR0Ff, &trR0Y, &trR0Ista, &trO4C0, &trO6C0);
+			if (trR0Ff == 0u) fAuditR0ZeroCnt++;
+			if (trR0Ff < 0x100u) fAuditR0LowCnt++;
+			uint8_t tlReason = 0u;
+			if (hitTlPP) tlReason |= 1u;
+			if (layer0SnapCnt == 0u) tlReason |= 2u;
+			if (audSrcGhostHi > 0u || shGhostHi > 0u) tlReason |= 4u;
+			if (trR0Ff < 0x80u) tlReason |= 8u;
+			if (srcChanged && gTlTraceCount < 6u) tlReason |= 16u;
+			if (fFullMotionStreak >= 3u) tlReason |= 64u;
+			/*
+			 * Strictly cached-RAM-only forensic trace (zero uncached WCOMB fFlipVA reads in show()
+			 * so drw never stalls +1.6..4.2 ms during 144 Hz swipes/Safari).
+			 * Measures sharp local horizontal edge gradients in 4 top-left zones (works on bright wallpaper).
+			 */
+			if (tlReason != 0u && recorded != NULL && recorded->pixels() != NULL &&
+			    recorded->info.width >= 540u && recorded->info.height >= 224u) {
+				FbTlTraceEntry &te = gTlTrace[gTlTraceCount & 15u];
+				te.swapId = e.swapId;
+				te.sid = e.sid;
+				te.snapCnt = layer0SnapCnt;
+				te.frontIdx = fFront;
+				te.srcTlHash = audSrcTlHash;
+				te.shTlHash = tlh;
+				te.eg[0] = te.eg[1] = te.eg[2] = te.eg[3] = 0u;
+				const uint8_t * sp = recorded->pixels();
+				const uint32_t sbpr = recorded->info.bytesPerRow;
+				for (uint32_t y = 46u; y < 186u; y += 4u) {
+					const uint32_t * sr = (const uint32_t *) (sp + (size_t) y * sbpr);
+					for (uint32_t x = 44u; x < 460u; x += 4u) {
+						unsigned z;
+						if (y < 106u) {
+							z = (x < 140u) ? 0u : (x < 240u) ? 1u : 2u;
+						} else {
+							if (x >= 260u) continue;
+							z = 3u;
+						}
+						uint32_t p = sr[x], q = sr[x - 4u];
+						int lp = (int) (((p >> 16) & 0xffu) + ((p >> 8) & 0xffu) + (p & 0xffu));
+						int lq = (int) (((q >> 16) & 0xffu) + ((q >> 8) & 0xffu) + (q & 0xffu));
+						int d = lp - lq;
+						if (d < 0) d = -d;
+						if (d > 135) te.eg[z]++;
+					}
+				}
+				if (te.eg[2] + te.eg[3] >= 25u) {
+					tlReason |= 32u;
+				}
+				te.r0Ff = (uint16_t) trR0Ff;
+				te.r0Y = (uint16_t) trR0Y;
+				te.o4C0 = (uint16_t) trO4C0;
+				te.o6C0 = (uint16_t) trO6C0;
+				te.r0Ista = trR0Ista;
+				te.reason = tlReason;
+				gTlTraceCount++;
+				bool fastSnap = (fFullMotionStreak >= 3u && gTlAsciiFastCnt < 3u && (e.swapId & 3u) == 0u);
+				if (fAuditCount >= 20u && (!gTlAsciiValid || hitTlPP || ((tlReason & (4u | 32u)) != 0u) || fastSnap)) {
+					static const char kRamp[11] = " .:-=+*#%@";
+					gTlAsciiValid = true;
+					if (fastSnap) gTlAsciiFastCnt++;
+					gTlAsciiSwapId = e.swapId;
+					gTlAsciiSid = e.sid;
+					gTlAsciiReason = tlReason;
+					gTlAsciiR0Ff = trR0Ff;
+					const bool hasSh = (fShadow != NULL && fShadowValid &&
+					    fPanelWidth >= 480u && fPanelHeight >= 224u);
+					for (uint32_t gy = 0u; gy < 24u; gy++) {
+						uint32_t sy0 = 24u + gy * 8u;
+						uint32_t dy0 = (sy0 * fPanelHeight) / fHeight;
+						if (dy0 >= fPanelHeight) dy0 = fPanelHeight - 1u;
+						const uint32_t * sr = (const uint32_t *) (sp + (size_t) sy0 * sbpr);
+						const uint32_t * shr = hasSh ? (fShadow + (size_t) dy0 * fPanelWidth) : NULL;
+						for (uint32_t gx = 0u; gx < 48u; gx++) {
+							uint32_t sx0 = gx * 10u;
+							uint32_t dx0 = (sx0 * fPanelWidth) / fWidth;
+							if (dx0 >= fPanelWidth) dx0 = fPanelWidth - 1u;
+							auto toCh = [&](uint32_t px) -> char {
+								uint32_t l = (((px >> 16) & 0xffu) + ((px >> 8) & 0xffu) + (px & 0xffu)) / 3u;
+								uint32_t idx = (l * 9u) / 255u;
+								return kRamp[idx > 9u ? 9u : idx];
+							};
+							gTlAsciiSrc[gy][gx] = toCh(sr[sx0]);
+							gTlAsciiSh[gy][gx] = shr ? toCh(shr[dx0]) : '?';
+						}
+						gTlAsciiSrc[gy][48] = '\0';
+						gTlAsciiSh[gy][48] = '\0';
+					}
+				}
+			}
+
+			if (srcChanged || shChanged || srcTrChg || audSrcGhostHi > 0u || shGhostHi > 0u ||
+			    (e.dirtyRows > 0 && e.y0 < 160u) || (layers & ~1u) != 0u) {
+				uint32_t o4_is = 0, dsi_is = 0, r0_ff = 0;
+				hakios_tearguard_p3_snapshot_ovl(NULL, NULL, &o4_is, NULL, &dsi_is);
+				hakios_tearguard_p3_pipe_stats(NULL, NULL, &r0_ff, NULL, NULL, NULL, NULL, NULL);
+				if (r0_ff > 0u && (fAuditR0FfMin == 0u || r0_ff < fAuditR0FfMin)) {
+					fAuditR0FfMin = r0_ff;
+				}
+				TopAuditEntry &ae = fAuditRing[fAuditRingCount & 15u];
+				ae.swapId      = e.swapId;
+				ae.sid         = e.sid;
+				ae.bpr         = audSrcBpr;
+				ae.seed        = audSrcSeed;
+				ae.layerMask   = layers;
+				ae.snapCnt     = layer0SnapCnt;
+				ae.gpuWaitUs   = e.gpuWaitUs;
+				ae.srcTlHash   = audSrcTlHash;
+				ae.shTlHash    = tlh;
+				ae.srcTrHash   = audSrcTrHash;
+				ae.shTrHash    = trh;
+				ae.srcClkHi    = audSrcClkHi;
+				ae.srcGhostHi  = audSrcGhostHi;
+				ae.shClkHi     = shClkHi;
+				ae.shGhostHi   = shGhostHi;
+				ae.srcGhostMax = audSrcGhostMax;
+				ae.shGhostMax  = shGhostMax;
+				ae.dirtyRows   = (uint16_t) (e.dirtyRows > 65535u ? 65535u : e.dirtyRows);
+				ae.y0          = e.y0;
+				ae.topDx0      = audTopDx0;
+				ae.topDy0      = audTopDy0;
+				ae.topDx1      = audTopDx1;
+				ae.topDy1      = audTopDy1;
+				ae.o4Ista      = o4_is;
+				ae.dsiIsta     = dsi_is;
+				ae.r0Ff        = r0_ff;
+				fAuditRingCount++;
+			}
+		}
 	}
 	if (recorded != NULL) {
 		record(recorded);
@@ -2623,6 +4164,16 @@ hakios_fb_diag_format(char * buf, size_t sz)
 	uint64_t dw = os_atomic_load(&fb->fDirtyWritten, relaxed);
 	uint64_t ds = os_atomic_load(&fb->fDirtySkipped, relaxed);
 	uint64_t fs = os_atomic_load(&fb->fSrcRowFastSkip, relaxed);
+	uint64_t ps = os_atomic_load(&fb->fPrevDirtySyncs, relaxed);
+	uint32_t aEn = 0, aSub = 0, aCoal = 0, aDone = 0;
+	if (fb->fFlipLock != NULL) {
+		IOLockLock(fb->fFlipLock);
+		aEn = (uint32_t) fb->asyncTearGuard();
+		aSub = fb->fAsyncSubmitted;
+		aCoal = fb->fAsyncCoalesced;
+		aDone = fb->fAsyncDone;
+		IOLockUnlock(fb->fFlipLock);
+	}
 	IOMobileFramebuffer::FbDiagEntry snap[12];
 	uint32_t n = cnt < 12 ? cnt : 12;
 	for (uint32_t i = 0; i < n; i++) {
@@ -2630,9 +4181,10 @@ hakios_fb_diag_format(char * buf, size_t sz)
 	}
 	IOLockUnlock(fb->fLock);
 	size_t off = (size_t) snprintf(buf, sz,
-	    "fb_diag: cnt=%u q=%u th=%u dup_sid=%u tl_pp=%u tr_pp=%u direct=%u dirty=%llu/%llu src_skip=%llu\n",
-	    cnt, qsz, th, dup, tlpp, trpp, direct, (unsigned long long) dw, (unsigned long long) (dw + ds),
-	    (unsigned long long) fs);
+	    "fb_diag: cnt=%u q=%u th=%u flip=%u tg=%u async=%u(%u/%u/%u) front=%u dup_sid=%u tl_pp=%u tr_pp=%u direct=%u dirty=%llu/%llu prev_syncs=%llu src_skip=%llu\n",
+	    cnt, qsz, th, (unsigned) fb->fFlip, (unsigned) fb->fTearGuard, aEn, aSub, aCoal, aDone, fb->fFront,
+	    dup, tlpp, trpp, direct, (unsigned long long) dw, (unsigned long long) (dw + ds),
+	    (unsigned long long) ps, (unsigned long long) fs);
 	for (uint32_t i = 0; i < n && off + 1 < sz; i++) {
 		const auto &e = snap[i];
 		off += (size_t) snprintf(buf + off, sz - off,
@@ -2641,6 +4193,424 @@ hakios_fb_diag_format(char * buf, size_t sz)
 		    e.x0, e.y0, e.x1, e.y1, e.tlHash & 0xffffu, e.trHash & 0xffffu);
 	}
 	return off;
+}
+
+extern "C" size_t
+hakios_fb_top_audit_format(char * buf, size_t sz)
+{
+	IOMobileFramebuffer * fb = os_atomic_load(&gPrimaryFB, acquire);
+	if (buf == NULL || sz == 0) return 0;
+	if (fb == NULL) {
+		return (size_t) snprintf(buf, sz, "fb_top_audit: no primary fb");
+	}
+	IOLockLock(fb->fLock);
+	uint32_t cnt = fb->fAuditCount, rcnt = fb->fAuditRingCount;
+	uint32_t multi = fb->fAuditMultiLayer, badr = fb->fBadRectSwaps;
+	uint32_t snap0 = fb->fAuditSnap0, snap0mut = fb->fAuditSnap0Mut, mm = fb->fAuditSrcShMismatch;
+	uint32_t frace = fb->fAuditFenceRace;
+	uint32_t midmut = fb->fAuditMidDrawMut;
+	uint32_t r0low = fb->fAuditR0LowCnt, r0zero = fb->fAuditR0ZeroCnt;
+	uint32_t swwait = os_atomic_load(&fb->fAuditSwapWaitCalls, relaxed);
+	IOLockLock(fb->fSwapLock);
+	uint32_t swblk = fb->fAuditSwapWaitBlk;
+	uint32_t swto = fb->fAuditSwapWaitTo;
+	uint32_t swt = fb->fAuditLastSwWaitType;
+	uint32_t swid = fb->fAuditLastSwWaitId;
+	IOLockUnlock(fb->fSwapLock);
+	uint32_t srcpp = fb->fAuditSrcTlPP, shpp = fb->fAuditShTlPP;
+	uint32_t srctrpp = fb->fAuditSrcTrPP, shtrpp = fb->fAuditShTrPP;
+	uint32_t sgs = fb->fAuditSrcGhostSwaps, hgs = fb->fAuditShGhostSwaps;
+	uint32_t sgm = fb->fAuditSrcMaxGhost, hgm = fb->fAuditShMaxGhost;
+	uint32_t r0min = fb->fAuditR0FfMin;
+	IOMobileFramebuffer::TopAuditEntry snap[12];
+	uint32_t n = rcnt < 12u ? rcnt : 12u;
+	for (uint32_t i = 0; i < n; i++) {
+		snap[i] = fb->fAuditRing[(rcnt - n + i) & 15u];
+	}
+	IOLockUnlock(fb->fLock);
+
+	size_t off = (size_t) snprintf(buf, sz,
+	    "fb_top_audit: swaps=%u ev=%u multi=%u bad_rect=%u snap0=%u(mut=%u) src_sh_mm=%u fence_race=%u mid_mut=%u "
+	    "sw_wait=%u(blk=%u to=%u last=%u:%u) "
+	    "src_tl_pp=%u sh_tl_pp=%u src_tr_pp=%u sh_tr_pp=%u r0ff_min=0x%x(low=%u zero=%u) "
+	    "src_ghost=(sw=%u max=%u) sh_ghost=(sw=%u max=%u) even_split=%u ro=1\n",
+	    cnt, rcnt, multi, badr, snap0, snap0mut, mm, frace, midmut, swwait, swblk, swto, swt, swid,
+	    srcpp, shpp, srctrpp, shtrpp, r0min, r0low, r0zero, sgs, sgm, hgs, hgm,
+	    os_atomic_load(&gFbEvenSplit, relaxed));
+	for (uint32_t i = 0; i < n && off + 1 < sz; i++) {
+		const auto &ae = snap[i];
+		off += (size_t) snprintf(buf + off, sz - off,
+		    "  sw=%u sid=%u bpr=%u lm=0x%x sn=%u drow=%u y0=%u "
+		    "src(tl=%04x tr=%04x gh=%u/%u td=%u,%u..%u,%u) sh(tl=%04x tr=%04x gh=%u/%u) hw(o4=0x%x r0ff=0x%x)\n",
+		    ae.swapId, ae.sid, ae.bpr, ae.layerMask, ae.snapCnt,
+		    ae.dirtyRows, ae.y0,
+		    ae.srcTlHash & 0xffffu, ae.srcTrHash & 0xffffu, ae.srcGhostHi, ae.srcGhostMax,
+		    ae.topDx0, ae.topDy0, ae.topDx1, ae.topDy1,
+		    ae.shTlHash & 0xffffu, ae.shTrHash & 0xffffu, ae.shGhostHi, ae.shGhostMax,
+		    ae.o4Ista, ae.r0Ff);
+	}
+	return off;
+}
+
+extern "C" size_t
+hakios_fb_tl_trace_format(char * buf, size_t sz)
+{
+	IOMobileFramebuffer * fb = os_atomic_load(&gPrimaryFB, acquire);
+	if (buf == NULL || sz == 0) return 0;
+	if (fb == NULL) {
+		return (size_t) snprintf(buf, sz, "fb_tl_trace: no primary fb");
+	}
+	IOLockLock(fb->fLock);
+	uint32_t tcnt = gTlTraceCount;
+	uint32_t n = tcnt < 10u ? tcnt : 10u;
+	FbTlTraceEntry snap[10];
+	for (uint32_t i = 0; i < n; i++) {
+		snap[i] = gTlTrace[(tcnt - n + i) & 15u];
+	}
+	bool hasAscii = gTlAsciiValid;
+	uint32_t asw = gTlAsciiSwapId, asid = gTlAsciiSid;
+	uint32_t arsn = gTlAsciiReason, ar0 = gTlAsciiR0Ff;
+	char aSrc[24][49], aSh[24][49];
+	if (hasAscii) {
+		memcpy(aSrc, gTlAsciiSrc, sizeof(aSrc));
+		memcpy(aSh, gTlAsciiSh, sizeof(aSh));
+	}
+	IOLockUnlock(fb->fLock);
+
+	size_t off = (size_t) snprintf(buf, sz,
+	    "fb_tl_trace: total=%u shown=%u ascii=%d(sw=%u sid=%u rsn=0x%x r0ff=0x%x fast=%u) wcomb_ro=0\n",
+	    tcnt, n, (int) hasAscii, asw, asid, arsn, ar0, gTlAsciiFastCnt);
+	for (uint32_t i = 0; i < n && off + 160 < sz; i++) {
+		const auto &te = snap[i];
+		off += (size_t) snprintf(buf + off, sz - off,
+		    "  sw=%u sid=%u sn=%u f=%u rsn=0x%x h(src=%04x sh=%04x) "
+		    "eg=(%u,%u,%u,%u) hw(r0ff=0x%x y=%u st=0x%x o4=%x o6=%x)\n",
+		    te.swapId, te.sid, te.snapCnt, te.frontIdx, te.reason,
+		    te.srcTlHash & 0xffffu, te.shTlHash & 0xffffu,
+		    te.eg[0], te.eg[1], te.eg[2], te.eg[3],
+		    te.r0Ff, te.r0Y, te.r0Ista, te.o4C0, te.o6C0);
+	}
+	if (hasAscii && off + 2600 < sz) {
+		off += (size_t) snprintf(buf + off, sz - off, "  ascii(48x24, x=0..480 y=24..216) SRC | SHADOW(mapped):\n");
+		for (uint32_t gy = 0; gy < 24u && off + 110 < sz; gy++) {
+			off += (size_t) snprintf(buf + off, sz - off, "  %02u|%s|%s|\n", gy, aSrc[gy], aSh[gy]);
+		}
+	}
+	return off;
+}
+
+extern "C" size_t
+hakios_fb_shift_catch_format(char * buf, size_t sz)
+{
+	IOMobileFramebuffer * fb = os_atomic_load(&gPrimaryFB, acquire);
+	if (buf == NULL || sz == 0) return 0;
+	if (fb == NULL) return (size_t) snprintf(buf, sz, "fb_shift_catch: no primary fb");
+	IOLockLock(fb->fLock);
+	uint32_t chk = gShiftFramesChecked, hits = gShiftHits, drops = gShiftDropHits;
+	uint32_t maxw = gShiftMaxWhite, bsw = gShiftBestSwapId, bsid = gShiftBestSid;
+	uint32_t bow = gShiftBestOrigW, bswp = gShiftBestShiftW;
+	bool hasA = gShiftAsciiValid;
+	char aSrc[20][49];
+	if (hasA) memcpy(aSrc, gShiftAsciiSrc, sizeof(aSrc));
+	IOLockUnlock(fb->fLock);
+
+	size_t off = (size_t) snprintf(buf, sz,
+	    "fb_shift_catch: checked=%u hits=%u drop_and_shift=%u max_shift_white=%u best(sw=%u sid=%u orig_w=%u shift_w=%u)\n",
+	    chk, hits, drops, maxw, bsw, bsid, bow, bswp);
+	if (hasA && off + 1150 < sz) {
+		off += (size_t) snprintf(buf + off, sz - off, "  best_src_ascii(48x20, x=0..480 y=20..180):\n");
+		for (uint32_t gy = 0u; gy < 20u && off + 56 < sz; gy++) {
+			off += (size_t) snprintf(buf + off, sz - off, "  %02u|%s|\n", gy, aSrc[gy]);
+		}
+	}
+	return off;
+}
+
+static void
+tp_fill_rect(uint8_t * base, uint32_t rowBytes, uint32_t w, uint32_t h,
+    uint32_t x0, uint32_t y0, uint32_t rw, uint32_t rh, uint32_t color)
+{
+	for (uint32_t y = y0; y < y0 + rh && y < h; y++) {
+		uint32_t * row = (uint32_t *) (base + (size_t) y * rowBytes);
+		for (uint32_t x = x0; x < x0 + rw && x < w; x++) {
+			row[x] = color;
+		}
+	}
+}
+
+static void
+tp_draw_digit(uint8_t * base, uint32_t rowBytes, uint32_t w, uint32_t h,
+    uint32_t x0, uint32_t y0, char ch, uint32_t color)
+{
+	if (ch == ':') {
+		tp_fill_rect(base, rowBytes, w, h, x0 + 2, y0 + 10, 5, 5, color);
+		tp_fill_rect(base, rowBytes, w, h, x0 + 2, y0 + 24, 5, 5, color);
+		return;
+	}
+	if (ch == '2') {
+		tp_fill_rect(base, rowBytes, w, h, x0, y0, 22, 5, color);
+		tp_fill_rect(base, rowBytes, w, h, x0 + 17, y0, 5, 20, color);
+		tp_fill_rect(base, rowBytes, w, h, x0, y0 + 16, 22, 5, color);
+		tp_fill_rect(base, rowBytes, w, h, x0, y0 + 16, 5, 22, color);
+		tp_fill_rect(base, rowBytes, w, h, x0, y0 + 33, 22, 5, color);
+		return;
+	}
+	if (ch == '0') {
+		tp_fill_rect(base, rowBytes, w, h, x0, y0, 22, 5, color);
+		tp_fill_rect(base, rowBytes, w, h, x0, y0 + 33, 22, 5, color);
+		tp_fill_rect(base, rowBytes, w, h, x0, y0, 5, 38, color);
+		tp_fill_rect(base, rowBytes, w, h, x0 + 17, y0, 5, 38, color);
+		return;
+	}
+	if (ch == '1') {
+		tp_fill_rect(base, rowBytes, w, h, x0 + 11, y0, 5, 38, color);
+		return;
+	}
+	if (ch == '3') {
+		tp_fill_rect(base, rowBytes, w, h, x0, y0, 22, 5, color);
+		tp_fill_rect(base, rowBytes, w, h, x0, y0 + 16, 22, 5, color);
+		tp_fill_rect(base, rowBytes, w, h, x0, y0 + 33, 22, 5, color);
+		tp_fill_rect(base, rowBytes, w, h, x0 + 17, y0, 5, 38, color);
+		return;
+	}
+	if (ch == '4') {
+		tp_fill_rect(base, rowBytes, w, h, x0, y0, 5, 21, color);
+		tp_fill_rect(base, rowBytes, w, h, x0, y0 + 16, 22, 5, color);
+		tp_fill_rect(base, rowBytes, w, h, x0 + 17, y0, 5, 38, color);
+		return;
+	}
+	if (ch == '5') {
+		tp_fill_rect(base, rowBytes, w, h, x0, y0, 22, 5, color);
+		tp_fill_rect(base, rowBytes, w, h, x0, y0, 5, 21, color);
+		tp_fill_rect(base, rowBytes, w, h, x0, y0 + 16, 22, 5, color);
+		tp_fill_rect(base, rowBytes, w, h, x0 + 17, y0 + 16, 5, 22, color);
+		tp_fill_rect(base, rowBytes, w, h, x0, y0 + 33, 22, 5, color);
+	}
+}
+
+extern "C" uint32_t hakios_tearguard_get_stock_fix_level(void);
+
+static void
+tp_draw_top_band(uint8_t * base, uint32_t rowBytes, uint32_t w, uint32_t h, uint32_t mode)
+{
+	static const uint32_t modeBarColors[6] = {
+		0xff808080u, /* 0: gray  = idle */
+		0xffff3030u, /* 1: red   = flip-only / baseline */
+		0xff30e050u, /* 2: green = RDMA144 / wc-bufA */
+		0xff3090ffu, /* 3: blue  = +OVL0/1_0x100+SODI / wc-bufB */
+		0xffe8d030u, /* 4: yellow= idle+fix / cached */
+		0xffd040ffu, /* 5: purple= WC + flip */
+	};
+	uint32_t fix = hakios_tearguard_get_stock_fix_level();
+	uint32_t dispStage = mode;
+	if (mode == 5u) {
+		dispStage = (fix == 0u) ? 1u : ((fix == 1u) ? 2u : 3u);
+	} else if (mode == 0u && fix >= 2u) {
+		dispStage = 4u;
+	}
+	uint32_t barCol = modeBarColors[dispStage < 6u ? dispStage : 0u];
+	tp_fill_rect(base, rowBytes, w, h, 0, 0, w, 160, 0xff000000u);
+	for (uint32_t y = 0; y < 56u && y < h; y++) {
+		uint32_t * row = (uint32_t *) (base + (size_t) y * rowBytes);
+		for (uint32_t x = 0; x + y < 56u && x < w; x++) {
+			row[x] = 0xff2080ffu;
+		}
+	}
+	tp_draw_digit(base, rowBytes, w, h, 84, 48, '2', 0xffffffffu);
+	tp_draw_digit(base, rowBytes, w, h, 112, 48, '2', 0xffffffffu);
+	tp_draw_digit(base, rowBytes, w, h, 138, 48, ':', 0xffffffffu);
+	tp_draw_digit(base, rowBytes, w, h, 150, 48, '0', 0xffffffffu);
+	tp_draw_digit(base, rowBytes, w, h, 178, 48, '0', 0xffffffffu);
+	/* Stage number on right side (x=660) so left-half shift space stays clean black */
+	tp_draw_digit(base, rowBytes, w, h, 660, 48, (char) ('0' + (dispStage < 6u ? dispStage : 0u)), barCol);
+	tp_fill_rect(base, rowBytes, w, h, 940, 52, 90, 32, 0xff30e050u);
+	/* Distinct colored stage banner at y=136..158 (below status bar) */
+	tp_fill_rect(base, rowBytes, w, h, 0, 136, w, 22, barCol);
+}
+
+static inline void
+tp_sample_hw(uint32_t frameIdx, uint32_t * r0_min, uint32_t * r0_low, uint32_t * r0_zero,
+    uint32_t * o4_min, uint32_t * o6_min,
+    uint32_t * z_frame, uint32_t * z_y, uint32_t * z_o4, uint32_t * z_o6)
+{
+	uint32_t r0ff = 0x3fffu, r0y = 0u, o4c = 0u, o6c = 0u;
+	hakios_tearguard_p3_tl_hw_sample(&r0ff, &r0y, NULL, &o4c, &o6c);
+	if (r0ff < *r0_min) *r0_min = r0ff;
+	if (r0ff < 0x100u) (*r0_low)++;
+	if (r0ff == 0u) {
+		if (*r0_zero == 0u) {
+			*z_frame = frameIdx;
+			*z_y = r0y;
+			*z_o4 = o4c;
+			*z_o6 = o6c;
+		}
+		(*r0_zero)++;
+	}
+	if (o4c > 0u && o4c < *o4_min) *o4_min = o4c;
+	if (o6c > 0u && o6c < *o6_min) *o6_min = o6c;
+}
+
+static void
+tp_fill_stripes(uint8_t * dst, uint32_t rb, uint32_t w, uint32_t h, uint32_t phase, bool cleanDcache)
+{
+	static uint32_t rowStrip[1080];
+	const size_t panelRowBytes = (size_t) (w <= 1080u ? w : 1080u) * 4u;
+	for (uint32_t x = 0u; x < w && x < 1080u; x++) {
+		rowStrip[x] = ((x + phase) & 128u) ? 0xffc8c8c8u : 0xff243040u;
+	}
+	for (uint32_t y = 160u; y < h; y++) {
+		uint8_t * rowDst = dst + (size_t) y * rb;
+		if (cleanDcache) {
+			memcpy(rowDst, rowStrip, panelRowBytes);
+			for (size_t off = 0; off < panelRowBytes; off += 64u) {
+				__asm__ volatile ("dc cvac, %0" :: "r"(rowDst + off) : "memory");
+			}
+		} else {
+			copy_row_wc64(rowDst, (const uint8_t *) rowStrip, panelRowBytes);
+		}
+	}
+}
+
+extern "C" size_t
+hakios_fb_test_pattern_run(uint32_t mode, uint32_t frames, char * buf, size_t sz)
+{
+	IOMobileFramebuffer * fb = os_atomic_load(&gPrimaryFB, acquire);
+	if (fb == NULL || buf == NULL || sz == 0) {
+		return buf && sz ? (size_t) snprintf(buf, sz, "fb_test_pattern: ok=0 err=no_fb") : 0;
+	}
+	if (mode > 5u) mode = 5u;
+	if (frames == 0u) frames = 550u;
+	if (frames > 900u) frames = 900u;
+
+	fb->pauseFlipWorker();
+	IOLockLock(fb->fLock);
+	if (!fb->fFlip && gFlipOn) {
+		fb->flipStart();
+	}
+	if (!fb->fFlip || !fb->fTearGuard || fb->fFlipVA[0] == NULL || fb->fFlipVA[1] == NULL) {
+		IOLockUnlock(fb->fLock);
+		fb->resumeFlipWorker();
+		return (size_t) snprintf(buf, sz, "fb_test_pattern: ok=0 err=no_flip");
+	}
+	uint32_t w = fb->fPanelWidth, h = fb->fPanelHeight, rb = fb->fRowBytes;
+	uint8_t * bufA = fb->fFlipVA[0] + fb->fDrawOffset;
+	uint8_t * bufB = fb->fFlipVA[1] + fb->fDrawOffset;
+
+	/* For no-flip modes (0, 2, 3, 4), ensure display is cleanly parked on Buffer A before starting */
+	if (mode != 1u && mode != 5u && fb->fFront != 0u) {
+		tp_draw_top_band(bufA, rb, w, h, mode);
+		tp_fill_stripes(bufA, rb, w, h, 0u, false);
+		__builtin_arm_dsb(0xf);
+		fb->finishFlip();
+	}
+	tp_draw_top_band(bufA, rb, w, h, mode);
+	tp_draw_top_band(bufB, rb, w, h, mode);
+	tp_fill_stripes(bufA, rb, w, h, 0u, false);
+	tp_fill_stripes(bufB, rb, w, h, 128u, false);
+	__builtin_arm_dsb(0xf);
+
+	/* Let hardware settle for 2 frames (~15 ms) before measuring */
+	delay_for_interval(15u, NSEC_PER_MSEC);
+
+	uint32_t r0_ista_pre = 0u, r0_ista_post = 0u;
+	uint32_t o4_ista_pre = 0u, o6_ista_pre = 0u, o4_ista_post = 0u, o6_ista_post = 0u;
+	hakios_tearguard_p3_tl_hw_sample(NULL, NULL, &r0_ista_pre, NULL, NULL);
+	hakios_tearguard_p3_snapshot_ovl(NULL, NULL, &o4_ista_pre, &o6_ista_pre, NULL);
+
+	uint32_t r0_min = 0x3fffu, r0_low = 0u, r0_zero = 0u, flips = 0u;
+	uint32_t o4_min = 0xfffu, o6_min = 0xfffu;
+	uint32_t z_frame = 0u, z_y = 0u, z_o4 = 0u, z_o6 = 0u;
+	uint64_t t0 = mach_absolute_time();
+	static uint32_t rowStrip[1080];
+	const size_t panelRowBytes = (size_t) (w <= 1080u ? w : 1080u) * 4u;
+	const uint64_t framePeriodUs = 6944ull; /* 144 Hz pacing */
+
+	for (uint32_t f = 0u; f < frames; f++) {
+		uint64_t tf0 = mach_absolute_time();
+		if (mode == 0u) {
+			/* Mode 0: PURE IDLE (0 DRAM writes, 0 OVL flips) */
+			tp_sample_hw(f, &r0_min, &r0_low, &r0_zero, &o4_min, &o6_min, &z_frame, &z_y, &z_o4, &z_o6);
+			delay_for_interval(3400u, NSEC_PER_USEC);
+			tp_sample_hw(f, &r0_min, &r0_low, &r0_zero, &o4_min, &o6_min, &z_frame, &z_y, &z_o4, &z_o6);
+			delay_for_interval(3400u, NSEC_PER_USEC);
+		} else if (mode == 1u) {
+			/* Mode 1: FLIP ONLY (0 DRAM writes, pure OVL4/6 A<->B TearGuard flip) */
+			unsigned prevFront = fb->fFront;
+			fb->finishFlip();
+			if (fb->fFront != prevFront) flips++;
+			tp_sample_hw(f, &r0_min, &r0_low, &r0_zero, &o4_min, &o6_min, &z_frame, &z_y, &z_o4, &z_o6);
+		} else if (mode == 2u || mode == 3u || mode == 4u) {
+			/* Mode 2: WC bufA (0 flip), Mode 3: WC bufB offscreen (0 flip), Mode 4: Cached fShadow + DC CVAC (0 flip) */
+			uint8_t * dst = (mode == 2u) ? bufA : ((mode == 3u) ? bufB : (uint8_t *) fb->fShadow);
+			uint32_t phase = (f * 24u) & 255u;
+			for (uint32_t x = 0u; x < w && x < 1080u; x++) {
+				rowStrip[x] = ((x + phase) & 128u) ? 0xffc8c8c8u : 0xff243040u;
+			}
+			if (dst != NULL) {
+				const uint32_t rowStride = (mode == 4u) ? (w * 4u) : rb;
+				for (uint32_t y = 160u; y < h; y++) {
+					uint8_t * rowDst = dst + (size_t) y * rowStride;
+					if (mode == 4u) {
+						memcpy(rowDst, rowStrip, panelRowBytes);
+						for (size_t off = 0; off < panelRowBytes; off += 64u) {
+							__asm__ volatile ("dc cvac, %0" :: "r"(rowDst + off) : "memory");
+						}
+					} else {
+						copy_row_wc64(rowDst, (const uint8_t *) rowStrip, panelRowBytes);
+					}
+					if ((y & 255u) == 0u) {
+						tp_sample_hw(f, &r0_min, &r0_low, &r0_zero, &o4_min, &o6_min,
+						    &z_frame, &z_y, &z_o4, &z_o6);
+					}
+				}
+				__builtin_arm_dsb(0xf);
+			}
+			tp_sample_hw(f, &r0_min, &r0_low, &r0_zero, &o4_min, &o6_min, &z_frame, &z_y, &z_o4, &z_o6);
+			uint64_t dtUs = micros(mach_absolute_time() - tf0);
+			if (dtUs < framePeriodUs) {
+				delay_for_interval((uint32_t) (framePeriodUs - dtUs), NSEC_PER_USEC);
+			}
+		} else {
+			/* Mode 5: WC + Flip (exact boot-1348 reproduction) */
+			unsigned back = fb->fFront ^ 1u;
+			uint8_t * dst = fb->fFlipVA[back] + fb->fDrawOffset;
+			uint32_t phase = (f * 24u) & 255u;
+			for (uint32_t x = 0u; x < w && x < 1080u; x++) {
+				rowStrip[x] = ((x + phase) & 128u) ? 0xffc8c8c8u : 0xff243040u;
+			}
+			for (uint32_t y = 160u; y < h; y++) {
+				copy_row_wc64(dst + (size_t) y * rb, (const uint8_t *) rowStrip, panelRowBytes);
+				if ((y & 255u) == 0u) {
+					tp_sample_hw(f, &r0_min, &r0_low, &r0_zero, &o4_min, &o6_min,
+					    &z_frame, &z_y, &z_o4, &z_o6);
+				}
+			}
+			__builtin_arm_dsb(0xf);
+			unsigned prevFront = fb->fFront;
+			fb->finishFlip();
+			if (fb->fFront != prevFront) flips++;
+			tp_sample_hw(f, &r0_min, &r0_low, &r0_zero, &o4_min, &o6_min, &z_frame, &z_y, &z_o4, &z_o6);
+		}
+	}
+	uint64_t elapsedUs = micros(mach_absolute_time() - t0);
+	hakios_tearguard_p3_tl_hw_sample(NULL, NULL, &r0_ista_post, NULL, NULL);
+	hakios_tearguard_p3_snapshot_ovl(NULL, NULL, &o4_ista_post, &o6_ista_post, NULL);
+
+	fb->fShadowValid = false;
+	fb->fSrcShadowValid = false;
+	fb->markAllBuffersDirty();
+	IOLockUnlock(fb->fLock);
+	fb->resumeFlipWorker();
+
+	return (size_t) snprintf(buf, sz,
+	    "fb_test_pattern: ok=1 mode=%u frames=%u flips=%u elapsed=%llums "
+	    "r0ff_min=0x%x low=%u zero=%u o4_min=0x%x o6_min=0x%x "
+	    "z0(f=%u y=%u o4=0x%x o6=0x%x) ista(r0=0x%x->0x%x o4=0x%x->0x%x)",
+	    mode, frames, flips, (unsigned long long) (elapsedUs / 1000ull),
+	    r0_min, r0_low, r0_zero,
+	    (o4_min == 0xfffu) ? 0u : o4_min, (o6_min == 0xfffu) ? 0u : o6_min,
+	    z_frame, z_y, z_o4, z_o6,
+	    r0_ista_pre, r0_ista_post, o4_ista_pre, o4_ista_post);
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
@@ -2768,8 +4738,15 @@ IOMobileFramebufferUserClient::armVSync(void)
 {
 	uint64_t period, now = mach_absolute_time();
 
-	/* one refresh after the last, not after whenever we got round to this: the rate does not drift */
-	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+	uint32_t pll_us = hakios_disp_vpll_live_period_us();
+	/* one refresh after the last, not after whenever we got round to this: the rate does not drift.
+	 * Wave 59: when the VSync PLL has caught real VFP edges, schedule at the panel's exact cadence
+	 * (e.g. 6892 us measured vs 6944 us nominal at 144 Hz) so notification beats never slide. */
+	if (pll_us >= 1000u && pll_us <= 20000u) {
+		nanoseconds_to_absolutetime((uint64_t) pll_us * 1000ull, &period);
+	} else {
+		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+	}
 	fVSyncTime += period;
 	if (fVSyncTime <= now || fVSyncTime > now + 2 * period) {
 		fVSyncTime = now + period;
@@ -2886,11 +4863,14 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		fOwner->present((const uint8_t *) args->structureInput);
 		return kIOReturnSuccess;
 
-	case kFBMethodSwapWait:                         /* a swap is on the screen as soon as it is made */
+	case kFBMethodSwapWait:
+		os_atomic_inc(&fOwner->fAuditSwapWaitCalls, relaxed);
 		if (gTouchLat) {
 			hakios_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
 		}
+		fOwner->waitSwapSlot(args->scalarInputCount > 0 ? (uint32_t) in[0] : 0u,
+		    args->scalarInputCount > 1 ? (uint32_t) in[1] : 0u);
 		return kIOReturnSuccess;
 	case kFBMethodSwapSignal:
 	case kFBMethodSwapCancel:

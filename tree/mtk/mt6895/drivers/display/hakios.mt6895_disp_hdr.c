@@ -183,6 +183,8 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFL
 
 extern void delay(int usec);
 extern size_t hakios_mali_prof_format(char *buf, size_t sz);
+extern uint32_t hakios_mali_get_fast_flush(void);
+extern void hakios_mali_set_fast_flush(uint32_t mode);
 
 static inline uint32_t
 ro_rd32(vm_offset_t va, uint32_t off)
@@ -363,4 +365,21 @@ mali_prof_sysctl SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_kern_hakios, OID_AUTO, mali_prof, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, mali_prof_sysctl, "A", "Mali-G610 submit/sync/CSG/GPUEB live latency profiler");
+
+static int
+mali_fast_flush_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+    int val = (int)hakios_mali_get_fast_flush();
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0) val = 0;
+        if (val > 3) val = 3;
+        hakios_mali_set_fast_flush((uint32_t)val);
+    }
+    return err;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, mali_fast_flush, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, mali_fast_flush_sysctl, "I", "Mali-G610 CSF fast-flush/coalescing level (0=legacy,1=lsc,2=coalesced,3=pipelined)");
 #endif

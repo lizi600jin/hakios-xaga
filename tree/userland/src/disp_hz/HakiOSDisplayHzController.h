@@ -20,7 +20,7 @@
 - (NSArray *)specifiers;
 @end
 
-@interface HakiOSDisplayHzController : PSListController
+@interface HakiOSDisplayHzController : PSViewController
 - (NSNumber *)readDisplayHz:(PSSpecifier *)specifier;
 - (void)writeDisplayHz:(NSNumber *)value specifier:(PSSpecifier *)specifier;
 @end

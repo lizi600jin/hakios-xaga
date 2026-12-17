@@ -48,6 +48,7 @@
 #include <sys/systm.h>
 #include <sys/sysctl.h>
 #include <sys/uio.h>
+#include <sys/hakios.audio.h>
 #include <sys/hakios.input.h>
 #include <sys/hakios.power.h>
 #include <vm/vm_kern.h>
@@ -55,7 +56,15 @@
 SYSCTL_DECL(_kern_hakios);
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+extern uint64_t kvtophys(vm_offset_t va);
+extern void FlushPoC_DcacheRegion(vm_offset_t va, unsigned length);
 extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
+extern processor_t processor_array[];
+extern uint32_t processor_avail_count;
+extern processor_t thread_bind(processor_t processor);
+extern int cpu_number(void);
+extern void hakios_fb_set_even_split(int even);
 
 #define IIC_WRAP_C_BASE     0x11282000ull       /* gates i2c-5 (bit 0) and i2c-6 (bit 1)  */
 #define IIC_WRAP_S_BASE     0x11d07000ull       /* gates i2c-1..4 and i2c-7..9            */
@@ -97,6 +106,11 @@ static vm_offset_t i2c_wrap_c, i2c_wrap_s;
  * as long as the kernel does.
  */
 static vm_offset_t i2c7_base;
+static vm_offset_t i2c9_base;
+static LCK_GRP_DECLARE(i2c_bus_lck_grp, "hakios-i2c-bus");
+static LCK_MTX_DECLARE(i2c5_lock, &i2c_bus_lck_grp);
+static LCK_MTX_DECLARE(i2c7_lock, &i2c_bus_lck_grp);
+static LCK_MTX_DECLARE(i2c9_lock, &i2c_bus_lck_grp);
 #if HAKIOS_MT6895_POWER
 static vm_offset_t i2c5_base;
 #endif
@@ -108,11 +122,20 @@ static vm_offset_t i2c_spm_cached;              /* 0x1c001000, read-only audio P
 static vm_offset_t i2c_topckgen_cached;         /* 0x10000000, read-only audio clk check */
 static vm_offset_t i2c_apmixed_cached;          /* 0x1000c000, read-only APLL1/2 check */
 static vm_offset_t i2c_infra_cached;            /* 0x10001000, read-only bus-prot check */
-static vm_offset_t i2c_afe_cached;              /* 0x1e100000, gated read-only AFE check */
+static vm_offset_t i2c_afe_cached;              /* 0x1e100000..0x1e102000, gated AFE MMIO */
+static vm_offset_t i2c_afe_sram_va;             /* 0x1e102000..0x1e10a000, 32KiB Audio SRAM */
+static vm_offset_t i2c_afe_dram_va;             /* fallback 32KiB contig DRAM ring for DL1 */
+static uint64_t    i2c_afe_dram_pa;
+static bool        i2c_afe_smc_inited;
 static volatile uint32_t i2c_gpio_sample_sink;  /* prevents DCE of tight DIN edge-sampling loop */
 static void hakios_mt6895_i2c_probe_tfa(void);
 static void hakios_mt6895_cpufreq_probe_ro(int level);
 static void hakios_mt6895_cpufreq_boost(unsigned target_mhz, uint32_t en_val, uint32_t dom_mask);
+static void hakios_mt6895_cpu_dcm_apply(int mode);
+static int cpu_dcm_mode;
+static uint32_t mt6895_fmeter_abist_khz(uint32_t id);
+static void cpu_measure_current_core(int *out_cpu, uint32_t *out_mpidr, uint32_t *out_part,
+    uint32_t *out_add_mhz, uint32_t *out_pmu_mhz, uint32_t *out_pmcr);
 static void hakios_mt6895_dvfsrc_setup(int mode, unsigned target_dram, unsigned target_hrt);
 static void hakios_mt6895_dvfsrc_quiesce(void);
 static void hakios_mt6895_smi_qos_setup(int mode);
@@ -121,6 +144,9 @@ static void hakios_mt6895_mmsys_sodi_setup(int mode);
 static void hakios_mt6895_mmsys_sodi_quiesce(void);
 static void hakios_mt6895_larb_ostd_setup(int mode);
 static void hakios_mt6895_larb_ostd_quiesce(void);
+static void hakios_mt6895_disp_clk_quiesce(void);
+static unsigned smi_qos_saved_cnt;
+static unsigned larb_ostd_saved_cnt;
 static void hakios_mt6895_ovl_208_setup(int mode);
 static void hakios_mt6895_ovl_208_quiesce(void);
 static void hakios_mt6895_ovl_l1_off_setup(int mode);
@@ -573,30 +599,30 @@ int
 hakios_mt6895_i2c_mt6375_read8(uint8_t slave, uint8_t command, uint8_t *value)
 {
 	uint32_t stat = 0;
-	int error = i2c5_mt6375_ready();
+	int error;
 
-	if (error != 0) {
-		return error;
+	lck_mtx_lock(&i2c5_lock);
+	error = i2c5_mt6375_ready();
+	if (error == 0 && !i2c_smbus_byte(i2c5_base, slave, command, value, &stat, NULL, NULL)) {
+		error = (stat & (I2C_INTR_COMP | I2C_INTR_ERRORS)) == 0 ? ETIMEDOUT : EIO;
 	}
-	if (!i2c_smbus_byte(i2c5_base, slave, command, value, &stat, NULL, NULL)) {
-		return (stat & (I2C_INTR_COMP | I2C_INTR_ERRORS)) == 0 ? ETIMEDOUT : EIO;
-	}
-	return 0;
+	lck_mtx_unlock(&i2c5_lock);
+	return error;
 }
 
 int
 hakios_mt6895_i2c_mt6375_read16(uint8_t slave, uint8_t command, uint16_t *value)
 {
 	uint32_t stat = 0;
-	int error = i2c5_mt6375_ready();
+	int error;
 
-	if (error != 0) {
-		return error;
+	lck_mtx_lock(&i2c5_lock);
+	error = i2c5_mt6375_ready();
+	if (error == 0 && !i2c_smbus_word(i2c5_base, slave, command, value, &stat, NULL, NULL)) {
+		error = (stat & (I2C_INTR_COMP | I2C_INTR_ERRORS)) == 0 ? ETIMEDOUT : EIO;
 	}
-	if (!i2c_smbus_word(i2c5_base, slave, command, value, &stat, NULL, NULL)) {
-		return (stat & (I2C_INTR_COMP | I2C_INTR_ERRORS)) == 0 ? ETIMEDOUT : EIO;
-	}
-	return 0;
+	lck_mtx_unlock(&i2c5_lock);
+	return error;
 }
 
 /*
@@ -608,15 +634,147 @@ int
 hakios_mt6895_i2c_mt6375_write8(uint8_t slave, uint8_t command, uint8_t value)
 {
 	uint32_t stat = 0;
-	int error = i2c5_mt6375_ready();
+	int error;
 
-	if (error != 0) {
-		return error;
+	lck_mtx_lock(&i2c5_lock);
+	error = i2c5_mt6375_ready();
+	if (error == 0 && !i2c_write_reg8(i2c5_base, slave, command, value, &stat, NULL)) {
+		error = (stat & (I2C_INTR_COMP | I2C_INTR_ERRORS)) == 0 ? ETIMEDOUT : EIO;
 	}
-	if (!i2c_write_reg8(i2c5_base, slave, command, value, &stat, NULL)) {
-		return (stat & (I2C_INTR_COMP | I2C_INTR_ERRORS)) == 0 ? ETIMEDOUT : EIO;
+	lck_mtx_unlock(&i2c5_lock);
+	return error;
+}
+
+/*
+ * Strictly read-only 8-bit register probe on i2c-7 (0x11d04000, shared with BQ28Z610).
+ * Serialized by i2c7_lock so it never races with AppleSmartBattery's gauge loop.
+ */
+int
+hakios_mt6895_i2c7_read8(uint8_t slave, uint8_t command, uint8_t *value)
+{
+	uint32_t stat = 0;
+	uint32_t gates;
+	int error = 0;
+
+	if (value == NULL) {
+		return EINVAL;
 	}
-	return 0;
+	lck_mtx_lock(&i2c7_lock);
+	if (i2c_wrap_s_cached == 0) {
+		i2c_wrap_s_cached = ml_io_map(IIC_WRAP_S_BASE, IIC_WRAP_SIZE);
+	}
+	if (i2c_wrap_s_cached == 0) {
+		lck_mtx_unlock(&i2c7_lock);
+		return ENOMEM;
+	}
+	gates = i2c_rd(i2c_wrap_s_cached, IIC_CG_STA);
+	if ((gates & (1u << 4)) != 0u) {
+		lck_mtx_unlock(&i2c7_lock);
+		return EAGAIN;
+	}
+	if (i2c7_base == 0) {
+		i2c7_base = ml_io_map(0x11d04000ull, 0x1000u);
+	}
+	if (i2c7_base == 0) {
+		lck_mtx_unlock(&i2c7_lock);
+		return ENOMEM;
+	}
+	if (!i2c_smbus_byte(i2c7_base, slave, command, value, &stat, NULL, NULL)) {
+		error = (stat & (I2C_INTR_COMP | I2C_INTR_ERRORS)) == 0 ? ETIMEDOUT : EIO;
+	}
+	lck_mtx_unlock(&i2c7_lock);
+	return error;
+}
+
+/*
+ * Strictly read-only 8-bit register probe on i2c-9 (0x11d06000, SC8551 master @ 0x66).
+ * Checks IMP_IIC_WRAP_S bit 6 (0 = ON) and GPIO131/132 SCL9/SDA9 pinmux before any transfer.
+ * If the bootloader left i2c-9 TIMING=0 while SCL9/SDA9 are already muxed (mode 1),
+ * copies only the proven 400kHz timing divider from i2c-7 without writing any byte to slaves.
+ */
+int
+hakios_mt6895_i2c9_read8(uint8_t slave, uint8_t command, uint8_t *value, uint32_t *diag_out)
+{
+	uint32_t stat = 0;
+	uint32_t gates, timing, start_reg, m131 = 0xfu, m132 = 0xfu;
+	int error = 0;
+
+	if (value == NULL) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&i2c9_lock);
+	if (i2c_wrap_s_cached == 0) {
+		i2c_wrap_s_cached = ml_io_map(IIC_WRAP_S_BASE, IIC_WRAP_SIZE);
+	}
+	if (i2c_wrap_s_cached == 0) {
+		lck_mtx_unlock(&i2c9_lock);
+		return ENOMEM;
+	}
+	gates = i2c_rd(i2c_wrap_s_cached, IIC_CG_STA);
+	if ((gates & (1u << 6)) != 0u) {
+		if (diag_out) {
+			*diag_out = gates;
+		}
+		lck_mtx_unlock(&i2c9_lock);
+		return EAGAIN;
+	}
+	if (i2c9_base == 0) {
+		i2c9_base = ml_io_map(0x11d06000ull, 0x1000u);
+	}
+	if (i2c9_base == 0) {
+		lck_mtx_unlock(&i2c9_lock);
+		return ENOMEM;
+	}
+	if (i2c_gpio_cached == 0) {
+		i2c_gpio_cached = ml_io_map(0x10005000ull, 0x1000u);
+	}
+	if (i2c_gpio_cached != 0) {
+		uint32_t gword = i2c_rd(i2c_gpio_cached, 0x300u + (131u / 8u) * 16u);
+		m131 = (gword >> ((131u % 8u) * 4u)) & 0xfu;
+		m132 = (gword >> ((132u % 8u) * 4u)) & 0xfu;
+	}
+	timing = i2c_rd(i2c9_base, I2C_TIMING) & 0xffffu;
+	start_reg = i2c_rd(i2c9_base, I2C_START) & 0xffffu;
+	if (diag_out) {
+		*diag_out = ((m131 & 0xfu) << 28) | ((m132 & 0xfu) << 24) |
+		    ((timing & 0xffffu) << 8) | (gates & 0xffu);
+	}
+	if (timing == 0xffffu || (start_reg & 1u) != 0u) {
+		lck_mtx_unlock(&i2c9_lock);
+		return EBUSY;
+	}
+	if (timing == 0u) {
+		if (m131 != 1u || m132 != 1u) {
+			lck_mtx_unlock(&i2c9_lock);
+			return ENXIO;
+		}
+		uint32_t ref_timing = 0x0206u, ref_ltiming = 0x0206u, ref_clkdiv = 0u;
+		if (i2c7_base != 0) {
+			uint32_t t7 = i2c_rd(i2c7_base, I2C_TIMING) & 0xffffu;
+			if (t7 != 0u && t7 != 0xffffu) {
+				ref_timing  = t7;
+				ref_ltiming = i2c_rd(i2c7_base, I2C_LTIMING) & 0xffffu;
+				ref_clkdiv  = i2c_rd(i2c7_base, I2C_CLOCK_DIV) & 0xffffu;
+			}
+		}
+		i2c_wr(i2c9_base, I2C_CLOCK_DIV, ref_clkdiv);
+		i2c_wr(i2c9_base, I2C_LTIMING, ref_ltiming);
+		i2c_wr(i2c9_base, I2C_TIMING, ref_timing);
+		timing = i2c_rd(i2c9_base, I2C_TIMING) & 0xffffu;
+		if (diag_out) {
+			*diag_out = ((m131 & 0xfu) << 28) | ((m132 & 0xfu) << 24) |
+			    ((timing & 0xffffu) << 8) | (gates & 0xffu);
+		}
+		if (timing == 0u || timing == 0xffffu) {
+			lck_mtx_unlock(&i2c9_lock);
+			return ENXIO;
+		}
+	}
+	if (!i2c_smbus_byte(i2c9_base, slave, command, value, &stat, NULL, NULL)) {
+		error = (stat & (I2C_INTR_COMP | I2C_INTR_ERRORS)) == 0 ? ETIMEDOUT : EIO;
+	}
+	lck_mtx_unlock(&i2c9_lock);
+	return error;
 }
 #endif
 
@@ -796,20 +954,24 @@ i2c7_read_battery(struct hakios_power_sample *sample)
 	bool ok_mv, ok_ma, ok_dk, ok_soc, ok_cycles, ok_full, ok_design, ok_rem, ok_status;
 	uint32_t gates;
 
+	lck_mtx_lock(&i2c7_lock);
 	if (i2c_wrap_s_cached == 0) {
 		i2c_wrap_s_cached = ml_io_map(IIC_WRAP_S_BASE, IIC_WRAP_SIZE);
 	}
 	if (i2c_wrap_s_cached == 0) {
+		lck_mtx_unlock(&i2c7_lock);
 		return ENOMEM;
 	}
 	gates = i2c_rd(i2c_wrap_s_cached, IIC_CG_STA);
 	if ((gates & (1u << 4)) != 0u) {
+		lck_mtx_unlock(&i2c7_lock);
 		return EAGAIN;
 	}
 	if (i2c7_base == 0) {
 		i2c7_base = ml_io_map(0x11d04000ull, 0x1000u);
 	}
 	if (i2c7_base == 0) {
+		lck_mtx_unlock(&i2c7_lock);
 		return ENOMEM;
 	}
 
@@ -827,6 +989,7 @@ i2c7_read_battery(struct hakios_power_sample *sample)
 		uint16_t average, soh;
 
 		if (!ok_mv || !ok_soc || !ok_dk || !ok_ma) {
+			lck_mtx_unlock(&i2c7_lock);
 			return EIO;
 		}
 		sample->soc = soc;
@@ -843,8 +1006,10 @@ i2c7_read_battery(struct hakios_power_sample *sample)
 		sample->soh_percent = i2c_smbus_word(i2c7_base, BQ28Z610_ADDR, 0x2eu,
 		    &soh, NULL, NULL, NULL) && soh > 0 && soh <= 100 ? soh : -1;
 		sample->gauge_full = ok_status && (status_word & (1u << 5)) != 0;
+		lck_mtx_unlock(&i2c7_lock);
 		return 0;
 	}
+	lck_mtx_unlock(&i2c7_lock);
 
 	if (!ok_mv || !ok_soc) {
 		i2c_battery_failures++;
@@ -1025,6 +1190,95 @@ i2c6_clock_is_on(void)
 		return false;
 	}
 	return (i2c_rd(i2c_wrap_c_cached, IIC_CG_STA) & (1u << 1)) == 0u;
+}
+
+/*
+ * Strictly read-only 16-bit big-endian and 8-bit probes on i2c-6 (0x11281000).
+ * Serialized by i2c6_lock so TFA98xx speaker probes never race with KTZ8863A backlight.
+ */
+int
+hakios_mt6895_i2c6_read16_be(uint8_t slave, uint8_t command, uint16_t *val_be, uint32_t *diag_out)
+{
+	uint16_t val_le = 0;
+	uint32_t stat = 0, gates = 0;
+	int error = 0;
+
+	if (val_be == NULL) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&i2c6_lock);
+	if (i2c_wrap_c_cached == 0) {
+		i2c_wrap_c_cached = (i2c_wrap_c != 0) ? i2c_wrap_c
+		                                      : ml_io_map(IIC_WRAP_C_BASE, IIC_WRAP_SIZE);
+	}
+	if (i2c_wrap_c_cached == 0) {
+		lck_mtx_unlock(&i2c6_lock);
+		return ENOMEM;
+	}
+	gates = i2c_rd(i2c_wrap_c_cached, IIC_CG_STA);
+	if (diag_out != NULL) {
+		*diag_out = gates;
+	}
+	if ((gates & (1u << 1)) != 0u) {
+		lck_mtx_unlock(&i2c6_lock);
+		return EAGAIN;
+	}
+	if (i2c6_base == 0) {
+		i2c6_base = ml_io_map(0x11281000ull, 0x1000u);
+	}
+	if (i2c6_base == 0) {
+		lck_mtx_unlock(&i2c6_lock);
+		return ENOMEM;
+	}
+	if (!i2c_smbus_word(i2c6_base, slave, command, &val_le, &stat, NULL, NULL)) {
+		error = (stat & (I2C_INTR_COMP | I2C_INTR_ERRORS)) == 0 ? ETIMEDOUT : EIO;
+	} else {
+		*val_be = (uint16_t)(((val_le & 0xffu) << 8) | ((val_le >> 8) & 0xffu));
+	}
+	i2c_spin_us(120);
+	lck_mtx_unlock(&i2c6_lock);
+	return error;
+}
+
+int
+hakios_mt6895_i2c6_read8(uint8_t slave, uint8_t command, uint8_t *value, uint32_t *diag_out)
+{
+	uint32_t stat = 0, gates = 0;
+	int error = 0;
+
+	if (value == NULL) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&i2c6_lock);
+	if (i2c_wrap_c_cached == 0) {
+		i2c_wrap_c_cached = (i2c_wrap_c != 0) ? i2c_wrap_c
+		                                      : ml_io_map(IIC_WRAP_C_BASE, IIC_WRAP_SIZE);
+	}
+	if (i2c_wrap_c_cached == 0) {
+		lck_mtx_unlock(&i2c6_lock);
+		return ENOMEM;
+	}
+	gates = i2c_rd(i2c_wrap_c_cached, IIC_CG_STA);
+	if (diag_out != NULL) {
+		*diag_out = gates;
+	}
+	if ((gates & (1u << 1)) != 0u) {
+		lck_mtx_unlock(&i2c6_lock);
+		return EAGAIN;
+	}
+	if (i2c6_base == 0) {
+		i2c6_base = ml_io_map(0x11281000ull, 0x1000u);
+	}
+	if (i2c6_base == 0) {
+		lck_mtx_unlock(&i2c6_lock);
+		return ENOMEM;
+	}
+	if (!i2c_smbus_byte(i2c6_base, slave, command, value, &stat, NULL, NULL)) {
+		error = (stat & (I2C_INTR_COMP | I2C_INTR_ERRORS)) == 0 ? ETIMEDOUT : EIO;
+	}
+	i2c_spin_us(120);
+	lck_mtx_unlock(&i2c6_lock);
+	return error;
 }
 
 static bool
@@ -1491,7 +1745,7 @@ hakios_mt6895_i2c_peek_c6(void)
 		int cpufreq_arg = 0;
 		int cpufreq_mhz_arg = 0;
 		int cpufreq_en_arg = 1;
-		int cpufreq_dom_arg = 6; /* bit1=dom1(A78 4..6), bit2=dom2(A78 7) */
+		int cpufreq_dom_arg = 7; /* bit0=dom0(A55 0..3), bit1=dom1(A78 4..6), bit2=dom2(A78 7) */
 
 		if (PE_parse_boot_argn("cpufreq_probe", &cpufreq_arg, sizeof(cpufreq_arg)) && cpufreq_arg != 0) {
 			hakios_mt6895_cpufreq_probe_ro(cpufreq_arg);
@@ -1501,7 +1755,14 @@ hakios_mt6895_i2c_peek_c6(void)
 			(void)PE_parse_boot_argn("cpufreq_dom", &cpufreq_dom_arg, sizeof(cpufreq_dom_arg));
 			hakios_mt6895_cpufreq_boost((unsigned)cpufreq_mhz_arg,
 			    (cpufreq_en_arg > 0) ? (uint32_t)cpufreq_en_arg : 1u,
-			    (cpufreq_dom_arg > 0) ? (uint32_t)cpufreq_dom_arg : 6u);
+			    (cpufreq_dom_arg > 0) ? (uint32_t)cpufreq_dom_arg : 7u);
+		}
+		{
+			int dcm_off_arg = 0;
+			if (PE_parse_boot_argn("cpu_dcm_off", &dcm_off_arg, sizeof(dcm_off_arg)) && dcm_off_arg > 0) {
+				hakios_mt6895_cpu_dcm_apply(dcm_off_arg);
+				printf("cpufreq: cpu_dcm_off=%d applied at boot\n", cpu_dcm_mode);
+			}
 		}
 	}
 
@@ -1525,7 +1786,7 @@ hakios_mt6895_i2c_peek_c6(void)
 		}
 	}
 
-	/* Optional MT6895 display SMI QoS init (opt-in smi_qos=1, default 0 = untouched). */
+	/* Optional MT6895 display SMI QoS init (respect boot-arg smi_qos=1 R16 baseline; no silent mode=2 promotion). */
 	{
 		int smi_qos_arg = 0;
 
@@ -1543,7 +1804,7 @@ hakios_mt6895_i2c_peek_c6(void)
 		}
 	}
 
-	/* Optional MT6895 LARB0/20 stock OSTDL init (opt-in larb_ostd=1[p7/9] or 2[all 16], default 0 = untouched). */
+	/* Optional MT6895 LARB0/20 stock OSTDL init (opt-in larb_ostd=1/2; default 0 per R16 baseline). */
 	{
 		int larb_ostd_arg = 0;
 
@@ -1571,6 +1832,15 @@ hakios_mt6895_i2c_peek_c6(void)
 		} else if (ovl_l1_arg > 0) {
 			hakios_mt6895_ovl_l1_off_setup(ovl_l1_arg);
 		}
+	}
+
+	/* Sync physical CSOT DSI0 + kern.hakios.display_hz to boot-arg fb_hz right after DVFSRC + OVL L1 init. */
+	{
+		extern void hakios_disp_hz_boot_sync(void);
+		extern void hakios_tearguard_apply_stock_rdma_golden(void);
+		hakios_disp_hz_boot_sync();
+		/* Align RDMA0/RDMA2 golden thresholds & FIFO_CON (bit31=0, GMC_SET2=0x100) to Stock HyperOS 2 144Hz. */
+		hakios_tearguard_apply_stock_rdma_golden();
 	}
 }
 
@@ -1691,7 +1961,7 @@ i2c_probe_audio_platform_ro(void)
 	}
 
 	if (i2c_afe_cached == 0) {
-		i2c_afe_cached = ml_io_map(MT6895_AFE_PHYS, 0x1000u);
+		i2c_afe_cached = ml_io_map(MT6895_AFE_PHYS, 0x2000u);
 	}
 	if (i2c_afe_cached == 0) {
 		printf("i2c: tfa: cannot map AFE 0x%llx\n", (unsigned long long)MT6895_AFE_PHYS);
@@ -1704,7 +1974,7 @@ i2c_probe_audio_platform_ro(void)
 	    i2c_rd(i2c_afe_cached, 0x1f0u), i2c_rd(i2c_afe_cached, 0x1dcu));
 }
 
-static void
+static uint32_t
 i2c_sample_i2s3_edges_1ms(const char *tag)
 {
 	uint64_t deadline, start_t, end_t;
@@ -1716,7 +1986,7 @@ i2c_sample_i2s3_edges_1ms(const char *tag)
 	uint64_t ns = 0;
 
 	if (i2c_gpio_cached == 0) {
-		return;
+		return 0u;
 	}
 	prev = *(volatile uint32_t *)(i2c_gpio_cached + 0x200u);
 	__asm__ volatile ("" ::: "memory");
@@ -1756,6 +2026,7 @@ i2c_sample_i2s3_edges_1ms(const char *tag)
 	printf("i2c: tfa: i2s3_din[%s] %u samples in %llu us: BCK(21) hi=%u edges=%u | LRCK(22) hi=%u edges=%u | DO(24) hi=%u edges=%u\n",
 	    tag, samples, (unsigned long long)(ns / 1000ull),
 	    bck_hi, bck_edges, lrck_hi, lrck_edges, do_hi, do_edges);
+	return do_edges;
 }
 
 static void
@@ -1797,20 +2068,17 @@ i2c_log_tfa_sta_ro(const char *tag)
 }
 
 /*
- * Helper: bring up APLL2 (196.608 MHz) + TOPCKGEN + AFE clocks + I2S3 (48 kHz 32-bit master)
- * + AFE SGEN -> O0O1 (0x40). amp_div in [0..5]: 0=1/128, 1=1/64, 2=1/32, 3=1/16(-24dB), 4=1/8, 5=1/4.
+ * Helper: bring up APLL2 (196.608 MHz) + TOPCKGEN audio muxes/I2S3 divider + AFE core clocks.
+ * Shared by both SGEN test tone and DL1 DMA PCM playback.
  */
 static bool
-afe_i2s3_sgen_start(unsigned amp_div)
+afe_i2s3_clocks_on(void)
 {
-	uint32_t con0, con1, con2, pwr, eng2, auddiv0, auddiv2, top0, top2, sgen0;
+	uint32_t con0, con1, con2, pwr, eng2, auddiv0, auddiv2, top0, top2;
 
 	if (i2c_afe_cached == 0 || i2c_topckgen_cached == 0 || i2c_apmixed_cached == 0) {
 		printf("i2c: spk: AFE/TOPCKGEN/APMIXED not mapped or audio PD off\n");
 		return false;
-	}
-	if (amp_div > 5u) {
-		amp_div = 5u;                   /* safety cap: max 1/4 (-12 dB) */
 	}
 
 	con0 = i2c_rd(i2c_apmixed_cached, 0x33cu);
@@ -1818,7 +2086,7 @@ afe_i2s3_sgen_start(unsigned amp_div)
 	con2 = i2c_rd(i2c_apmixed_cached, 0x344u);
 	pwr  = i2c_rd(i2c_apmixed_cached, 0x34cu);
 	eng2 = i2c_rd(i2c_topckgen_cached, 0x0e0u);
-	printf("i2c: tfa: sgen: pre APLL2 CON0..2/PWR=%08x %08x %08x %08x TOP_0e0=%08x\n",
+	printf("i2c: tfa: clk: pre APLL2 CON0..2/PWR=%08x %08x %08x %08x TOP_0e0=%08x\n",
 	    con0, con1, con2, pwr, eng2);
 
 	/* 1. Power on APLL2 (196.608 MHz = 48 kHz family): PWR_ON(bit0)=1, ISO(bit1)=0, EN(bit0) */
@@ -1856,7 +2124,7 @@ afe_i2s3_sgen_start(unsigned amp_div)
 	i2c_wr(i2c_topckgen_cached, 0x328u, auddiv2);
 	i2c_spin_us(50);
 
-	/* 3. AFE clocks + APLL2 tuner + 24M engine + AFE_ON + I2S3 (48k 32-bit I2S) + SGEN->O0O1 */
+	/* 3. AFE clocks + APLL2 tuner + 24M engine */
 	top0 = i2c_rd(i2c_afe_cached, 0x000u);
 	top0 &= ~((1u << 2) | (1u << 9) | (1u << 18));  /* ungate afe_afe, afe_24m, afe_apll2_tuner */
 	i2c_wr(i2c_afe_cached, 0x000u, top0);
@@ -1868,6 +2136,24 @@ afe_i2s3_sgen_start(unsigned amp_div)
 	i2c_wr(i2c_afe_cached, 0x3f4u, (i2c_rd(i2c_afe_cached, 0x3f4u) & ~0x0000fff7u) | 0x00000374u);
 	i2c_wr(i2c_afe_cached, 0x3f4u, i2c_rd(i2c_afe_cached, 0x3f4u) | 0x1u);
 	i2c_wr(i2c_afe_cached, 0xdd0u, i2c_rd(i2c_afe_cached, 0xdd0u) | (1u << 1)); /* AFE_24M_ON */
+	return true;
+}
+
+/*
+ * Helper: bring up APLL2 (196.608 MHz) + TOPCKGEN + AFE clocks + I2S3 (48 kHz 32-bit master)
+ * + AFE SGEN -> O0O1 (0x40). amp_div in [0..5]: 0=1/128, 1=1/64, 2=1/32, 3=1/16(-24dB), 4=1/8, 5=1/4.
+ */
+static bool
+afe_i2s3_sgen_start(unsigned amp_div)
+{
+	uint32_t sgen0;
+
+	if (!afe_i2s3_clocks_on()) {
+		return false;
+	}
+	if (amp_div > 5u) {
+		amp_div = 5u;                   /* safety cap: max 1/4 (-12 dB) */
+	}
 
 	i2c_wr(i2c_afe_cached, 0x010u, i2c_rd(i2c_afe_cached, 0x010u) | 0x1u);      /* AFE_ON */
 	i2c_wr(i2c_afe_cached, 0x040u, 0x00001a0bu);    /* I2S3: HD_EN|48k|I2S|32-bit|EN */
@@ -1892,6 +2178,210 @@ afe_i2s3_sgen_start(unsigned amp_div)
 	return true;
 }
 
+/*
+ * MT6895 AFE DL1 DMA -> O00/O01 -> I2S3 (48 kHz 16-bit signed stereo PCM).
+ * All offsets verified directly from xaga's vendor_lib_modules__snd-soc-mt6895-afe.ko:
+ *   - SMC 0xC2000517(op=0) = MTK_SIP_KERNEL_AUDIO_CONTROL init (mt6895_afe_pcm_dev_probe+0x420)
+ *   - Audio SRAM @ 0x1e102000 (72 KiB normal mode, 96 KiB compact mode); 32 KiB ring [0x1e102000..0x1e109fff]
+ *   - AFE_CONN0 (+0x20) bit5 = DL1_CH1(I05)->O00; AFE_CONN1 (+0x24) bit6 = DL1_CH2(I06)->O01
+ *   - AFE_CONN_24BIT (+0x48) = 0xffffffff, AFE_CONN_24BIT_1 (+0x994) = 0xffffffff
+ *   - AFE_DL1_CON0 (+0x4c): fs=0xa<<24 (48kHz), sram_mode=1<<5, hd=0 (16-bit), mono=0 (stereo)
+ *   - AFE_DL1_BASE_MSB/BASE/CUR/END_MSB/END (+0x50/+0x54/+0x5c/+0x60/+0x64)
+ *   - AFE_AGENT_ON (+0x1b00) / SET (+0x1b04) / CLR (+0x1b08): bit 4 = DL1_ON
+ *   - AFE_DL1_RCH_MON (+0xbc4) / AFE_DL1_LCH_MON (+0xbc8): live sample monitors
+ */
+#define MT6895_AUDIO_SRAM_PHYS          0x1e102000ull
+#define AFE_DL1_RING_BYTES              0x8000u         /* 32 KiB = 8192 stereo 16-bit frames = 170.67 ms */
+#define AFE_DL1_MAX_FRAMES              (48000u * 5u)   /* hard 5.0 s duration cap */
+#define MTK_SIP_KERNEL_AUDIO_CONTROL    0xc2000517ull
+
+static void
+afe_audio_smc_call(uint64_t op, uint64_t *r0_out, uint64_t *r1_out)
+{
+	register uint64_t x0 __asm__("x0") = MTK_SIP_KERNEL_AUDIO_CONTROL;
+	register uint64_t x1 __asm__("x1") = op;
+	register uint64_t x2 __asm__("x2") = 0;
+	register uint64_t x3 __asm__("x3") = 0;
+	register uint64_t x4 __asm__("x4") = 0;
+	register uint64_t x5 __asm__("x5") = 0;
+	register uint64_t x6 __asm__("x6") = 0;
+	register uint64_t x7 __asm__("x7") = 0;
+
+	__asm__ volatile ("smc #0"
+	    : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3),
+	      "+r" (x4), "+r" (x5), "+r" (x6), "+r" (x7)
+	    :
+	    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+	if (r0_out) *r0_out = x0;
+	if (r1_out) *r1_out = x1;
+}
+
+static void
+afe_audio_smc_init_once(void)
+{
+	uint64_t r0 = 0, r1 = 0, r0_7 = 0, r1_7 = 0;
+	if (!i2c_afe_smc_inited) {
+		afe_audio_smc_call(0ull, &r0, &r1);
+		afe_audio_smc_call(7ull, &r0_7, &r1_7); /* MTK_AUDIO_SMC_OP_DOMAIN_SIDEBANDS */
+		i2c_afe_smc_inited = true;
+		printf("i2c: spk: dl1: SMC 0xc2000517 op0=(0x%llx,0x%llx) op7=(0x%llx,0x%llx)\n",
+		    (unsigned long long)r0, (unsigned long long)r1,
+		    (unsigned long long)r0_7, (unsigned long long)r1_7);
+	}
+}
+
+static bool
+afe_dl1_acquire_ring(uint8_t **va_out, uint64_t *pa_out, bool *is_sram_out)
+{
+	/* Ensure AFE clocks & TF-A audio domain are enabled BEFORE touching Audio SRAM */
+	if (!afe_i2s3_clocks_on()) {
+		return false;
+	}
+	afe_audio_smc_init_once();
+
+	/* Clear CPU/SRAM compact mode bits [2:1] in AFE_MEMIF_CON0 (+0x8cc) first */
+	i2c_wr(i2c_afe_cached, 0x8ccu, i2c_rd(i2c_afe_cached, 0x8ccu) & ~0x6u);
+	/* Ensure DL1 normal SRAM mode (bit 5 = 1) */
+	i2c_wr(i2c_afe_cached, 0x04cu, (i2c_rd(i2c_afe_cached, 0x04cu) | (1u << 5)));
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	if (i2c_afe_sram_va == 0) {
+		i2c_afe_sram_va = ml_io_map_unmappable((vm_offset_t)MT6895_AUDIO_SRAM_PHYS,
+		    AFE_DL1_RING_BYTES, 0x6u /* WCOMB */);
+	}
+	if (i2c_afe_sram_va != 0) {
+		volatile uint32_t *p = (volatile uint32_t *)i2c_afe_sram_va;
+		p[0] = 0x5a5a1234u;
+		p[1] = 0xa5a58765u;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		uint32_t rb0 = p[0], rb1 = p[1];
+		if (rb0 == 0x5a5a1234u && rb1 == 0xa5a58765u) {
+			bzero((void *)i2c_afe_sram_va, AFE_DL1_RING_BYTES);
+			__asm__ volatile ("dsb sy" ::: "memory");
+			*va_out = (uint8_t *)i2c_afe_sram_va;
+			*pa_out = MT6895_AUDIO_SRAM_PHYS;
+			*is_sram_out = true;
+			return true;
+		}
+		printf("i2c: spk: dl1: audio_sram@0x1e102000 readback mismatch (%08x/%08x); falling back to DRAM\n",
+		    rb0, rb1);
+	}
+
+	if (i2c_afe_dram_va == 0) {
+		vm_offset_t mem = 0;
+		if (kmem_alloc_contig(kernel_map, &mem, AFE_DL1_RING_BYTES, PAGE_MASK, 0, 0,
+		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			printf("i2c: spk: dl1: DRAM ring alloc failed\n");
+			return false;
+		}
+		i2c_afe_dram_va = mem;
+		i2c_afe_dram_pa = kvtophys(mem);
+	}
+	bzero((void *)i2c_afe_dram_va, AFE_DL1_RING_BYTES);
+	FlushPoC_DcacheRegion(i2c_afe_dram_va, AFE_DL1_RING_BYTES);
+	*va_out = (uint8_t *)i2c_afe_dram_va;
+	*pa_out = i2c_afe_dram_pa;
+	*is_sram_out = false;
+	return true;
+}
+
+static bool
+afe_i2s3_dl1_prepare_i2s3(uint64_t ring_pa, bool is_sram)
+{
+	uint64_t end_pa = ring_pa + (uint64_t)AFE_DL1_RING_BYTES - 1ull;
+	uint32_t dl1_con0;
+
+	if (!afe_i2s3_clocks_on()) {
+		return false;
+	}
+	afe_audio_smc_init_once();
+
+	/* Ensure SGEN is completely off: exact mt6895_sgen_set OFF = 0x3f (NOT 0x7f!) */
+	i2c_wr(i2c_afe_cached, 0x1f0u, 0x00000000u);
+	i2c_wr(i2c_afe_cached, 0x1dcu, 0x0000003fu);
+
+	/* Match mt6895_afe_runtime_resume: PDN_TML=1, non-compact SRAM, 24-bit interconnect outputs */
+	i2c_wr(i2c_afe_cached, 0x000u, i2c_rd(i2c_afe_cached, 0x000u) | (1u << 29));
+	i2c_wr(i2c_afe_cached, 0x8ccu, i2c_rd(i2c_afe_cached, 0x8ccu) & ~0x6u);
+	i2c_wr(i2c_afe_cached, 0x048u, 0xffffffffu);    /* AFE_CONN_24BIT */
+	i2c_wr(i2c_afe_cached, 0x994u, 0xffffffffu);    /* AFE_CONN_24BIT_1 */
+
+	/* Connect DL1_CH1 (I05, bit5) -> O00 (I2S3 L) and DL1_CH2 (I06, bit6) -> O01 (I2S3 R) */
+	i2c_wr(i2c_afe_cached, 0x020u, i2c_rd(i2c_afe_cached, 0x020u) | (1u << 5));
+	i2c_wr(i2c_afe_cached, 0x024u, i2c_rd(i2c_afe_cached, 0x024u) | (1u << 6));
+
+	/* Also program AFE_TINY_CONN5 (+0x52c) ch1=DL1_CH1(0)@[21:16], ch2=DL1_CH2(1)@[29:24] ready if needed */
+	{
+		uint32_t tc5 = i2c_rd(i2c_afe_cached, 0x52cu);
+		tc5 = (tc5 & ~((0x3fu << 16) | (0x3fu << 24))) | (0x00u << 16) | (0x01u << 24);
+		i2c_wr(i2c_afe_cached, 0x52cu, tc5);
+	}
+
+	/* Keep DL1 stopped while programming ring registers & powering on TFA9873 amps */
+	i2c_wr(i2c_afe_cached, 0x1b08u, (1u << 4));
+	i2c_wr(i2c_afe_cached, 0x1b00u, i2c_rd(i2c_afe_cached, 0x1b00u) & ~(1u << 4));
+
+	/* DL1_CON0: fs=0xa (48kHz)@[27:24], minlen=0@[23:20], pbuf=0@[13:12], mono=0@8, sram_mode@5, hd=0@0 (16-bit) */
+	dl1_con0 = (0xau << 24) | (is_sram ? (1u << 5) : 0u);
+	i2c_wr(i2c_afe_cached, 0x04cu, dl1_con0);
+
+	/* Program 36-bit ring buffer physical addresses */
+	i2c_wr(i2c_afe_cached, 0x050u, (uint32_t)((ring_pa >> 32) & 0xfu));
+	i2c_wr(i2c_afe_cached, 0x054u, (uint32_t)(ring_pa & 0xffffffffu));
+	i2c_wr(i2c_afe_cached, 0x060u, (uint32_t)((end_pa >> 32) & 0xfu));
+	i2c_wr(i2c_afe_cached, 0x064u, (uint32_t)(end_pa & 0xffffffffu));
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	/* Enable AFE_ON and I2S3 (48kHz 32-bit master) so BCK/LRCK lock BEFORE TFA9873 power-on */
+	i2c_wr(i2c_afe_cached, 0x010u, i2c_rd(i2c_afe_cached, 0x010u) | 0x1u);
+	i2c_wr(i2c_afe_cached, 0x040u, 0x00001a0bu);
+	i2c_spin_us(3000);
+	return true;
+}
+
+static void
+afe_i2s3_dl1_enable_dma(uint64_t ring_pa, bool is_sram)
+{
+	uint64_t end_pa = ring_pa + (uint64_t)AFE_DL1_RING_BYTES - 1ull;
+	uint32_t agent_on;
+
+	/* Assert DL1_ON (bit 4 in AFE_AGENT_ON 0x1b00) AFTER both TFA9873 amps are ready */
+	i2c_wr(i2c_afe_cached, 0x1b00u, i2c_rd(i2c_afe_cached, 0x1b00u) | (1u << 4));
+	agent_on = i2c_rd(i2c_afe_cached, 0x1b00u);
+	if ((agent_on & (1u << 4)) == 0u) {
+		i2c_wr(i2c_afe_cached, 0x1b04u, (1u << 4));
+		agent_on = i2c_rd(i2c_afe_cached, 0x1b00u);
+	}
+	i2c_spin_us(2000);
+
+	printf("i2c: spk: dl1: active backend=%s pa=0x%llx..0x%llx CON0=%08x AGENT=%08x CUR=%08x BOUND=%08x CONN=%08x/%08x SECM=%08x/%08x TC5=%08x RS=%08x SGEN2=%08x MON=%08x/%08x I2S3=%08x TOP0=%08x\n",
+	    is_sram ? "sram" : "dram",
+	    (unsigned long long)ring_pa, (unsigned long long)end_pa,
+	    i2c_rd(i2c_afe_cached, 0x04cu), agent_on,
+	    i2c_rd(i2c_afe_cached, 0x05cu), i2c_rd(i2c_afe_cached, 0x154u),
+	    i2c_rd(i2c_afe_cached, 0x020u), i2c_rd(i2c_afe_cached, 0x024u),
+	    i2c_rd(i2c_afe_cached, 0x1020u), i2c_rd(i2c_afe_cached, 0x1024u),
+	    i2c_rd(i2c_afe_cached, 0x52cu), i2c_rd(i2c_afe_cached, 0x494u),
+	    i2c_rd(i2c_afe_cached, 0x1dcu),
+	    i2c_rd(i2c_afe_cached, 0xbc8u), i2c_rd(i2c_afe_cached, 0xbc4u),
+	    i2c_rd(i2c_afe_cached, 0x040u), i2c_rd(i2c_afe_cached, 0x000u));
+}
+
+static void
+afe_i2s3_dl1_stop(void)
+{
+	if (i2c_afe_cached == 0) {
+		return;
+	}
+	i2c_wr(i2c_afe_cached, 0x1b08u, (1u << 4));
+	i2c_wr(i2c_afe_cached, 0x1b00u, i2c_rd(i2c_afe_cached, 0x1b00u) & ~(1u << 4));
+	i2c_wr(i2c_afe_cached, 0x020u, i2c_rd(i2c_afe_cached, 0x020u) & ~(1u << 5));
+	i2c_wr(i2c_afe_cached, 0x024u, i2c_rd(i2c_afe_cached, 0x024u) & ~(1u << 6));
+	i2c_wr(i2c_afe_cached, 0x040u, 0x00000000u);
+	i2c_wr(i2c_afe_cached, 0x010u, i2c_rd(i2c_afe_cached, 0x010u) & ~0x1u);
+	i2c_spin_us(1000);
+}
+
 static void
 afe_i2s3_sgen_stop(void)
 {
@@ -1899,7 +2389,7 @@ afe_i2s3_sgen_stop(void)
 		return;
 	}
 	i2c_wr(i2c_afe_cached, 0x1f0u, 0x00000000u);
-	i2c_wr(i2c_afe_cached, 0x1dcu, 0x0000007fu);
+	i2c_wr(i2c_afe_cached, 0x1dcu, 0x0000003fu);
 	i2c_wr(i2c_afe_cached, 0x040u, 0x00000000u);
 	i2c_wr(i2c_afe_cached, 0x010u, i2c_rd(i2c_afe_cached, 0x010u) & ~0x1u);
 	i2c_spin_us(1000);
@@ -1946,11 +2436,65 @@ i2c_run_afe_i2s3_sgen_test(void)
 #define TFA9873_RIGHT_ADDR      0x35u
 #define TFA9873_REV_EXPECT      0x0b73u
 #define HAKIOS_SPK_DEV_NAME     "hakios-speaker"
+#define HAKIOS_SPK_PCM_DEV_NAME "hakios-speaker-pcm"
 
 static int  i2c_spk_major = -1;
+static int  i2c_spk_pcm_major = -1;
 static bool i2c_spk_read_done;
 static bool i2c_spk_inited;
 static bool i2c_spk_busy;
+static LCK_MTX_DECLARE(i2c_spk_ctl_lock, &i2c_bus_lck_grp);
+static volatile uint32_t i2c_ca_yield_req;
+static volatile uint32_t i2c_ca_quiesce_req;
+
+static bool
+i2c_spk_take_exclusive(void)
+{
+	unsigned waited = 0u;
+
+	__atomic_store_n(&i2c_ca_yield_req, 1u, __ATOMIC_RELEASE);
+	while (waited <= 600u) {
+		lck_mtx_lock(&i2c_spk_ctl_lock);
+		if (!i2c_spk_busy) {
+			i2c_spk_busy = true;
+			lck_mtx_unlock(&i2c_spk_ctl_lock);
+			return true;
+		}
+		lck_mtx_unlock(&i2c_spk_ctl_lock);
+		delay_for_interval(5u, NSEC_PER_MSEC);
+		waited += 5u;
+	}
+	__atomic_store_n(&i2c_ca_yield_req, 0u, __ATOMIC_RELEASE);
+	return false;
+}
+
+static void
+i2c_spk_release_exclusive(void)
+{
+	lck_mtx_lock(&i2c_spk_ctl_lock);
+	i2c_spk_busy = false;
+	lck_mtx_unlock(&i2c_spk_ctl_lock);
+	__atomic_store_n(&i2c_ca_yield_req, 0u, __ATOMIC_RELEASE);
+}
+
+/* Active /dev/hakios-speaker-pcm streaming session state */
+static struct {
+	bool     open;
+	bool     started;
+	bool     is_sram;
+	bool     dma_stuck;
+	bool     mid_checked;
+	uint8_t *ring_va;
+	uint64_t ring_pa;
+	uint32_t wr_pos;
+	uint32_t last_hw_pos;
+	uint32_t cur_advances;
+	uint32_t total_frames;
+	uint32_t peak_in;
+	uint32_t peak_out;
+	uint32_t last_lmon;
+	uint32_t last_rmon;
+} i2c_pcm_st;
 
 static bool
 tfa_read16_locked(uint8_t addr7, uint8_t reg, uint16_t *val_be)
@@ -2307,10 +2851,9 @@ i2c_spk_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	}
 	i2c_spk_read_done = false;
 
-	if (i2c_spk_busy) {
+	if (!i2c_spk_take_exclusive()) {
 		return EBUSY;
 	}
-	i2c_spk_busy = true;
 
 	if (strncmp(cmd, "status", 6) == 0) {
 		i2c_log_tfa_sta_ro("status");
@@ -2382,13 +2925,316 @@ i2c_spk_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		rc = EINVAL;
 	}
 
-	i2c_spk_busy = false;
+	i2c_spk_release_exclusive();
 	return rc;
 }
 
 static const struct cdevsw i2c_spk_cdevsw = {
 	.d_open = i2c_spk_open, .d_close = i2c_spk_close, .d_read = i2c_spk_read,
 	.d_write = i2c_spk_write, .d_ioctl = eno_ioctl, .d_stop = eno_stop,
+	.d_reset = eno_reset, .d_select = eno_select, .d_mmap = eno_mmap,
+	.d_strategy = eno_strat, .d_type = 0
+};
+
+/*
+ * /dev/hakios-speaker-pcm: Safe, conservative-volume 48 kHz 16-bit signed stereo PCM
+ * output through MT6895 AFE DL1 DMA -> O00/O01 -> I2S3 -> Dual TFA9873N1B.
+ *   - Hard kernel attenuation ceiling: every sample shifted >> 2 (-12 dB max).
+ *   - Hard 5.0 s max playback duration; stuck-DMA timeout guard (300 ms).
+ *   - Guaranteed TFA9873 AMPE=0, PWDN=1 restore BEFORE stopping I2S3 on close().
+ */
+static uint32_t
+afe_dl1_hw_pos_for(uint64_t ring_pa)
+{
+	uint32_t cur = i2c_rd(i2c_afe_cached, 0x05cu);
+	uint32_t base = (uint32_t)(ring_pa & 0xffffffffu);
+	if (cur >= base && (cur - base) < AFE_DL1_RING_BYTES) {
+		return (cur - base) & ~3u;
+	}
+	return 0u;
+}
+
+static uint32_t
+afe_dl1_hw_pos(void)
+{
+	return afe_dl1_hw_pos_for(i2c_pcm_st.ring_pa);
+}
+
+static void
+afe_dl1_ring_write_at(uint8_t *ring_va, bool is_sram, uint32_t *wr_pos_io, const void *src, uint32_t nbytes)
+{
+	const uint8_t *s = (const uint8_t *)src;
+	uint32_t pos = *wr_pos_io;
+	while (nbytes > 0u) {
+		uint32_t chunk = AFE_DL1_RING_BYTES - pos;
+		if (chunk > nbytes) {
+			chunk = nbytes;
+		}
+		memcpy(ring_va + pos, s, chunk);
+		if (!is_sram) {
+			FlushPoC_DcacheRegion((vm_offset_t)(ring_va + pos), chunk);
+		}
+		pos = (pos + chunk) % AFE_DL1_RING_BYTES;
+		s += chunk;
+		nbytes -= chunk;
+	}
+	*wr_pos_io = pos;
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static void
+afe_dl1_ring_write_bytes(const void *src, uint32_t nbytes)
+{
+	afe_dl1_ring_write_at(i2c_pcm_st.ring_va, i2c_pcm_st.is_sram, &i2c_pcm_st.wr_pos, src, nbytes);
+}
+
+static uint32_t
+afe_dl1_ring_free_bytes(uint32_t hw_pos)
+{
+	uint32_t used = (i2c_pcm_st.wr_pos + AFE_DL1_RING_BYTES - hw_pos) % AFE_DL1_RING_BYTES;
+	if (used + 512u >= AFE_DL1_RING_BYTES) {
+		return 0u;
+	}
+	return AFE_DL1_RING_BYTES - used - 512u;
+}
+
+static int
+i2c_spk_pcm_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	if (!i2c_spk_inited) {
+		printf("i2c: spk: pcm: refusing open before TFA9873 init\n");
+		return EAGAIN;
+	}
+	if (i2c_afe_cached == 0 || i2c_topckgen_cached == 0 || i2c_apmixed_cached == 0) {
+		return ENXIO;
+	}
+	if (!i2c_spk_take_exclusive()) {
+		return EBUSY;
+	}
+	memset(&i2c_pcm_st, 0, sizeof(i2c_pcm_st));
+	if (!afe_dl1_acquire_ring(&i2c_pcm_st.ring_va, &i2c_pcm_st.ring_pa, &i2c_pcm_st.is_sram)) {
+		i2c_spk_release_exclusive();
+		return ENOMEM;
+	}
+	i2c_pcm_st.open = true;
+	return 0;
+}
+
+static int
+i2c_spk_pcm_start_hw(void)
+{
+	/* Stage A: bring up AFE clocks + I2S3 BCK/LRCK while DL1 DMA stays stopped */
+	if (!afe_i2s3_dl1_prepare_i2s3(i2c_pcm_st.ring_pa, i2c_pcm_st.is_sram)) {
+		return ENXIO;
+	}
+	/* Stage B: power on both TFA9873 amps (~75 ms) with 0 audio frames consumed */
+	lck_mtx_lock(&i2c6_lock);
+	if (!i2c6_clock_is_on()) {
+		lck_mtx_unlock(&i2c6_lock);
+		afe_i2s3_dl1_stop();
+		return ENXIO;
+	}
+	tfa_power_on_one_locked(TFA9873_LEFT_ADDR, "Left(RCV)");
+	tfa_power_on_one_locked(TFA9873_RIGHT_ADDR, "Right(SPK)");
+	lck_mtx_unlock(&i2c6_lock);
+
+	/* Stage C: assert DL1_ON now that amps are ready and pre-filled PCM starts at offset 0 */
+	afe_i2s3_dl1_enable_dma(i2c_pcm_st.ring_pa, i2c_pcm_st.is_sram);
+	{
+		uint32_t lm = i2c_rd(i2c_afe_cached, 0xbc8u);
+		uint32_t rm = i2c_rd(i2c_afe_cached, 0xbc4u);
+		uint32_t do_e = i2c_sample_i2s3_edges_1ms("dl1_pcm_conn01");
+		if (do_e == 0u && (lm != 0u || rm != 0u)) {
+			/* Fallback: enable I2S3 TINYCONN direct DL1_CH1/CH2 bypass (bit 13 = 0x2000 in AFE_I2S_CON3) */
+			i2c_wr(i2c_afe_cached, 0x040u, i2c_rd(i2c_afe_cached, 0x040u) | (1u << 13));
+			i2c_spin_us(1000);
+			printf("i2c: spk: dl1: DO(24) idle on CONN0/1 (MON=%08x/%08x); enabled I2S3 TINYCONN (I2S3=%08x TC5=%08x)\n",
+			    lm, rm, i2c_rd(i2c_afe_cached, 0x040u), i2c_rd(i2c_afe_cached, 0x52cu));
+			(void)i2c_sample_i2s3_edges_1ms("dl1_pcm_tinyconn");
+		}
+	}
+	i2c_pcm_st.last_hw_pos = afe_dl1_hw_pos();
+	i2c_pcm_st.started = true;
+	return 0;
+}
+
+static int
+i2c_spk_pcm_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	int16_t tmp[512 * 2];           /* 512 stereo frames = 2048 bytes per chunk */
+
+	if (!i2c_pcm_st.open) {
+		return EBADF;
+	}
+	if (i2c_pcm_st.dma_stuck) {
+		return EIO;
+	}
+
+	while (uio_resid(uio) >= 4) {
+		if (i2c_pcm_st.total_frames >= AFE_DL1_MAX_FRAMES) {
+			/* Hard 5.0 s duration cap reached: consume quietly */
+			break;
+		}
+		user_ssize_t avail = uio_resid(uio);
+		uint32_t rem_frames = AFE_DL1_MAX_FRAMES - i2c_pcm_st.total_frames;
+		uint32_t want_bytes = (avail > (user_ssize_t)sizeof(tmp)) ? (uint32_t)sizeof(tmp) : (uint32_t)avail;
+		want_bytes &= ~3u;
+		if (want_bytes / 4u > rem_frames) {
+			want_bytes = rem_frames * 4u;
+		}
+		if (want_bytes == 0u) {
+			break;
+		}
+
+		int err = uiomove((caddr_t)tmp, (int)want_bytes, uio);
+		if (err != 0) {
+			return err;
+		}
+
+		/* Enforce hard -12 dB ceiling (>> 2) on every sample inside kernel */
+		uint32_t nsamp = want_bytes / 2u;
+		for (uint32_t i = 0; i < nsamp; i++) {
+			int32_t s = tmp[i];
+			uint32_t a_in = (uint32_t)(s < 0 ? -s : s);
+			if (a_in > i2c_pcm_st.peak_in) {
+				i2c_pcm_st.peak_in = a_in;
+			}
+			int16_t att = (int16_t)(s >> 2);
+			uint32_t a_out = (uint32_t)(att < 0 ? -att : att);
+			if (a_out > i2c_pcm_st.peak_out) {
+				i2c_pcm_st.peak_out = a_out;
+			}
+			tmp[i] = att;
+		}
+
+		if (!i2c_pcm_st.started) {
+			/* Pre-fill 24 KiB (128 ms) before enabling I2S3 + amps + DL1; shorter clips start in close() */
+			afe_dl1_ring_write_bytes(tmp, want_bytes);
+			i2c_pcm_st.total_frames += want_bytes / 4u;
+			if (i2c_pcm_st.wr_pos >= 24576u) {
+				int rc = i2c_spk_pcm_start_hw();
+				if (rc != 0) {
+					return rc;
+				}
+			}
+			continue;
+		}
+
+		/* Hardware-paced ring wait with 300 ms stuck-DMA guard */
+		uint32_t stuck_ms = 0u;
+		for (;;) {
+			uint32_t hw = afe_dl1_hw_pos();
+			if (hw != i2c_pcm_st.last_hw_pos) {
+				i2c_pcm_st.cur_advances++;
+				i2c_pcm_st.last_hw_pos = hw;
+				stuck_ms = 0u;
+				uint32_t lm = i2c_rd(i2c_afe_cached, 0xbc8u);
+				uint32_t rm = i2c_rd(i2c_afe_cached, 0xbc4u);
+				if (lm != 0u) i2c_pcm_st.last_lmon = lm;
+				if (rm != 0u) i2c_pcm_st.last_rmon = rm;
+				if (!i2c_pcm_st.mid_checked && i2c_pcm_st.total_frames >= 12000u && (lm != 0u || rm != 0u)) {
+					i2c_pcm_st.mid_checked = true;
+					uint32_t do_mid = i2c_sample_i2s3_edges_1ms("dl1_pcm_mid");
+					if (do_mid == 0u && (i2c_rd(i2c_afe_cached, 0x040u) & (1u << 13)) == 0u) {
+						i2c_wr(i2c_afe_cached, 0x040u, i2c_rd(i2c_afe_cached, 0x040u) | (1u << 13));
+						i2c_spin_us(1000);
+						printf("i2c: spk: dl1: mid DO(24) idle (MON=%08x/%08x); enabled TINYCONN (I2S3=%08x)\n",
+						    lm, rm, i2c_rd(i2c_afe_cached, 0x040u));
+						(void)i2c_sample_i2s3_edges_1ms("dl1_pcm_mid_tc");
+					}
+				}
+			}
+			if (afe_dl1_ring_free_bytes(hw) >= want_bytes) {
+				break;
+			}
+			delay_for_interval(5u, NSEC_PER_MSEC);
+			stuck_ms += 5u;
+			if (stuck_ms >= 300u) {
+				printf("i2c: spk: dl1: DMA cursor stuck at off=0x%x (CUR=%08x AGENT=%08x); aborting safely\n",
+				    hw, i2c_rd(i2c_afe_cached, 0x05cu), i2c_rd(i2c_afe_cached, 0x1b00u));
+				i2c_pcm_st.dma_stuck = true;
+				return EIO;
+			}
+		}
+
+		afe_dl1_ring_write_bytes(tmp, want_bytes);
+		i2c_pcm_st.total_frames += want_bytes / 4u;
+	}
+	return 0;
+}
+
+static int
+i2c_spk_pcm_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	unsigned bl_after = 0;
+
+	if (!i2c_pcm_st.open) {
+		return 0;
+	}
+
+	/* If small audio was pre-filled without crossing threshold, start now so it plays */
+	if (!i2c_pcm_st.started && i2c_pcm_st.total_frames > 0u) {
+		(void)i2c_spk_pcm_start_hw();
+	}
+
+	if (i2c_pcm_st.started && !i2c_pcm_st.dma_stuck) {
+		/* Write 4096 bytes (~21 ms) of silence tail and wait bounded <= 220 ms for drain */
+		uint32_t zero_chunk[256];
+		memset(zero_chunk, 0, sizeof(zero_chunk));
+		for (unsigned k = 0; k < 4u; k++) {
+			uint32_t hw = afe_dl1_hw_pos();
+			if (afe_dl1_ring_free_bytes(hw) >= sizeof(zero_chunk)) {
+				afe_dl1_ring_write_bytes(zero_chunk, sizeof(zero_chunk));
+			}
+		}
+		uint32_t target_drain = (i2c_pcm_st.wr_pos + AFE_DL1_RING_BYTES - afe_dl1_hw_pos()) % AFE_DL1_RING_BYTES;
+		uint32_t drain_ms = (target_drain / 192u) + 25u;
+		if (drain_ms > 220u) {
+			drain_ms = 220u;
+		}
+		for (uint32_t elapsed = 0; elapsed < drain_ms; elapsed += 10u) {
+			uint32_t hw = afe_dl1_hw_pos();
+			if (hw != i2c_pcm_st.last_hw_pos) {
+				i2c_pcm_st.cur_advances++;
+				i2c_pcm_st.last_hw_pos = hw;
+			}
+			uint32_t lm = i2c_rd(i2c_afe_cached, 0xbc8u);
+			uint32_t rm = i2c_rd(i2c_afe_cached, 0xbc4u);
+			if (lm != 0u) i2c_pcm_st.last_lmon = lm;
+			if (rm != 0u) i2c_pcm_st.last_rmon = rm;
+			delay_for_interval(10u, NSEC_PER_MSEC);
+		}
+	}
+
+	/* ALWAYS power off BOTH TFA9873 amps BEFORE stopping DL1/I2S3 clocks */
+	if (i2c_pcm_st.started) {
+		lck_mtx_lock(&i2c6_lock);
+		if (i2c6_clock_is_on()) {
+			tfa_power_off_one_locked(TFA9873_LEFT_ADDR, "Left(RCV)");
+			tfa_power_off_one_locked(TFA9873_RIGHT_ADDR, "Right(SPK)");
+			if (ktz8863a_read_raw_locked(&bl_after, NULL, NULL)) {
+				printf("i2c: spk: dl1: ktz8863a post-pcm sanity raw11 = %u [OK]\n", bl_after);
+			}
+		}
+		lck_mtx_unlock(&i2c6_lock);
+		afe_i2s3_dl1_stop();
+	}
+
+	printf("i2c: spk: dl1: done backend=%s frames=%u (%u ms) cur_adv=%u stuck=%u peak_in=%u peak_out=%u mon=0x%08x/0x%08x bl=%u\n",
+	    i2c_pcm_st.is_sram ? "sram" : "dram",
+	    i2c_pcm_st.total_frames, i2c_pcm_st.total_frames / 48u,
+	    i2c_pcm_st.cur_advances, i2c_pcm_st.dma_stuck ? 1u : 0u,
+	    i2c_pcm_st.peak_in, i2c_pcm_st.peak_out,
+	    i2c_pcm_st.last_lmon, i2c_pcm_st.last_rmon, bl_after);
+
+	i2c_pcm_st.open = false;
+	i2c_spk_release_exclusive();
+	return 0;
+}
+
+static const struct cdevsw i2c_spk_pcm_cdevsw = {
+	.d_open = i2c_spk_pcm_open, .d_close = i2c_spk_pcm_close, .d_read = eno_rdwrt,
+	.d_write = i2c_spk_pcm_write, .d_ioctl = eno_ioctl, .d_stop = eno_stop,
 	.d_reset = eno_reset, .d_select = eno_select, .d_mmap = eno_mmap,
 	.d_strategy = eno_strat, .d_type = 0
 };
@@ -2409,9 +3255,652 @@ tfa9873_register_dev(void)
 		printf("i2c: spk: cannot make /dev/%s (major %d)\n", HAKIOS_SPK_DEV_NAME, i2c_spk_major);
 		return;
 	}
+	i2c_spk_pcm_major = cdevsw_add(-1, &i2c_spk_pcm_cdevsw);
+	if (i2c_spk_pcm_major >= 0) {
+		if (devfs_make_node(makedev(i2c_spk_pcm_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL,
+		    0600, HAKIOS_SPK_PCM_DEV_NAME) != NULL) {
+			printf("i2c: spk: /dev/%s ready (AFE DL1 48kHz s16le stereo, hard -12dB cap)\n",
+			    HAKIOS_SPK_PCM_DEV_NAME);
+		}
+	}
 	printf("i2c: spk: /dev/%s ready (zero boot writes; run 'init' then 'tone'|'left'|'right'|'stop')\n",
 	    HAKIOS_SPK_DEV_NAME);
 }
+
+/*
+ * =========================================================================
+ * CoreAudio Default Output Sink (hakios_audio_set_sink -> MT6895 AFE DL1 + Dual TFA9873)
+ * =========================================================================
+ * Connects iOS mediaserverd (/dev/hakios-audio, 48kHz s16le stereo) directly to
+ * MT6895 AFE DL1 SRAM DMA (0x1e102000, 32 KiB) -> O00/O01 -> I2S3 -> Dual TFA9873N1B.
+ *
+ * Safety & latency invariants:
+ *   - mt6895_ca_sink() runs in mediaserverd's RT thread under audio_lock: lock-free SPSC
+ *     ring push (~3 us), NEVER sleeps, NEVER touches I2C or MMIO.
+ *   - Hard kernel attenuation ceiling: <= -12 dB (Q15 <= 8192); tracks iOS volume slider
+ *     downward via hakios_audio_volume(), muted -> 0.
+ *   - Zero-pop 10 ms fade-in on start and 10 ms fade-out + silence tail on idle/mute.
+ *   - Auto-start on non-silent audio, auto-stop after 1.5 s silence -> restores BOTH
+ *     TFA9873 to AMPE=0, PWDN=1 (SYS0=0x4211) BEFORE stopping I2S3/DL1 + checks ktz8863a.
+ */
+#define CA_RING_FRAMES          16384u                  /* 64 KiB = 341.3 ms @ 48 kHz stereo */
+#define CA_RING_MASK            (CA_RING_FRAMES - 1u)
+#define CA_SILENCE_THR          8u
+#define CA_IDLE_OFF_US          1500000ull              /* 1.5 s silence -> fade-out & PWDN=1 */
+#define CA_MUTE_OFF_US          300000ull               /* 0.3 s muted -> fade-out & PWDN=1 */
+#define CA_MAX_Q15              8192u                   /* hard -12 dB ceiling */
+#define CA_PREFILL_FRAMES       2880u                   /* Wave 53: 60 ms @ 48 kHz pre-buffer before HW start */
+#define CA_PREFILL_MAX_WAIT_US  90000ull                /* 90 ms cap so <60 ms UI clicks (Tink.caf) still play */
+#define CA_LOW_WATER_FRAMES     960u                    /* 20 ms low-water drift threshold */
+#define CA_HIGH_WATER_FRAMES    4800u                   /* 100 ms high-water drift threshold */
+#define CA_TARGET_QUEUE_BYTES   8192u                   /* 42.6 ms in AFE SRAM; keeps 60 ms cushion in ca_ring */
+#define CA_RAMP_STEP            18u                     /* ~9.5 ms full 0..8192 slew @ 48 kHz */
+#define CA_RATIO_NOM            65536u                  /* 1.000x Q16 */
+#define CA_RATIO_MIN            62914u                  /* 0.960x Q16 (~46080 fps floor) */
+#define CA_RATIO_MAX            68157u                  /* 1.040x Q16 (~49920 fps ceiling) */
+
+struct ca_resamp_state {
+	uint32_t ratio_q16;
+	uint32_t frac_q16;
+	int32_t  last_l;
+	int32_t  last_r;
+};
+
+static int16_t  ca_ring[CA_RING_FRAMES * 2u];
+static uint32_t ca_head;
+static uint32_t ca_tail;
+static uint64_t ca_last_sound_us;
+static uint64_t ca_last_write_us;
+static uint64_t ca_frames_in;
+static uint64_t ca_frames_sound;
+static uint64_t ca_frames_dropped;
+static uint64_t ca_frames_out;
+static uint64_t ca_conceal_frames;
+static uint32_t ca_prefill_waits;
+static uint32_t ca_prefill_ready;
+static uint32_t ca_last_ratio_q16 = CA_RATIO_NOM;
+static uint32_t ca_last_do_edges;
+static uint32_t ca_starts;
+static uint32_t ca_stops;
+static uint32_t ca_underruns;
+static uint32_t ca_dma_stucks;
+static uint32_t ca_peak_in;
+static uint32_t ca_peak_out;
+static uint32_t ca_last_below;
+static uint32_t ca_last_q15;
+static uint32_t ca_last_bl;
+static bool     ca_last_muted;
+static bool     ca_registered;
+static bool     ca_worker_started;
+static volatile uint32_t ca_hw_running;
+
+static inline uint64_t
+ca_now_us(void)
+{
+	uint64_t ns = 0ull;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000ull;
+}
+
+static uint32_t
+ca_below_to_q15(uint32_t below, bool muted)
+{
+	/* Exact round(8192 * 10^(-i/160)) for i=0..47 eighths of a dB (0 .. -5.875 dB under -12 dB cap) */
+	static const uint16_t kSubOctTbl[48] = {
+		8192u, 8075u, 7960u, 7846u, 7734u, 7623u, 7514u, 7407u,
+		7301u, 7197u, 7094u, 6993u, 6893u, 6794u, 6697u, 6601u,
+		6507u, 6414u, 6323u, 6232u, 6143u, 6055u, 5969u, 5884u,
+		5799u, 5717u, 5635u, 5554u, 5475u, 5397u, 5320u, 5244u,
+		5169u, 5095u, 5022u, 4950u, 4880u, 4810u, 4741u, 4673u,
+		4607u, 4541u, 4476u, 4412u, 4349u, 4287u, 4226u, 4165u,
+	};
+	if (muted || below >= 720u) {
+		return 0u;
+	}
+	uint32_t oct = below / 48u;
+	uint32_t rem = below % 48u;
+	if (oct >= 14u) {
+		return 0u;
+	}
+	uint32_t val = ((uint32_t)kSubOctTbl[rem]) >> oct;
+	return (val > CA_MAX_Q15) ? CA_MAX_Q15 : val;
+}
+
+static uint32_t
+mt6895_ca_sink(const int16_t *frames, uint32_t count)
+{
+	uint32_t loudest = 0u;
+	uint64_t now = ca_now_us();
+
+	if (frames == NULL || count == 0u) {
+		return 0u;
+	}
+	for (uint32_t i = 0u; i < count * 2u; i++) {
+		int32_t s = frames[i];
+		uint32_t a = (uint32_t)(s < 0 ? -s : s);
+		if (a > loudest) {
+			loudest = a;
+		}
+	}
+	__atomic_store_n(&ca_last_write_us, now, __ATOMIC_RELEASE);
+	if (loudest > CA_SILENCE_THR) {
+		__atomic_store_n(&ca_last_sound_us, now, __ATOMIC_RELEASE);
+		ca_frames_sound += count;
+		if (loudest > ca_peak_in) {
+			ca_peak_in = loudest;
+		}
+	}
+	if (__atomic_load_n(&i2c_ca_quiesce_req, __ATOMIC_ACQUIRE) != 0u) {
+		return count;
+	}
+
+	uint32_t tail = __atomic_load_n(&ca_tail, __ATOMIC_ACQUIRE);
+	uint32_t head = ca_head;
+	uint32_t used = head - tail;
+	uint32_t avail = (used < CA_RING_FRAMES) ? (CA_RING_FRAMES - used) : 0u;
+	uint32_t take = (count <= avail) ? count : avail;
+
+	uint32_t idx = head & CA_RING_MASK;
+	uint32_t first = CA_RING_FRAMES - idx;
+	if (first > take) {
+		first = take;
+	}
+	if (first > 0u) {
+		memcpy(&ca_ring[idx * 2u], frames, (size_t)first * 4u);
+	}
+	if (take > first) {
+		memcpy(&ca_ring[0], frames + (size_t)first * 2u, (size_t)(take - first) * 4u);
+	}
+	__atomic_store_n(&ca_head, head + take, __ATOMIC_RELEASE);
+
+	ca_frames_in += count;
+	ca_frames_dropped += (count - take);
+	return take;
+}
+
+static uint32_t
+ca_render_chunk_paced(int16_t *out, uint32_t want_frames, uint32_t target_q15,
+    uint32_t *cur_q15_io, struct ca_resamp_state *rs, bool active_sound, uint32_t *non_silent_out)
+{
+	uint32_t head = __atomic_load_n(&ca_head, __ATOMIC_ACQUIRE);
+	uint32_t tail = ca_tail;
+	uint32_t avail = head - tail;
+	uint32_t q = *cur_q15_io;
+	uint32_t consumed = 0u;
+	uint32_t concealed = 0u;
+	uint32_t ns_out = 0u;
+
+	if (target_q15 > CA_MAX_Q15) {
+		target_q15 = CA_MAX_Q15;
+	}
+
+	/* Wave 53 adaptive Q16 drift compensation targeting CA_PREFILL_FRAMES (60 ms) cushion */
+	if (rs != NULL) {
+		uint32_t r = rs->ratio_q16;
+		if (r < CA_RATIO_MIN || r > CA_RATIO_MAX) {
+			r = CA_RATIO_NOM;
+		}
+		if (active_sound && avail > 0u) {
+			if (avail < CA_LOW_WATER_FRAMES) {
+				r = (r > CA_RATIO_MIN + 384u) ? (r - 384u) : CA_RATIO_MIN;
+			} else if (avail < CA_PREFILL_FRAMES - 480u) {
+				uint32_t slow_tgt = 64000u; /* ~46875 Hz tracks mediaserverd 47005 fps cleanly */
+				if (r > slow_tgt + 96u) {
+					r -= 96u;
+				} else if (r > slow_tgt) {
+					r = slow_tgt;
+				}
+			} else if (avail > CA_HIGH_WATER_FRAMES) {
+				r = (r + 128u < CA_RATIO_MAX) ? (r + 128u) : CA_RATIO_MAX;
+			} else {
+				/* Deadband [50..100 ms]: relax smoothly back to nominal 1.000x (65536) */
+				if (r + 64u < CA_RATIO_NOM) {
+					r += 64u;
+				} else if (r > CA_RATIO_NOM + 64u) {
+					r -= 64u;
+				} else {
+					r = CA_RATIO_NOM;
+				}
+			}
+		} else if (!active_sound) {
+			r = CA_RATIO_NOM;
+		}
+		rs->ratio_q16 = r;
+		ca_last_ratio_q16 = r;
+	}
+
+	for (uint32_t i = 0u; i < want_frames; i++) {
+		if (q < target_q15) {
+			q = (q + CA_RAMP_STEP < target_q15) ? (q + CA_RAMP_STEP) : target_q15;
+		} else if (q > target_q15) {
+			q = (q > target_q15 + CA_RAMP_STEP) ? (q - CA_RAMP_STEP) : target_q15;
+		}
+		int32_t l = 0, r = 0;
+		if (rs != NULL) {
+			if (avail > 0u) {
+				uint32_t pos = rs->frac_q16;
+				uint32_t idx0 = tail & CA_RING_MASK;
+				int32_t s1_l = ca_ring[idx0 * 2u];
+				int32_t s1_r = ca_ring[idx0 * 2u + 1u];
+				l = rs->last_l + (int32_t)(((int64_t)(s1_l - rs->last_l) * (int64_t)pos) >> 16);
+				r = rs->last_r + (int32_t)(((int64_t)(s1_r - rs->last_r) * (int64_t)pos) >> 16);
+				uint32_t next_frac = pos + rs->ratio_q16;
+				uint32_t adv = next_frac >> 16;
+				if (adv > avail) {
+					adv = avail;
+				}
+				if (adv > 0u) {
+					uint32_t last_idx = (tail + adv - 1u) & CA_RING_MASK;
+					rs->last_l = ca_ring[last_idx * 2u];
+					rs->last_r = ca_ring[last_idx * 2u + 1u];
+					tail += adv;
+					avail -= adv;
+					consumed += adv;
+				}
+				rs->frac_q16 = next_frac & 0xffffu;
+			} else {
+				/* Smooth ~5 ms exponential decay to zero on empty ring (zero click) */
+				rs->last_l = (rs->last_l * 248) >> 8;
+				rs->last_r = (rs->last_r * 248) >> 8;
+				l = rs->last_l;
+				r = rs->last_r;
+				rs->frac_q16 = 0u;
+				if (active_sound) {
+					concealed++;
+				}
+			}
+		} else if (avail > 0u) {
+			uint32_t idx0 = tail & CA_RING_MASK;
+			l = ca_ring[idx0 * 2u];
+			r = ca_ring[idx0 * 2u + 1u];
+			tail++;
+			avail--;
+			consumed++;
+		}
+		int32_t ol = (int32_t)(((int64_t)l * (int64_t)q) >> 15);
+		int32_t or_ = (int32_t)(((int64_t)r * (int64_t)q) >> 15);
+		if (ol > 8192) ol = 8192; else if (ol < -8192) ol = -8192;
+		if (or_ > 8192) or_ = 8192; else if (or_ < -8192) or_ = -8192;
+		uint32_t al = (uint32_t)(ol < 0 ? -ol : ol);
+		uint32_t ar = (uint32_t)(or_ < 0 ? -or_ : or_);
+		if (al > ca_peak_out) ca_peak_out = al;
+		if (ar > ca_peak_out) ca_peak_out = ar;
+		if (al > 32u || ar > 32u) {
+			ns_out++;
+		}
+		out[i * 2u] = (int16_t)ol;
+		out[i * 2u + 1u] = (int16_t)or_;
+	}
+	if (consumed > 0u) {
+		__atomic_store_n(&ca_tail, tail, __ATOMIC_RELEASE);
+		ca_frames_out += consumed;
+	}
+	if (concealed > 0u) {
+		ca_conceal_frames += concealed;
+	}
+	if (non_silent_out != NULL) {
+		*non_silent_out = ns_out;
+	}
+	*cur_q15_io = q;
+	return want_frames;
+}
+
+static void
+mt6895_ca_hw_stop(uint8_t *ring_va, bool is_sram, uint64_t ring_pa, uint32_t *wr_pos_io,
+    uint32_t *cur_q15_io, struct ca_resamp_state *rs)
+{
+	int16_t fade_buf[512 * 2u];
+	unsigned bl_after = 0u;
+
+	/* 1. Smoothly fade gain -> 0 + write 21 ms zero tail so amps turn off with zero pop */
+	if (ring_va != NULL && i2c_afe_cached != 0) {
+		for (unsigned k = 0u; k < 2u; k++) {
+			(void)ca_render_chunk_paced(fade_buf, 512u, 0u, cur_q15_io, rs, false, NULL);
+			afe_dl1_ring_write_at(ring_va, is_sram, wr_pos_io, fade_buf, sizeof(fade_buf));
+		}
+		memset(fade_buf, 0, sizeof(fade_buf));
+		for (unsigned k = 0u; k < 2u; k++) {
+			afe_dl1_ring_write_at(ring_va, is_sram, wr_pos_io, fade_buf, sizeof(fade_buf));
+		}
+		uint32_t hw = afe_dl1_hw_pos_for(ring_pa);
+		uint32_t rem = (*wr_pos_io + AFE_DL1_RING_BYTES - hw) % AFE_DL1_RING_BYTES;
+		uint32_t wait_ms = (rem / 192u) + 20u;
+		if (wait_ms > 100u) {
+			wait_ms = 100u;
+		}
+		delay_for_interval(wait_ms, NSEC_PER_MSEC);
+	}
+
+	/* 2. ALWAYS power off BOTH TFA9873 (AMPE=0, PWDN=1) BEFORE stopping I2S3/DL1 */
+	lck_mtx_lock(&i2c6_lock);
+	if (i2c6_clock_is_on()) {
+		tfa_power_off_one_locked(TFA9873_LEFT_ADDR, "Left(RCV)");
+		tfa_power_off_one_locked(TFA9873_RIGHT_ADDR, "Right(SPK)");
+		if (ktz8863a_read_raw_locked(&bl_after, NULL, NULL)) {
+			ca_last_bl = bl_after;
+			printf("i2c: audio-sink: ktz8863a post-stop sanity raw11 = %u [OK]\n", bl_after);
+		}
+	}
+	lck_mtx_unlock(&i2c6_lock);
+
+	/* 3. Stop AFE DL1 + I2S3 cleanly */
+	afe_i2s3_dl1_stop();
+	__atomic_store_n(&ca_hw_running, 0u, __ATOMIC_RELEASE);
+	ca_stops++;
+}
+
+static void
+mt6895_ca_worker(__unused void *arg, __unused wait_result_t wr)
+{
+	int16_t chunk[512 * 2u];
+	struct ca_resamp_state rs;
+	uint8_t *ring_va = NULL;
+	uint64_t ring_pa = 0ull;
+	bool     is_sram = false;
+	uint32_t wr_pos = 0u;
+	uint32_t last_hw = 0u;
+	uint32_t stuck_ms = 0u;
+	uint32_t cur_q15 = 0u;
+	uint64_t muted_since_us = 0ull;
+	uint64_t prefill_since_us = 0ull;
+	uint64_t session_start_out = 0ull;
+	bool     mid_edge_checked = false;
+	bool     active = false;
+
+	memset(&rs, 0, sizeof(rs));
+	rs.ratio_q16 = CA_RATIO_NOM;
+
+	for (;;) {
+		uint64_t now = ca_now_us();
+		uint32_t below = 0u, gen = 0u;
+		bool muted = false;
+		if (hakios_audio_volume(&below, &muted, &gen)) {
+			ca_last_below = below;
+			ca_last_muted = muted;
+		} else {
+			below = 0u;
+			muted = false;
+		}
+		uint32_t target_q15 = ca_below_to_q15(below, muted);
+		ca_last_q15 = target_q15;
+
+		uint32_t quiesce = __atomic_load_n(&i2c_ca_quiesce_req, __ATOMIC_ACQUIRE);
+		uint32_t yield_req = __atomic_load_n(&i2c_ca_yield_req, __ATOMIC_ACQUIRE);
+		uint64_t last_snd = __atomic_load_n(&ca_last_sound_us, __ATOMIC_ACQUIRE);
+		uint32_t head = __atomic_load_n(&ca_head, __ATOMIC_ACQUIRE);
+		uint32_t tail = ca_tail;
+		uint32_t avail = head - tail;
+
+		if (!active) {
+			if (quiesce != 0u) {
+				prefill_since_us = 0ull;
+				delay_for_interval(20u, NSEC_PER_MSEC);
+				continue;
+			}
+			/* Discard stale silence while amps are off so the ring stays fresh */
+			bool recent_sound = (last_snd != 0ull && now >= last_snd && (now - last_snd) < 250000ull);
+			if (!recent_sound || muted || target_q15 == 0u || !i2c_spk_inited || yield_req != 0u) {
+				prefill_since_us = 0ull;
+				if (avail > 0u) {
+					__atomic_store_n(&ca_tail, head, __ATOMIC_RELEASE);
+				}
+				delay_for_interval(8u, NSEC_PER_MSEC);
+				continue;
+			}
+			if (avail == 0u || i2c_afe_cached == 0 || i2c_topckgen_cached == 0 || i2c_apmixed_cached == 0) {
+				delay_for_interval(4u, NSEC_PER_MSEC);
+				continue;
+			}
+
+			/*
+			 * Wave 53起播预缓冲门限: wait until ca_ring accumulates >= 2880 frames (60 ms @ 48 kHz)
+			 * before starting DL1 DMA + dual TFA9873 (bounded at 90 ms for tiny <60 ms UI clicks).
+			 */
+			if (prefill_since_us == 0ull) {
+				prefill_since_us = now;
+			}
+			if (avail < CA_PREFILL_FRAMES && (now - prefill_since_us) < CA_PREFILL_MAX_WAIT_US) {
+				ca_prefill_waits++;
+				delay_for_interval(4u, NSEC_PER_MSEC);
+				continue;
+			}
+			uint32_t prefill_frames = avail;
+			prefill_since_us = 0ull;
+			ca_prefill_ready++;
+
+			/* Try to acquire shared speaker hardware exclusively */
+			lck_mtx_lock(&i2c_spk_ctl_lock);
+			if (i2c_spk_busy) {
+				lck_mtx_unlock(&i2c_spk_ctl_lock);
+				delay_for_interval(8u, NSEC_PER_MSEC);
+				continue;
+			}
+			i2c_spk_busy = true;
+			lck_mtx_unlock(&i2c_spk_ctl_lock);
+
+			if (!afe_dl1_acquire_ring(&ring_va, &ring_pa, &is_sram) ||
+			    !afe_i2s3_dl1_prepare_i2s3(ring_pa, is_sram)) {
+				lck_mtx_lock(&i2c_spk_ctl_lock);
+				i2c_spk_busy = false;
+				lck_mtx_unlock(&i2c_spk_ctl_lock);
+				delay_for_interval(20u, NSEC_PER_MSEC);
+				continue;
+			}
+
+			/* Power on BOTH TFA9873 amps (~75 ms while ca_ring accumulates additional cushion) */
+			lck_mtx_lock(&i2c6_lock);
+			bool i2c_ok = i2c6_clock_is_on();
+			if (i2c_ok) {
+				tfa_power_on_one_locked(TFA9873_LEFT_ADDR, "Left(RCV)");
+				tfa_power_on_one_locked(TFA9873_RIGHT_ADDR, "Right(SPK)");
+			}
+			lck_mtx_unlock(&i2c6_lock);
+			if (!i2c_ok) {
+				afe_i2s3_dl1_stop();
+				lck_mtx_lock(&i2c_spk_ctl_lock);
+				i2c_spk_busy = false;
+				lck_mtx_unlock(&i2c_spk_ctl_lock);
+				delay_for_interval(20u, NSEC_PER_MSEC);
+				continue;
+			}
+
+			/* Only trim extreme >300 ms burst lag; preserve full 60..140 ms prefill cushion */
+			head = __atomic_load_n(&ca_head, __ATOMIC_ACQUIRE);
+			tail = ca_tail;
+			if (head - tail > 14400u) {
+				__atomic_store_n(&ca_tail, head - 9600u, __ATOMIC_RELEASE);
+				tail = head - 9600u;
+			}
+			uint32_t post_on_avail = head - tail;
+
+			/* Reset adaptive resampler and pre-fill 8 KiB (42.6 ms) into SRAM with smooth fade-in */
+			memset(&rs, 0, sizeof(rs));
+			rs.ratio_q16 = CA_RATIO_NOM;
+			wr_pos = 0u;
+			cur_q15 = 0u;
+			session_start_out = ca_frames_out;
+			mid_edge_checked = false;
+			for (unsigned p = 0u; p < (CA_TARGET_QUEUE_BYTES / 2048u); p++) {
+				(void)ca_render_chunk_paced(chunk, 512u, target_q15, &cur_q15, &rs, true, NULL);
+				afe_dl1_ring_write_at(ring_va, is_sram, &wr_pos, chunk, sizeof(chunk));
+			}
+
+			afe_i2s3_dl1_enable_dma(ring_pa, is_sram);
+			uint32_t do_start = i2c_sample_i2s3_edges_1ms("ca_sink_start");
+			if (do_start > ca_last_do_edges) {
+				ca_last_do_edges = do_start;
+			}
+			last_hw = afe_dl1_hw_pos_for(ring_pa);
+			stuck_ms = 0u;
+			muted_since_us = 0ull;
+			active = true;
+			__atomic_store_n(&ca_hw_running, 1u, __ATOMIC_RELEASE);
+			ca_starts++;
+			printf("i2c: audio-sink: CoreAudio active #%u (prefill=%u->%u below=%u muted=%d q15=%u/%u do0=%u)\n",
+			    ca_starts, prefill_frames, post_on_avail, below, (int)muted, target_q15, CA_MAX_Q15, do_start);
+			continue;
+		}
+
+		/* Running state: track mute timer & DMA cursor */
+		if (muted || target_q15 == 0u) {
+			if (muted_since_us == 0ull) {
+				muted_since_us = now;
+			}
+		} else {
+			muted_since_us = 0ull;
+		}
+
+		uint32_t hw = afe_dl1_hw_pos_for(ring_pa);
+		if (hw != last_hw) {
+			last_hw = hw;
+			stuck_ms = 0u;
+		} else {
+			stuck_ms += 4u;
+		}
+
+		bool idle_expired = (last_snd == 0ull) || (now >= last_snd && (now - last_snd) >= CA_IDLE_OFF_US);
+		bool mute_expired = (muted_since_us != 0ull && now >= muted_since_us && (now - muted_since_us) >= CA_MUTE_OFF_US);
+		bool dma_stuck = (stuck_ms >= 300u);
+		if (dma_stuck) {
+			ca_dma_stucks++;
+			printf("i2c: audio-sink: DMA cursor stuck at 0x%x; stopping safely\n", hw);
+		}
+
+		if (quiesce != 0u || yield_req != 0u || idle_expired || mute_expired || dma_stuck) {
+			mt6895_ca_hw_stop(dma_stuck ? NULL : ring_va, is_sram, ring_pa, &wr_pos, &cur_q15, &rs);
+			active = false;
+			lck_mtx_lock(&i2c_spk_ctl_lock);
+			i2c_spk_busy = false;
+			lck_mtx_unlock(&i2c_spk_ctl_lock);
+			printf("i2c: audio-sink: CoreAudio stopped #%u (reason=%s out=%llu drop=%llu cnc=%llu ur=%u ratio=%u do=%u pk=%u/%u)\n",
+			    ca_stops,
+			    quiesce ? "quiesce" : yield_req ? "yield" : dma_stuck ? "stuck" : mute_expired ? "mute" : "idle",
+			    (unsigned long long)ca_frames_out, (unsigned long long)ca_frames_dropped,
+			    (unsigned long long)ca_conceal_frames, ca_underruns,
+			    rs.ratio_q16, ca_last_do_edges, ca_peak_in, ca_peak_out);
+			continue;
+		}
+
+		/* Keep AFE SRAM ring topped up to CA_TARGET_QUEUE_BYTES (~42.6 ms) ahead of DMA */
+		uint32_t queued = (wr_pos + AFE_DL1_RING_BYTES - hw) % AFE_DL1_RING_BYTES;
+		if (queued > 24576u) {
+			/* DMA overtook wr_pos (underrun): jump ahead cleanly */
+			wr_pos = (hw + 4096u) & (AFE_DL1_RING_BYTES - 1u);
+			queued = 4096u;
+			ca_underruns++;
+		}
+		/* Only trim extreme >300 ms burst accumulation in ca_ring */
+		if (avail > 14400u) {
+			__atomic_store_n(&ca_tail, head - 7200u, __ATOMIC_RELEASE);
+		}
+		bool active_sound = (last_snd != 0ull && now >= last_snd && (now - last_snd) < 300000ull);
+		while (queued + 2048u <= CA_TARGET_QUEUE_BYTES) {
+			uint32_t ns_out = 0u;
+			(void)ca_render_chunk_paced(chunk, 512u, target_q15, &cur_q15, &rs, active_sound, &ns_out);
+			afe_dl1_ring_write_at(ring_va, is_sram, &wr_pos, chunk, sizeof(chunk));
+			queued += 2048u;
+			if (!mid_edge_checked && ns_out >= 128u && (ca_frames_out - session_start_out) >= 2400u) {
+				mid_edge_checked = true;
+				uint32_t do_mid = i2c_sample_i2s3_edges_1ms("ca_sink_mid");
+				if (do_mid > ca_last_do_edges) {
+					ca_last_do_edges = do_mid;
+				}
+			}
+		}
+		delay_for_interval(4u, NSEC_PER_MSEC);
+	}
+}
+
+static void
+mt6895_ca_sink_register(void)
+{
+	if (!ca_worker_started) {
+		thread_t th = THREAD_NULL;
+		if (kernel_thread_start(mt6895_ca_worker, NULL, &th) == KERN_SUCCESS) {
+			thread_set_thread_name(th, "mt6895-audio-sink");
+			thread_deallocate(th);
+			ca_worker_started = true;
+		} else {
+			printf("i2c: audio-sink: failed to start worker thread\n");
+			return;
+		}
+	}
+	if (!ca_registered) {
+		hakios_audio_set_sink("MT6895 AFE DL1 + dual TFA9873 (auto-wake, -12dB cap)", mt6895_ca_sink);
+		ca_registered = true;
+	}
+}
+
+static void
+hakios_mt6895_audio_prepare_return(void)
+{
+	__atomic_store_n(&i2c_ca_quiesce_req, 1u, __ATOMIC_RELEASE);
+	if (ca_registered) {
+		hakios_audio_set_sink("nothing", NULL);
+		ca_registered = false;
+	}
+	for (unsigned ms = 0u; ms < 500u && __atomic_load_n(&ca_hw_running, __ATOMIC_ACQUIRE) != 0u; ms += 5u) {
+		delay_for_interval(5u, NSEC_PER_MSEC);
+	}
+	if (__atomic_load_n(&ca_hw_running, __ATOMIC_ACQUIRE) != 0u) {
+		lck_mtx_lock(&i2c6_lock);
+		if (i2c6_clock_is_on()) {
+			tfa_power_off_one_locked(TFA9873_LEFT_ADDR, "Left(RCV)");
+			tfa_power_off_one_locked(TFA9873_RIGHT_ADDR, "Right(SPK)");
+		}
+		lck_mtx_unlock(&i2c6_lock);
+		afe_i2s3_dl1_stop();
+		__atomic_store_n(&ca_hw_running, 0u, __ATOMIC_RELEASE);
+	}
+}
+
+void
+hakios_mt6895_ca_sink_live_stats(uint32_t *running, uint32_t *starts, uint32_t *stops,
+    uint32_t *prefill_ready, uint32_t *prefill_waits, uint32_t *ratio_q16,
+    uint32_t *do_edges, uint64_t *frames_out, uint64_t *conceal_frames,
+    uint32_t *q15_out, uint32_t *peak_out)
+{
+	if (running)        *running        = __atomic_load_n(&ca_hw_running, __ATOMIC_ACQUIRE);
+	if (starts)         *starts         = ca_starts;
+	if (stops)          *stops          = ca_stops;
+	if (prefill_ready)  *prefill_ready  = ca_prefill_ready;
+	if (prefill_waits)  *prefill_waits  = ca_prefill_waits;
+	if (ratio_q16)      *ratio_q16      = ca_last_ratio_q16;
+	if (do_edges)       *do_edges       = ca_last_do_edges;
+	if (frames_out)     *frames_out     = ca_frames_out;
+	if (conceal_frames) *conceal_frames = ca_conceal_frames;
+	if (q15_out)        *q15_out        = ca_last_q15;
+	if (peak_out)       *peak_out       = ca_peak_out;
+}
+
+static int
+audio_sink_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[448];
+	uint32_t head = __atomic_load_n(&ca_head, __ATOMIC_ACQUIRE);
+	uint32_t tail = __atomic_load_n(&ca_tail, __ATOMIC_ACQUIRE);
+	uint32_t running = __atomic_load_n(&ca_hw_running, __ATOMIC_ACQUIRE);
+	snprintf(buf, sizeof(buf),
+	    "audio_sink: reg=%d inited=%d state=%s starts=%u stops=%u "
+	    "prefill(%u/%u thr=%u) pace(ratio=%u cnc=%llu do=%u) "
+	    "frames(in=%llu snd=%llu out=%llu drop=%llu q=%u) ur=%u stuck=%u "
+	    "vol(below=%u muted=%d q15=%u/%u) peak=%u/%u bl=%u ro=1",
+	    (int)ca_registered, (int)i2c_spk_inited, running ? "RUN" : "OFF",
+	    ca_starts, ca_stops,
+	    ca_prefill_ready, ca_prefill_waits, CA_PREFILL_FRAMES,
+	    ca_last_ratio_q16, (unsigned long long)ca_conceal_frames, ca_last_do_edges,
+	    (unsigned long long)ca_frames_in, (unsigned long long)ca_frames_sound,
+	    (unsigned long long)ca_frames_out, (unsigned long long)ca_frames_dropped,
+	    head - tail, ca_underruns, ca_dma_stucks,
+	    ca_last_below, (int)ca_last_muted, ca_last_q15, CA_MAX_Q15,
+	    ca_peak_in, ca_peak_out, ca_last_bl);
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, audio_sink, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, audio_sink_sysctl, "A",
+    "MT6895 CoreAudio default sink (AFE DL1 + dual TFA9873 auto-wake/idle-pwdn) RO telemetry");
 
 /*
  * Stage 2b-2 probe for dual Goodix/NXP TFA9873N1B (0x0b73) amps on i2c-6 (0x34 RCV/Left,
@@ -2524,8 +4013,12 @@ hakios_mt6895_i2c_probe_tfa(void)
 		}
 	}
 
+	/* Register CoreAudio default output sink (auto-wakes TFA9873 on non-silent audio, auto-PWDN after 1.5s idle) */
+	mt6895_ca_sink_register();
+
 	lck_mtx_lock(&i2c6_lock);
 	if (ktz8863a_read_raw_locked(&bl_after, NULL, NULL)) {
+		ca_last_bl = bl_after;
 		printf("i2c: tfa: ktz8863a post-probe sanity raw11 = %u [OK]\n", bl_after);
 	} else {
 		printf("i2c: tfa: ktz8863a post-probe sanity FAILED\n");
@@ -2736,7 +4229,8 @@ hakios_mt6895_cpufreq_boost(unsigned target_mhz, uint32_t en_val, uint32_t dom_m
 		uint32_t csram_off;
 		uint32_t pll_con1_off;
 		uint32_t div_off;
-	} targets[2] = {
+	} targets[3] = {
+		{ 0u, "A55 0..3", 0xc10u, 0x20cu, 0x2a0u },
 		{ 1u, "A78 4..6", 0xd30u, 0x21cu, 0x2a4u },
 		{ 2u, "A78 7",    0xe50u, 0x22cu, 0x2a8u },
 	};
@@ -2770,10 +4264,16 @@ hakios_mt6895_cpufreq_boost(unsigned target_mhz, uint32_t en_val, uint32_t dom_m
 		return;
 	}
 
-	printf("cpufreq: boost request target=%u MHz (en_val=%#x dom_mask=%#x, dom0 A55 already at 2000 MHz)\n",
-	    target_mhz, en_val, dom_mask);
+	{
+		int bcpu = -1;
+		uint32_t bmp = 0, bpt = 0, badd = 0, bpmu = 0, bpmcr = 0;
+		cpu_measure_current_core(&bcpu, &bmp, &bpt, &badd, &bpmu, &bpmcr);
+		printf("cpufreq: boost request target=%u MHz (en_val=%#x dom_mask=%#x) | pre cpu%d(mpidr=0x%x): add=%u pmu=%u MHz fm(LL=%u BL=%u B=%u kHz)\n",
+		    target_mhz, en_val, dom_mask, bcpu, bmp, badd, bpmu,
+		    mt6895_fmeter_abist_khz(32u), mt6895_fmeter_abist_khz(33u), mt6895_fmeter_abist_khz(34u));
+	}
 
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < 3; i++) {
 		unsigned d = targets[i].dom;
 		uint32_t base = targets[i].csram_off;
 		uint32_t orig_en, orig_perf, orig_hw, orig_freq;
@@ -2830,6 +4330,11 @@ hakios_mt6895_cpufreq_boost(unsigned target_mhz, uint32_t en_val, uint32_t dom_m
 			cpufreq_wr32(csram, base + CPUFREQ_ENABLE_OFF, en_val);
 			i2c_spin_us(2000u);
 		}
+		if (orig_perf == best_row) {
+			uint32_t kick_row = (best_row == 0u) ? 5u : 0u;
+			cpufreq_wr32(csram, base + CPUFREQ_PERF_STATE_OFF, kick_row);
+			i2c_spin_us(5000u);
+		}
 		cpufreq_wr32(csram, base + CPUFREQ_PERF_STATE_OFF, best_row);
 		i2c_spin_us(10000u);
 
@@ -2862,7 +4367,514 @@ hakios_mt6895_cpufreq_boost(unsigned target_mhz, uint32_t en_val, uint32_t dom_m
 			    cpufreq_rd32(mcusys_div, off + 0x18u), cpufreq_rd32(mcusys_div, off + 0x1cu));
 		}
 	}
+	{
+		int acpu = -1;
+		uint32_t amp = 0, apt = 0, aadd = 0, apmu = 0, apmcr = 0;
+		cpu_measure_current_core(&acpu, &amp, &apt, &aadd, &apmu, &apmcr);
+		printf("cpufreq: post cpu%d(mpidr=0x%x): add=%u pmu=%u MHz fm(LL=%u BL=%u B=%u CCI=%u kHz)\n",
+		    acpu, amp, aadd, apmu,
+		    mt6895_fmeter_abist_khz(32u), mt6895_fmeter_abist_khz(33u),
+		    mt6895_fmeter_abist_khz(34u), mt6895_fmeter_abist_khz(35u));
+	}
 }
+
+/*
+ * MT6895 MCUSYS DCM diagnostic & reversible toggle (boot-1342).
+ * Maps MP_CPUSYS_TOP_BASE (0x0c538000, size 0x5000 per stock DT dcm@10001000):
+ *   +0x22a0/+0x22a4/+0x22a8 = CPU_PLLDIV_CFG0/1/2 (bits [25:24] = CPU_PLL_DIV_X_DCM)
+ *   +0x22e0                 = BUS_PLLDIV_CFG (bits [31,25,24,11] = LAST_COR_IDLE + BUS_PLL_DIV_DCM)
+ *   +0x2440                 = MCSIC_DCM0 (bits [15:0] = CPUBIU_DCM)
+ *   +0x2500/+0x2510/+0x2518/+0x25c0 = MP_ADB/MISC/MCUSYS_DCM_CFG
+ *   +0x4880/+0x489c         = MP0_DCM_CFG0 / MP0_DCM_CFG7 (bit 0 = CORE_STALL_DCM, bit 4 = FCM_STALL_DCM)
+ * Saves originals on first write and always restores in hakios_mt6895_cpufreq_quiesce().
+ */
+#define MT6895_MP_CPUSYS_TOP_PA   0x0c538000ull
+#define MT6895_MP_CPUSYS_TOP_SZ   0x5000u
+
+static const uint32_t cpu_dcm_offs[11] = {
+	0x22a0u, 0x22a4u, 0x22a8u, 0x22e0u,
+	0x2440u, 0x2500u, 0x2510u, 0x2518u, 0x25c0u,
+	0x4880u, 0x489cu
+};
+static vm_offset_t cpu_dcm_va;
+static vm_offset_t cpu_percore_va;
+static bool cpu_dcm_saved;
+static uint32_t cpu_dcm_orig[11];
+
+/*
+ * MT6895 TOPCKGEN hardware ABIST frequency meter (verified against clk-fmeter-mt6895.c:368-459).
+ * IDs: 32=FM_ARMPLL_LL_CK, 33=FM_ARMPLL_BL_CK, 34=FM_ARMPLL_B_CK, 35=FM_CCIPLL_CK, 71=FM_MCUSYS_ARM_OUT_ALL.
+ */
+static uint32_t
+mt6895_fmeter_abist_khz(uint32_t id)
+{
+	vm_offset_t top = (i2c_topckgen_cached != 0) ? i2c_topckgen_cached : ml_io_map(0x10000000ull, 0x1000u);
+	uint32_t orig_dbg, orig_misc, temp;
+	unsigned i;
+
+	if (top == 0) {
+		return 0u;
+	}
+	i2c_topckgen_cached = top;
+
+	for (i = 0; i < 30u && (cpufreq_rd32(top, 0x220u) & 0x10u) != 0u; i++) {
+		i2c_spin_us(10u);
+	}
+	cpufreq_wr32(top, 0x220u, cpufreq_rd32(top, 0x220u) & 0xffff7fffu);
+	cpufreq_wr32(top, 0x220u, cpufreq_rd32(top, 0x220u) | 0x00008000u);
+
+	orig_dbg  = cpufreq_rd32(top, 0x28cu);
+	orig_misc = cpufreq_rd32(top, 0x240u);
+	cpufreq_wr32(top, 0x28cu, (orig_dbg & 0xff80fffcu) | ((id & 0x7fu) << 16));
+	cpufreq_wr32(top, 0x240u, (orig_misc & 0x00ffffffu) | (3u << 24));
+	cpufreq_wr32(top, 0x220u, 0x9000u);
+	cpufreq_wr32(top, 0x220u, 0x9010u);
+
+	for (i = 0; i <= 30u; i++) {
+		i2c_spin_us(10u);
+		if ((cpufreq_rd32(top, 0x220u) & 0x10u) == 0u) {
+			break;
+		}
+	}
+	temp = cpufreq_rd32(top, 0x224u) & 0xffffu;
+	cpufreq_wr32(top, 0x28cu, orig_dbg);
+	cpufreq_wr32(top, 0x240u, orig_misc);
+	cpufreq_wr32(top, 0x220u, 0x8000u);
+	if (i > 30u) {
+		return 0u;
+	}
+	return ((temp * 26000u) / 1024u) * 4u;
+}
+
+static vm_offset_t
+cpu_dcm_ensure_va(void)
+{
+	if (cpu_dcm_va == 0) {
+		cpu_dcm_va = ml_io_map(MT6895_MP_CPUSYS_TOP_PA, MT6895_MP_CPUSYS_TOP_SZ);
+	}
+	return cpu_dcm_va;
+}
+
+static void
+hakios_mt6895_cpu_dcm_apply(int mode)
+{
+	vm_offset_t base = cpu_dcm_ensure_va();
+	unsigned i;
+
+	if (base == 0) {
+		return;
+	}
+	if (!cpu_dcm_saved) {
+		for (i = 0; i < 11u; i++) {
+			cpu_dcm_orig[i] = cpufreq_rd32(base, cpu_dcm_offs[i]);
+		}
+		cpu_dcm_saved = true;
+	}
+	if (mode <= 0) {
+		for (i = 0; i < 11u; i++) {
+			cpufreq_wr32(base, cpu_dcm_offs[i], cpu_dcm_orig[i]);
+		}
+		cpu_dcm_mode = 0;
+		return;
+	}
+	/* Level 1: restore all to saved first, then clear CPU_PLL_DIV_0/1/2_DCM & CORE/FCM_STALL_DCM */
+	for (i = 0; i < 11u; i++) {
+		cpufreq_wr32(base, cpu_dcm_offs[i], cpu_dcm_orig[i]);
+	}
+	cpufreq_wr32(base, 0x22a0u, cpu_dcm_orig[0] & ~(3u << 24));
+	cpufreq_wr32(base, 0x22a4u, cpu_dcm_orig[1] & ~(3u << 24));
+	cpufreq_wr32(base, 0x22a8u, cpu_dcm_orig[2] & ~(3u << 24));
+	cpufreq_wr32(base, 0x489cu, cpu_dcm_orig[10] & ~((1u << 0) | (1u << 4)));
+	if (mode >= 2) {
+		/* Level 2: additionally clear BUS_PLL_DIV, LAST_COR_IDLE, CPUBIU, ADB, APB, MISC, MP0_QDCM */
+		cpufreq_wr32(base, 0x22e0u, cpu_dcm_orig[3] & ~((1u << 31) | (3u << 24) | (1u << 11)));
+		cpufreq_wr32(base, 0x2440u, cpu_dcm_orig[4] & ~0xffffu);
+		cpufreq_wr32(base, 0x2500u, cpu_dcm_orig[5] & ~(1u << 17));
+		cpufreq_wr32(base, 0x2510u, cpu_dcm_orig[6] & ~((1u << 15) | (1u << 16) | (1u << 17) | (1u << 18) | (1u << 21)));
+		cpufreq_wr32(base, 0x2518u, cpu_dcm_orig[7] & ~((1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6)));
+		cpufreq_wr32(base, 0x25c0u, cpu_dcm_orig[8] & ~((1u << 8) | (0xfu << 15)));
+		cpufreq_wr32(base, 0x4880u, cpu_dcm_orig[9] & ~((1u << 16) | 0xfu));
+	}
+	cpu_dcm_mode = (mode >= 2) ? 2 : 1;
+}
+
+static void
+hakios_mt6895_cpu_dcm_quiesce(void)
+{
+	if (cpu_dcm_saved && cpu_dcm_va != 0 && cpu_dcm_mode != 0) {
+		hakios_mt6895_cpu_dcm_apply(0);
+	}
+}
+
+static void
+cpu_measure_current_core(int *out_cpu, uint32_t *out_mpidr, uint32_t *out_part,
+    uint32_t *out_add_mhz, uint32_t *out_pmu_mhz, uint32_t *out_pmcr)
+{
+	uint64_t v0, v1, ns = 0, x = 0;
+	uint64_t pmcr_orig = 0, c0 = 0, c1 = 0, mpidr = 0, midr = 0;
+	const uint64_t rounds = 10000; /* 500k dependent adds */
+	boolean_t irq = ml_set_interrupts_enabled(FALSE);
+
+	*out_cpu = cpu_number();
+	__asm__ volatile ("mrs %0, mpidr_el1" : "=r"(mpidr));
+	__asm__ volatile ("mrs %0, midr_el1"  : "=r"(midr));
+	__asm__ volatile ("mrs %0, pmcr_el0"  : "=r"(pmcr_orig));
+	/* Enable PMU + reset cycle counter + clear D (bit 3) so PMCCNTR counts 1:1 core cycles */
+	__asm__ volatile ("msr pmcr_el0, %0" : : "r"((pmcr_orig | 5ull) & ~0x8ull));
+	__asm__ volatile ("msr pmcntenset_el0, %0" : : "r"(1ull << 31));
+	__asm__ volatile ("isb");
+
+	v0 = mach_absolute_time();
+	__asm__ volatile ("mrs %0, pmccntr_el0" : "=r"(c0));
+	for (uint64_t i = 0; i < rounds; i++) {
+		__asm__ volatile (
+		    ".rept 50\n\tadd %0, %0, #1\n\t.endr" : "+r"(x));
+	}
+	__asm__ volatile ("mrs %0, pmccntr_el0" : "=r"(c1));
+	v1 = mach_absolute_time();
+
+	__asm__ volatile ("msr pmcr_el0, %0" : : "r"(pmcr_orig));
+	__asm__ volatile ("isb");
+	(void)ml_set_interrupts_enabled(irq);
+
+	absolutetime_to_nanoseconds(v1 - v0, &ns);
+	*out_mpidr = (uint32_t)(mpidr & 0xffffffu);
+	*out_part  = (uint32_t)((midr >> 4) & 0xfffu);
+	*out_add_mhz = ns ? (uint32_t)(rounds * 50ull * 1000ull / ns) : 0u;
+	*out_pmu_mhz = (ns && c1 > c0) ? (uint32_t)((c1 - c0) * 1000ull / ns) : 0u;
+	*out_pmcr = (uint32_t)pmcr_orig;
+}
+
+static uint32_t cpufreq_rekick_cnt = 0;
+
+static int
+cpu_clk_diag_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[4096];
+	size_t pos = 0;
+	vm_offset_t apmixed = (i2c_apmixed_cached != 0) ? i2c_apmixed_cached : ml_io_map(MT6895_APMIXED_PHYS, 0x1000u);
+	vm_offset_t csram   = (cpufreq_csram_va != 0) ? cpufreq_csram_va : ml_io_map(MT6895_CSRAM_PAGE, MT6895_CSRAM_MAP_SIZE);
+	vm_offset_t mcu     = cpu_dcm_ensure_va();
+	if (cpu_percore_va == 0) {
+		cpu_percore_va = ml_io_map(0x0c530000ull, 0x4000u);
+	}
+	uint32_t p_ll = 0, p_bl = 0, p_b = 0, p_dsu = 0;
+	uint32_t post_ll = 0, post_bl = 0, post_b = 0, post_dsu = 0;
+	uint32_t fm_ll = mt6895_fmeter_abist_khz(32u);
+	uint32_t fm_bl = mt6895_fmeter_abist_khz(33u);
+	uint32_t fm_b  = mt6895_fmeter_abist_khz(34u);
+	uint32_t fm_cci = mt6895_fmeter_abist_khz(35u);
+	uint32_t fm_arm = mt6895_fmeter_abist_khz(71u);
+
+	if (apmixed != 0) {
+		i2c_apmixed_cached = apmixed;
+		p_ll  = cpufreq_read_pll_mhz(apmixed, 0x20cu, &post_ll);
+		p_bl  = cpufreq_read_pll_mhz(apmixed, 0x21cu, &post_bl);
+		p_b   = cpufreq_read_pll_mhz(apmixed, 0x22cu, &post_b);
+		p_dsu = cpufreq_read_pll_mhz(apmixed, 0x23cu, &post_dsu);
+	}
+	pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
+	    "cpu_clk_diag: dcm_off=%d rekick=%u pll(LL=%u/p%u BL=%u/p%u B=%u/p%u DSU=%u/p%u) fmeter(LL=%u BL=%u B=%u CCI=%u ARM=%u kHz)\n",
+	    cpu_dcm_mode, cpufreq_rekick_cnt, p_ll, post_ll, p_bl, post_bl, p_b, post_b, p_dsu, post_dsu,
+	    fm_ll, fm_bl, fm_b, fm_cci, fm_arm);
+	if (apmixed != 0 && pos + 320 < sizeof(buf)) {
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
+		    "  apmixed: LL=(%08x,%08x,%08x,%08x) BL=(%08x,%08x,%08x,%08x) B=(%08x,%08x,%08x,%08x)\n",
+		    cpufreq_rd32(apmixed, 0x208u), cpufreq_rd32(apmixed, 0x20cu),
+		    cpufreq_rd32(apmixed, 0x210u), cpufreq_rd32(apmixed, 0x214u),
+		    cpufreq_rd32(apmixed, 0x218u), cpufreq_rd32(apmixed, 0x21cu),
+		    cpufreq_rd32(apmixed, 0x220u), cpufreq_rd32(apmixed, 0x224u),
+		    cpufreq_rd32(apmixed, 0x228u), cpufreq_rd32(apmixed, 0x22cu),
+		    cpufreq_rd32(apmixed, 0x230u), cpufreq_rd32(apmixed, 0x234u));
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
+		    "  fhctl: hp_en=%08x LL=(%08x,%08x,%08x,%08x) BL=(%08x,%08x,%08x,%08x) B=(%08x,%08x,%08x,%08x)\n",
+		    cpufreq_rd32(apmixed, 0xe00u),
+		    cpufreq_rd32(apmixed, 0xe3cu), cpufreq_rd32(apmixed, 0xe44u),
+		    cpufreq_rd32(apmixed, 0xe48u), cpufreq_rd32(apmixed, 0xe4cu),
+		    cpufreq_rd32(apmixed, 0xe50u), cpufreq_rd32(apmixed, 0xe58u),
+		    cpufreq_rd32(apmixed, 0xe5cu), cpufreq_rd32(apmixed, 0xe60u),
+		    cpufreq_rd32(apmixed, 0xe64u), cpufreq_rd32(apmixed, 0xe6cu),
+		    cpufreq_rd32(apmixed, 0xe70u), cpufreq_rd32(apmixed, 0xe74u));
+	}
+	if (csram != 0 && pos + 256 < sizeof(buf)) {
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
+		    "  csram: d0(en=%x perf=%u hw=%x lat=%x) d1(en=%x perf=%u hw=%x lat=%x) d2(en=%x perf=%u hw=%x lat=%x) cap=%x th=(%x,%x,%x,%x)\n",
+		    cpufreq_rd32(csram, 0xc10u + 0x84u), cpufreq_rd32(csram, 0xc10u + 0x88u),
+		    cpufreq_rd32(csram, 0xc10u + 0x8cu), cpufreq_rd32(csram, 0xc10u + 0x114u),
+		    cpufreq_rd32(csram, 0xd30u + 0x84u), cpufreq_rd32(csram, 0xd30u + 0x88u),
+		    cpufreq_rd32(csram, 0xd30u + 0x8cu), cpufreq_rd32(csram, 0xd30u + 0x114u),
+		    cpufreq_rd32(csram, 0xe50u + 0x84u), cpufreq_rd32(csram, 0xe50u + 0x88u),
+		    cpufreq_rd32(csram, 0xe50u + 0x8cu), cpufreq_rd32(csram, 0xe50u + 0x114u),
+		    cpufreq_rd32(csram, 0xc00u + 0xfa0u),
+		    cpufreq_rd32(csram, 0xc00u + 0x1208u), cpufreq_rd32(csram, 0xc00u + 0x120cu),
+		    cpufreq_rd32(csram, 0xc00u + 0x1210u), cpufreq_rd32(csram, 0xc00u + 0x1214u));
+	}
+	if (mcu != 0 && pos + 256 < sizeof(buf)) {
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
+		    "  mcu: div=(%08x,%08x,%08x,bus=%08x) dcm=(biu=%08x adb=%08x/%08x misc=%08x mcu=%08x mp0=%08x/%08x/%08x)\n",
+		    cpufreq_rd32(mcu, 0x22a0u), cpufreq_rd32(mcu, 0x22a4u),
+		    cpufreq_rd32(mcu, 0x22a8u), cpufreq_rd32(mcu, 0x22e0u),
+		    cpufreq_rd32(mcu, 0x2440u), cpufreq_rd32(mcu, 0x2500u),
+		    cpufreq_rd32(mcu, 0x2510u), cpufreq_rd32(mcu, 0x2518u),
+		    cpufreq_rd32(mcu, 0x25c0u), cpufreq_rd32(mcu, 0x4880u),
+		    cpufreq_rd32(mcu, 0x489cu), cpufreq_rd32(mcu, 0x48a0u));
+	}
+	if (cpu_percore_va != 0 && pos + 420 < sizeof(buf)) {
+		static const unsigned pc_ids[4] = { 0u, 4u, 5u, 7u };
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "  percore:");
+		for (unsigned pi = 0; pi < 4u && pos + 96 < sizeof(buf); pi++) {
+			uint32_t pb = pc_ids[pi] * 0x800u;
+			pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
+			    " c%u(238=%x 240=%x 700=%x 708=%x 710=%x)",
+			    pc_ids[pi],
+			    cpufreq_rd32(cpu_percore_va, pb + 0x238u),
+			    cpufreq_rd32(cpu_percore_va, pb + 0x240u),
+			    cpufreq_rd32(cpu_percore_va, pb + 0x700u),
+			    cpufreq_rd32(cpu_percore_va, pb + 0x708u),
+			    cpufreq_rd32(cpu_percore_va, pb + 0x710u));
+		}
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "\n");
+	}
+	if (mcu != 0 && pos + 360 < sizeof(buf)) {
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
+		    "  mcu_ext: a280=(%x,%x,%x,%x) a290=(%x,%x,%x,%x) a2ac=(%x,%x,%x,%x,%x) c8e0=(%x,%x,%x,%x)\n",
+		    cpufreq_rd32(mcu, 0x2280u), cpufreq_rd32(mcu, 0x2284u),
+		    cpufreq_rd32(mcu, 0x2288u), cpufreq_rd32(mcu, 0x228cu),
+		    cpufreq_rd32(mcu, 0x2290u), cpufreq_rd32(mcu, 0x2294u),
+		    cpufreq_rd32(mcu, 0x2298u), cpufreq_rd32(mcu, 0x229cu),
+		    cpufreq_rd32(mcu, 0x22acu), cpufreq_rd32(mcu, 0x22b0u),
+		    cpufreq_rd32(mcu, 0x22b4u), cpufreq_rd32(mcu, 0x22b8u),
+		    cpufreq_rd32(mcu, 0x22bcu),
+		    cpufreq_rd32(mcu, 0x48e0u), cpufreq_rd32(mcu, 0x48e4u),
+		    cpufreq_rd32(mcu, 0x48e8u), cpufreq_rd32(mcu, 0x48ecu));
+	}
+	if (cpu_percore_va != 0 && pos + 380 < sizeof(buf)) {
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "  c0_7_300:");
+		for (unsigned ci = 0u; ci < 8u && pos + 16 < sizeof(buf); ci++) {
+			pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, " c%u=%x",
+			    ci, cpufreq_rd32(cpu_percore_va, ci * 0x800u + 0x300u));
+		}
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, " smi(qos=%u ostd=%u)\n",
+		    smi_qos_saved_cnt, larb_ostd_saved_cnt);
+		unsigned diffs = 0u;
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "  c4_vs_c7:");
+		for (uint32_t off = 0x000u; off < 0x800u && diffs < 12u && pos + 32 < sizeof(buf); off += 4u) {
+			if (off == 0x214u || off == 0x21cu || off == 0x224u) continue;
+			uint32_t v4 = cpufreq_rd32(cpu_percore_va, 4u * 0x800u + off);
+			uint32_t v7 = cpufreq_rd32(cpu_percore_va, 7u * 0x800u + off);
+			if (v4 != v7) {
+				pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, " +%x(%x/%x)", off, v4, v7);
+				diffs++;
+			}
+		}
+		if (diffs == 0u) {
+			pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, " identical(000..7fc excl counters)");
+		}
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "\n");
+	}
+	uint32_t ncpu = processor_avail_count;
+	if (ncpu > 8u) ncpu = 8u;
+	for (uint32_t c = 0; c < ncpu && pos + 96 < sizeof(buf); c++) {
+		if (processor_array[c] == NULL) continue;
+		(void)thread_bind(processor_array[c]);
+		delay_for_interval(2u, NSEC_PER_MSEC);
+		int got_cpu = -1;
+		uint32_t mpidr = 0, part = 0, add_mhz = 0, pmu_mhz = 0, pmcr = 0;
+		cpu_measure_current_core(&got_cpu, &mpidr, &part, &add_mhz, &pmu_mhz, &pmcr);
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
+		    "  cpu%u(got=%d mpidr=0x%03x part=0x%03x): add=%uMHz pmu=%uMHz pmcr=0x%x\n",
+		    c, got_cpu, mpidr, part, add_mhz, pmu_mhz, pmcr);
+		if (got_cpu == (int)c && part == 0xd41u && mpidr == 0x400u) {
+			hakios_fb_set_even_split(add_mhz >= 2200u ? 1 : 0);
+		}
+	}
+	(void)thread_bind(PROCESSOR_NULL);
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+
+static int
+cpu_dcm_off_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int val = cpu_dcm_mode;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val < 0) val = 0;
+		if (val > 2) val = 2;
+		hakios_mt6895_cpu_dcm_apply(val);
+	}
+	return err;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cpu_clk_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, cpu_clk_diag_sysctl, "A", "MT6895 per-core live add/PMU MHz, ARMPLL, CSRAM, and MCUSYS DCM telemetry");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cpu_dcm_off, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, cpu_dcm_off_sysctl, "I", "MT6895 MCUSYS DCM override (0=stock, 1=plldiv+stall off, 2=all mcusys dcm off)");
+
+static int cpu_clk_fix_mode;
+static bool cpu_clk_fix_saved;
+static uint32_t cpu_clk_fix_plldiv_orig[3], cpu_clk_fix_en_orig[3], cpu_clk_fix_perf_orig[3];
+static uint32_t cpu_clk_fix_sweep[4];
+
+static void
+hakios_mt6895_cpu_clk_fix_apply(int mode)
+{
+	vm_offset_t mcu = cpu_dcm_ensure_va();
+	vm_offset_t csram = (cpufreq_csram_va != 0) ? cpufreq_csram_va : ml_io_map(MT6895_CSRAM_PAGE, MT6895_CSRAM_MAP_SIZE);
+	static const uint32_t div_offs[3] = { 0x22a0u, 0x22a4u, 0x22a8u };
+	static const uint32_t dom_offs[3] = { 0xc10u, 0xd30u, 0xe50u };
+	unsigned i;
+	if (mcu == 0 || csram == 0) return;
+	cpufreq_csram_va = csram;
+	if (!cpu_clk_fix_saved) {
+		for (i = 0; i < 3u; i++) {
+			cpu_clk_fix_plldiv_orig[i] = cpufreq_rd32(mcu, div_offs[i]);
+			cpu_clk_fix_en_orig[i] = cpufreq_rd32(csram, dom_offs[i] + CPUFREQ_ENABLE_OFF);
+			cpu_clk_fix_perf_orig[i] = cpufreq_rd32(csram, dom_offs[i] + CPUFREQ_PERF_STATE_OFF);
+		}
+		cpu_clk_fix_saved = true;
+	}
+	if (mode <= 0) {
+		for (i = 0; i < 3u; i++) {
+			cpufreq_wr32(mcu, div_offs[i], cpu_clk_fix_plldiv_orig[i]);
+			cpufreq_wr32(csram, dom_offs[i] + CPUFREQ_ENABLE_OFF, cpu_clk_fix_en_orig[i]);
+			cpufreq_wr32(csram, dom_offs[i] + CPUFREQ_PERF_STATE_OFF, cpu_clk_fix_perf_orig[i]);
+		}
+		i2c_spin_us(2000u);
+		cpu_clk_fix_mode = 0;
+		return;
+	}
+	if (mode == 1) {
+		for (i = 0; i < 3u; i++) cpufreq_wr32(mcu, div_offs[i], cpu_clk_fix_plldiv_orig[i] & ~0x1000u);
+		i2c_spin_us(2000u);
+	} else if (mode == 2) {
+		cpufreq_wr32(csram, dom_offs[0] + CPUFREQ_PERF_STATE_OFF, 5u);
+		cpufreq_wr32(csram, dom_offs[1] + CPUFREQ_PERF_STATE_OFF, 5u);
+		i2c_spin_us(5000u);
+		cpufreq_wr32(csram, dom_offs[0] + CPUFREQ_PERF_STATE_OFF, 0u);
+		cpufreq_wr32(csram, dom_offs[1] + CPUFREQ_PERF_STATE_OFF, 0u);
+		i2c_spin_us(5000u);
+	} else if (mode == 3) {
+		cpufreq_wr32(csram, dom_offs[0] + CPUFREQ_ENABLE_OFF, 1u);
+		for (i = 0; i < 3u; i++) cpufreq_wr32(csram, dom_offs[i] + CPUFREQ_PERF_STATE_OFF, 5u);
+		i2c_spin_us(5000u);
+		for (i = 0; i < 3u; i++) {
+			cpufreq_wr32(csram, dom_offs[i] + CPUFREQ_PERF_STATE_OFF, 0u);
+			cpufreq_wr32(mcu, div_offs[i], cpu_clk_fix_plldiv_orig[i] & ~0x1000u);
+		}
+		i2c_spin_us(5000u);
+	} else if (mode == 4) {
+		uint32_t post = 0, mp = 0, pt = 0, am = 0, pm = 0, pc = 0;
+		int gc = -1;
+		vm_offset_t apm = (i2c_apmixed_cached != 0) ? i2c_apmixed_cached : ml_io_map(MT6895_APMIXED_PHYS, 0x1000u);
+		if (processor_array[1] != NULL) { (void)thread_bind(processor_array[1]); delay_for_interval(2u, NSEC_PER_MSEC); }
+		cpufreq_wr32(csram, dom_offs[1] + CPUFREQ_PERF_STATE_OFF, 13u);
+		i2c_spin_us(5000u);
+		cpu_clk_fix_sweep[0] = (apm != 0) ? cpufreq_read_pll_mhz(apm, 0x21cu, &post) : 0u;
+		cpu_measure_current_core(&gc, &mp, &pt, &am, &pm, &pc);
+		cpu_clk_fix_sweep[1] = am;
+		cpufreq_wr32(csram, dom_offs[1] + CPUFREQ_PERF_STATE_OFF, 0u);
+		i2c_spin_us(5000u);
+		cpu_clk_fix_sweep[2] = (apm != 0) ? cpufreq_read_pll_mhz(apm, 0x21cu, &post) : 0u;
+		cpu_measure_current_core(&gc, &mp, &pt, &am, &pm, &pc);
+		cpu_clk_fix_sweep[3] = am;
+		(void)thread_bind(PROCESSOR_NULL);
+	}
+	cpu_clk_fix_mode = mode;
+}
+
+void
+hakios_mt6895_cpufreq_post_smp_kick(void)
+{
+	hakios_mt6895_cpu_clk_fix_apply(3);
+	cpufreq_rekick_cnt++;
+	printf("cpufreq: post_smp/guard kick #%u applied (dom0..2 PERF 5->0 + plldiv ~0x1000)\n", cpufreq_rekick_cnt);
+}
+
+void
+hakios_mt6895_cpufreq_guard_poll(void)
+{
+	vm_offset_t mcu = cpu_dcm_ensure_va();
+	if (mcu == 0) {
+		return;
+	}
+	uint32_t d0 = cpufreq_rd32(mcu, 0x22a0u);
+	uint32_t d1 = cpufreq_rd32(mcu, 0x22a4u);
+	if (((d0 | d1) & 0x1000u) != 0u) {
+		hakios_mt6895_cpufreq_post_smp_kick();
+	}
+}
+
+static void hakios_mt6895_cpu_clk_fix_quiesce(void)
+{
+	if (cpu_clk_fix_saved && cpu_clk_fix_mode != 0) hakios_mt6895_cpu_clk_fix_apply(0);
+}
+
+static int cpu_clk_fix_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int val = cpu_clk_fix_mode;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		if (val < 0) val = 0;
+		if (val > 4) val = 4;
+		hakios_mt6895_cpu_clk_fix_apply(val);
+	}
+	return err;
+}
+
+static int cpu_clk_deep_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[3584];
+	size_t pos = 0;
+	vm_offset_t csram = (cpufreq_csram_va != 0) ? cpufreq_csram_va : ml_io_map(MT6895_CSRAM_PAGE, MT6895_CSRAM_MAP_SIZE);
+	vm_offset_t mcu = cpu_dcm_ensure_va();
+	unsigned cnt = 0;
+	pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "cpu_clk_deep: fix=%d sw(p13=%u/%u p0=%u/%u)\n",
+	    cpu_clk_fix_mode, cpu_clk_fix_sweep[0], cpu_clk_fix_sweep[1], cpu_clk_fix_sweep[2], cpu_clk_fix_sweep[3]);
+	if (csram != 0 && pos + 512 < sizeof(buf)) {
+		cpufreq_csram_va = csram;
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "  d1_vs_d2:");
+		for (uint32_t o = 0x80u; o < 0x120u && pos + 32 < sizeof(buf); o += 4u) {
+			uint32_t v1 = cpufreq_rd32(csram, 0xd30u + o), v2 = cpufreq_rd32(csram, 0xe50u + o);
+			if (v1 != v2) { pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, " +%x(%x/%x)", o, v1, v2); cnt++; }
+		}
+		if (!cnt) pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, " same");
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "\n  d0_vs_d2:");
+		cnt = 0;
+		for (uint32_t o = 0x80u; o < 0x120u && pos + 32 < sizeof(buf); o += 4u) {
+			uint32_t v0 = cpufreq_rd32(csram, 0xc10u + o), v2 = cpufreq_rd32(csram, 0xe50u + o);
+			if (v0 != v2) { pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, " +%x(%x/%x)", o, v0, v2); cnt++; }
+		}
+		if (!cnt) pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, " same");
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "\n  csram_f70:");
+		for (uint32_t o = 0xf70u; o < 0x1000u && pos + 24 < sizeof(buf); o += 4u) {
+			uint32_t v = cpufreq_rd32(csram, o);
+			if (v) pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, " %x=%x", o, v);
+		}
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "\n");
+	}
+	if (mcu != 0 && pos + 1024 < sizeof(buf)) {
+		static const uint32_t ws[4][2] = {{0x2200u,0x2280u},{0x22a0u,0x2300u},{0x2800u,0x2880u},{0x4800u,0x4900u}};
+		static const char *wn[4] = {"a200","a2a0","a800","c800"};
+		for (unsigned k = 0; k < 4u; k++) {
+			pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "  %s:", wn[k]);
+			for (uint32_t o = ws[k][0]; o < ws[k][1] && pos + 24 < sizeof(buf); o += 4u) {
+				uint32_t v = cpufreq_rd32(mcu, o);
+				if (v) pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, " %x=%x", o + 0x8000u, v);
+			}
+			pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "\n");
+		}
+	}
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cpu_clk_deep, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, cpu_clk_deep_sysctl, "A", "MT6895 deep CSRAM diff and MCUSYS scan (RO)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cpu_clk_fix, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, cpu_clk_fix_sysctl, "I", "MT6895 reversible CPU half-clock probe/fix (0..4)");
 
 /*
  * MT6895 DVFSRC (0x1c00f000) + TOPCKGEN display clock telemetry & single-variable DRAM floor.
@@ -3081,7 +5093,16 @@ hakios_mt6895_dvfsrc_setup(int mode, unsigned target_dram, unsigned target_hrt)
 
 		if (target_hrt > 0u) {
 			uint32_t cur_hrt = cpufreq_rd32(dvfsrc_base_va, DVFSRC_REG_SW_HRT_BW);
+			int fb_hz_arg = 60;
 
+			/* Scale display HRT bandwidth floor for 120/144 Hz dual-pipe OVL4/OVL6 scanout
+			 * (288 * 30 MB/s = 8640 MB/s vs 60 Hz's 113 = 3390 MB/s) to prevent RDMA0 FIFO
+			 * drain (r0ff_min -> 0x1) under concurrent GPU + display load. Cleanly restored
+			 * via dvfsrc_orig_hrt_bw in hakios_mt6895_dvfsrc_quiesce(). */
+			(void)PE_parse_boot_argn("fb_hz", &fb_hz_arg, sizeof(fb_hz_arg));
+			if (fb_hz_arg >= 120 && target_hrt < 288u) {
+				target_hrt = 288u;
+			}
 			if (target_hrt > 0x3ffu) {
 				target_hrt = 0x3ffu;
 			}
@@ -3794,6 +5815,8 @@ hakios_mt6895_ovl_l1_off_quiesce(void)
 	ovl_l1_dirty = false;
 }
 
+static vm_offset_t ovl_l1_dsi0, ovl_l1_ovl4, ovl_l1_ovl6;
+
 static bool
 ovl_l1_wait_tail_window(vm_offset_t rdma0, vm_offset_t rdma2, uint32_t *y0_out, uint32_t *y2_out)
 {
@@ -3801,7 +5824,31 @@ ovl_l1_wait_tail_window(vm_offset_t rdma0, vm_offset_t rdma2, uint32_t *y0_out, 
 	uint32_t p0 = 0u, p2 = 0u;
 	bool have_prev = false;
 
-	/* Heuristic tail window: 2400 < out_y < 2460 on both RDMA0 & RDMA2, non-wrapping, max 50 ms, IRQs enabled. */
+	/* Prefer true vertical blanking common window: DSI0 VFP_PERIOD (0->1) + OVL4/6 WAIT_SOF (2) */
+	if (ovl_l1_dsi0 == 0) { ovl_l1_dsi0 = ml_io_map(0x14017000ull, 0x1000u); }
+	if (ovl_l1_ovl4 == 0) { ovl_l1_ovl4 = ml_io_map(0x14004000ull, 0x1000u); }
+	if (ovl_l1_ovl6 == 0) { ovl_l1_ovl6 = ml_io_map(0x14404000ull, 0x1000u); }
+	if (ovl_l1_dsi0 != 0 && ovl_l1_ovl4 != 0 && ovl_l1_ovl6 != 0 &&
+	    (cpufreq_rd32(ovl_l1_dsi0, 0x014u) & 3u) != 0u) {
+		bool saw_active = false;
+		for (iter = 0; iter < 4000u; iter++) {
+			uint32_t s164 = cpufreq_rd32(ovl_l1_dsi0, 0x164u);
+			if ((s164 & (1u << 12)) == 0u) {
+				saw_active = true;
+			} else if (saw_active) {
+				uint32_t d4 = cpufreq_rd32(ovl_l1_ovl4, 0x240u) & 0x3ffu;
+				uint32_t d6 = cpufreq_rd32(ovl_l1_ovl6, 0x240u) & 0x3ffu;
+				if (d4 == 2u && d6 == 2u) {
+					if (y0_out != NULL) { *y0_out = cpufreq_rd32(rdma0, 0x12cu); }
+					if (y2_out != NULL) { *y2_out = cpufreq_rd32(rdma2, 0x12cu); }
+					return true;
+				}
+			}
+			i2c_spin_us(10u);
+		}
+	}
+
+	/* Fallback heuristic tail window: 2400 < out_y < 2460 on both RDMA0 & RDMA2, non-wrapping, max 50 ms. */
 	for (iter = 0; iter < 5000u; iter++) {
 		uint32_t y0 = cpufreq_rd32(rdma0, 0x12cu);
 		uint32_t y2 = cpufreq_rd32(rdma2, 0x12cu);
@@ -3917,6 +5964,11 @@ hakios_mt6895_ovl_l1_off_setup(int mode)
 	}
 
 	/* Step 1: Mandatory short-pulse (~25 ms, <=50 ms) OFF -> ON verify. */
+	if (ovl_l1_ovl4 == 0) { ovl_l1_ovl4 = ml_io_map(0x14004000ull, 0x1000u); }
+	if (ovl_l1_ovl6 == 0) { ovl_l1_ovl6 = ml_io_map(0x14404000ull, 0x1000u); }
+	printf("ovl_l1_off: pre-pulse ista o4=%08x o6=%08x\n",
+	    ovl_l1_ovl4 ? cpufreq_rd32(ovl_l1_ovl4, 0x008u) : 0u,
+	    ovl_l1_ovl6 ? cpufreq_rd32(ovl_l1_ovl6, 0x008u) : 0u);
 	if (!ovl_l1_wait_tail_window(rdma0, rdma2, &wy0, &wy2)) {
 		printf("ovl_l1_off: tail window timeout (50 ms) before pulse; skipping\n");
 		return;
@@ -3976,8 +6028,10 @@ hakios_mt6895_ovl_l1_off_setup(int mode)
 		hakios_mt6895_ovl_l1_off_quiesce();
 		return;
 	}
-	printf("ovl_l1_off: mode=%d HOLD OFF active (win=%u/%u->%u/%u src=%x/%x e0=%08x/%08x prog=%x->%x/%x->%x)\n",
-	    mode, wy0, wy2, ay0, ay2, s0, s1, e0, e1, y0s, y0e, y2s, y2e);
+	printf("ovl_l1_off: mode=%d HOLD OFF active (win=%u/%u->%u/%u src=%x/%x e0=%08x/%08x prog=%x->%x/%x->%x ista=%08x/%08x)\n",
+	    mode, wy0, wy2, ay0, ay2, s0, s1, e0, e1, y0s, y0e, y2s, y2e,
+	    ovl_l1_ovl4 ? cpufreq_rd32(ovl_l1_ovl4, 0x008u) : 0u,
+	    ovl_l1_ovl6 ? cpufreq_rd32(ovl_l1_ovl6, 0x008u) : 0u);
 }
 
 void
@@ -3987,6 +6041,7 @@ hakios_mt6895_ovl_prepare_return(void)
 	boolean_t irq_state;
 	bool got_win = false;
 
+	hakios_mt6895_audio_prepare_return();
 	if (!ovl_l1_dirty || ovl_l1_va0 == 0 || ovl_l1_va1 == 0) {
 		return;
 	}
@@ -4006,16 +6061,34 @@ hakios_mt6895_ovl_prepare_return(void)
 	    cpufreq_rd32(ovl_l1_va0, 0x0e0u), cpufreq_rd32(ovl_l1_va1, 0x0e0u));
 }
 
+__attribute__((weak)) void
+hakios_mt6895_cpufreq_dvfs_quiesce(void)
+{
+}
+
 void
 hakios_mt6895_cpufreq_quiesce(void)
 {
 	unsigned d;
 
+	__atomic_store_n(&i2c_ca_quiesce_req, 1u, __ATOMIC_RELEASE);
+	if (__atomic_load_n(&ca_hw_running, __ATOMIC_ACQUIRE) != 0u) {
+		afe_i2s3_dl1_stop();
+		__atomic_store_n(&ca_hw_running, 0u, __ATOMIC_RELEASE);
+	}
+	hakios_mt6895_cpufreq_dvfs_quiesce();
+	hakios_mt6895_cpu_clk_fix_quiesce();
+	hakios_mt6895_cpu_dcm_quiesce();
+	{
+		extern void hakios_tearguard_quiesce_stock_rdma_golden(void);
+		hakios_tearguard_quiesce_stock_rdma_golden();
+	}
 	hakios_mt6895_ovl_l1_off_quiesce();
 	hakios_mt6895_ovl_208_quiesce();
 	hakios_mt6895_mmsys_sodi_quiesce();
 	hakios_mt6895_larb_ostd_quiesce();
 	hakios_mt6895_smi_qos_quiesce();
+	hakios_mt6895_disp_clk_quiesce();
 	hakios_mt6895_dvfsrc_quiesce();
 	if (cpufreq_csram_va == 0) {
 		return;
@@ -4032,3 +6105,207 @@ hakios_mt6895_cpufreq_quiesce(void)
 		cpufreq_saved[d].active = false;
 	}
 }
+
+/*
+ * =========================================================================
+ * boot-1347: Display clock (DISP0/DISP1/MMINFRA) + left/right pipe HW audit
+ * =========================================================================
+ * All mux offsets & parent indices verified directly from stock clk-mt6895.c:
+ *   TOPCKGEN 0x10000000:
+ *     CLK_CFG_UPDATE = 0x004 (bit4=DISP0, bit5=DISP1, bit8=MMINFRA)
+ *     CLK_CFG_1 = 0x020 (_SET=0x024, _CLR=0x028): disp0_sel[3:0], disp1_sel[11:8]
+ *       idx 8 = mainpll_d5 (436.8 MHz @ 0.650V), idx 11 = univpll_d4 (624 MHz @ 0.725V)
+ *     CLK_CFG_2 = 0x030 (_SET=0x034, _CLR=0x038): mminfra_sel[3:0]
+ *       idx 7 = mainpll_d5 (436.8 MHz @ 0.650V), idx 10 = univpll_d4 (624 MHz @ 0.725V)
+ */
+static bool     disp_clk_saved;
+static uint32_t disp_clk_orig_d0, disp_clk_orig_d1, disp_clk_orig_mm;
+static int      disp_clk_boost_mode;
+
+static void
+disp_clk_set_mux(vm_offset_t top, uint32_t set_off, uint32_t clr_off,
+    uint32_t shift, uint32_t val, uint32_t upd_bit)
+{
+	cpufreq_wr32(top, clr_off, 0xfu << shift);
+	cpufreq_wr32(top, set_off, (val & 0xfu) << shift);
+	cpufreq_wr32(top, 0x004u, 1u << upd_bit);
+	for (unsigned i = 0; i < 100u; i++) {
+		if ((cpufreq_rd32(top, 0x004u) & (1u << upd_bit)) == 0u) {
+			break;
+		}
+		i2c_spin_us(5u);
+	}
+}
+
+static void
+hakios_mt6895_disp_clk_quiesce(void)
+{
+	if (!disp_clk_saved || i2c_topckgen_cached == 0) {
+		return;
+	}
+	disp_clk_set_mux(i2c_topckgen_cached, 0x024u, 0x028u, 0u, disp_clk_orig_d0, 4u);
+	disp_clk_set_mux(i2c_topckgen_cached, 0x024u, 0x028u, 8u, disp_clk_orig_d1, 5u);
+	disp_clk_set_mux(i2c_topckgen_cached, 0x034u, 0x038u, 0u, disp_clk_orig_mm, 8u);
+	disp_clk_boost_mode = 0;
+	disp_clk_saved = false;
+}
+
+static int
+disp_clk_boost_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int val = disp_clk_boost_mode;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0) val = 0;
+	if (val > 2) val = 2;
+
+	if (i2c_topckgen_cached == 0) {
+		i2c_topckgen_cached = ml_io_map(MT6895_TOPCKGEN_PHYS, 0x1000u);
+	}
+	if (i2c_topckgen_cached == 0) {
+		return ENXIO;
+	}
+	if (val == 0) {
+		hakios_mt6895_disp_clk_quiesce();
+		return 0;
+	}
+	/* Gate strictly on live DVFSRC OPP (opp >= 20 -> >=650mV, opp >= 25 -> >=725mV). */
+	if (dvfsrc_base_va == 0) {
+		dvfsrc_base_va = ml_io_map(MT6895_DVFSRC_PHYS, MT6895_DVFSRC_SIZE);
+	}
+	if (dvfsrc_base_va == 0) {
+		return EBUSY;
+	}
+	uint32_t lvl = cpufreq_rd32(dvfsrc_base_va, DVFSRC_REG_LEVEL);
+	int opp = dvfsrc_decode_opp_checked(lvl);
+	int req_opp = (val >= 2) ? 25 : 20;
+	if (opp < req_opp) {
+		printf("disp_clk_boost: refused mode=%d (live dvfsrc_opp=%d < %d)\n", val, opp, req_opp);
+		return EPERM;
+	}
+	if (!disp_clk_saved) {
+		uint32_t c1 = cpufreq_rd32(i2c_topckgen_cached, 0x020u);
+		uint32_t c2 = cpufreq_rd32(i2c_topckgen_cached, 0x030u);
+		disp_clk_orig_d0 = c1 & 0xfu;
+		disp_clk_orig_d1 = (c1 >> 8) & 0xfu;
+		disp_clk_orig_mm = c2 & 0xfu;
+		disp_clk_saved = true;
+	}
+	uint32_t t_d = (val >= 2) ? 11u : 8u;   /* 11=univpll_d4(624MHz), 8=mainpll_d5(436.8MHz) */
+	uint32_t t_m = (val >= 2) ? 10u : 7u;   /* 10=univpll_d4(624MHz), 7=mainpll_d5(436.8MHz) */
+	disp_clk_set_mux(i2c_topckgen_cached, 0x024u, 0x028u, 0u, t_d, 4u);
+	disp_clk_set_mux(i2c_topckgen_cached, 0x024u, 0x028u, 8u, t_d, 5u);
+	disp_clk_set_mux(i2c_topckgen_cached, 0x034u, 0x038u, 0u, t_m, 8u);
+	disp_clk_boost_mode = val;
+	uint32_t rb1 = cpufreq_rd32(i2c_topckgen_cached, 0x020u);
+	uint32_t rb2 = cpufreq_rd32(i2c_topckgen_cached, 0x030u);
+	printf("disp_clk_boost: mode=%d applied (opp=%d) cfg1=%08x(d0=%u d1=%u) cfg2=%08x(mm=%u)\n",
+	    val, opp, rb1, rb1 & 0xfu, (rb1 >> 8) & 0xfu, rb2, rb2 & 0xfu);
+	return 0;
+}
+
+static int
+disp_hw_audit_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	static char buf[3584];
+	size_t pos = 0;
+
+	vm_offset_t spm = (i2c_spm_cached != 0) ? i2c_spm_cached : ml_io_map(MT6895_SPM_PHYS, 0x1000u);
+	if (spm == 0) {
+		return SYSCTL_OUT(req, "disp_hw_audit: no_spm", 22);
+	}
+	i2c_spm_cached = spm;
+	uint32_t p1 = cpufreq_rd32(spm, 0xf34u), p2 = cpufreq_rd32(spm, 0xf38u);
+	if ((p1 & 0x0e000000u) != 0x0e000000u || (p2 & 0x0e000000u) != 0x0e000000u) {
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "disp_hw_audit: spm_off(%08x/%08x)", p1, p2);
+		return SYSCTL_OUT(req, buf, pos + 1);
+	}
+	if (i2c_topckgen_cached == 0) {
+		i2c_topckgen_cached = ml_io_map(MT6895_TOPCKGEN_PHYS, 0x1000u);
+	}
+	uint32_t c1 = i2c_topckgen_cached ? cpufreq_rd32(i2c_topckgen_cached, 0x020u) : 0u;
+	uint32_t c2 = i2c_topckgen_cached ? cpufreq_rd32(i2c_topckgen_cached, 0x030u) : 0u;
+	int opp = -1;
+	if (dvfsrc_base_va != 0) {
+		opp = dvfsrc_decode_opp_checked(cpufreq_rd32(dvfsrc_base_va, DVFSRC_REG_LEVEL));
+	}
+	pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
+	    "disp_hw_audit: boost=%d opp=%d topckgen(cfg1=%08x d0=%u d1=%u mdp0=%u mdp1=%u | cfg2=%08x mm=%u)\n",
+	    disp_clk_boost_mode, opp, c1, c1 & 0xfu, (c1 >> 8) & 0xfu, (c1 >> 16) & 0xfu, (c1 >> 24) & 0xfu,
+	    c2, c2 & 0xfu);
+
+	static vm_offset_t aud_mm0, aud_mm1, aud_o4, aud_o6, aud_r0, aud_r2, aud_d0, aud_d1;
+	if (aud_mm0 == 0) aud_mm0 = ml_io_map(0x14000000ull, 0x1000u);
+	if (aud_mm1 == 0) aud_mm1 = ml_io_map(0x14400000ull, 0x1000u);
+	if (aud_o4  == 0) aud_o4  = ml_io_map(0x14004000ull, 0x1000u);
+	if (aud_o6  == 0) aud_o6  = ml_io_map(0x14404000ull, 0x1000u);
+	if (aud_r0  == 0) aud_r0  = ml_io_map(0x14006000ull, 0x1000u);
+	if (aud_r2  == 0) aud_r2  = ml_io_map(0x14406000ull, 0x1000u);
+	if (aud_d0  == 0) aud_d0  = ml_io_map(0x14015000ull, 0x1000u);
+	if (aud_d1  == 0) aud_d1  = ml_io_map(0x14415000ull, 0x1000u);
+
+	if (aud_mm0 && aud_mm1 && pos + 200 < sizeof(buf)) {
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos,
+		    "  mmsys0/1: f0=%x/%x f4=%x/%x f8=%x/%x 400=%x/%x cg0=%x/%x cg1=%x/%x\n",
+		    cpufreq_rd32(aud_mm0, 0x0f0u), cpufreq_rd32(aud_mm1, 0x0f0u),
+		    cpufreq_rd32(aud_mm0, 0x0f4u), cpufreq_rd32(aud_mm1, 0x0f4u),
+		    cpufreq_rd32(aud_mm0, 0x0f8u), cpufreq_rd32(aud_mm1, 0x0f8u),
+		    cpufreq_rd32(aud_mm0, 0x400u), cpufreq_rd32(aud_mm1, 0x400u),
+		    cpufreq_rd32(aud_mm0, 0x100u), cpufreq_rd32(aud_mm1, 0x100u),
+		    cpufreq_rd32(aud_mm0, 0x110u), cpufreq_rd32(aud_mm1, 0x110u));
+	}
+	if (aud_r0 && aud_r2 && pos + 512 < sizeof(buf)) {
+		unsigned n = 0u;
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "  rdma0_vs_2:");
+		for (uint32_t off = 0x000u; off <= 0x120u && n < 16u && pos + 36 < sizeof(buf); off += 4u) {
+			if (off == 0x044u || off == 0x12cu || off == 0x130u) continue;
+			uint32_t v0 = cpufreq_rd32(aud_r0, off), v2 = cpufreq_rd32(aud_r2, off);
+			if (v0 != v2) {
+				pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, " +%x(%x/%x)", off, v0, v2);
+				n++;
+			}
+		}
+		if (n == 0u) pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, " identical");
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "\n");
+	}
+	if (aud_d0 && aud_d1 && pos + 512 < sizeof(buf)) {
+		unsigned n = 0u;
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "  dsc0_vs_1:");
+		for (uint32_t off = 0x000u; off <= 0x0a0u && n < 16u && pos + 36 < sizeof(buf); off += 4u) {
+			uint32_t v0 = cpufreq_rd32(aud_d0, off), v1 = cpufreq_rd32(aud_d1, off);
+			if (v0 != v1) {
+				pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, " +%x(%x/%x)", off, v0, v1);
+				n++;
+			}
+		}
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, " [d0:0=%x,18=%x,1c=%x,20=%x,24=%x]\n",
+		    cpufreq_rd32(aud_d0, 0x000u), cpufreq_rd32(aud_d0, 0x018u), cpufreq_rd32(aud_d0, 0x01cu),
+		    cpufreq_rd32(aud_d0, 0x020u), cpufreq_rd32(aud_d0, 0x024u));
+	}
+	if (aud_o4 && aud_o6 && pos + 512 < sizeof(buf)) {
+		unsigned n = 0u;
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "  ovl4_vs_6:");
+		for (uint32_t off = 0x000u; off <= 0x250u && n < 16u && pos + 36 < sizeof(buf); off += 4u) {
+			if (off == 0x0c0u || off == 0x240u || off == 0x244u || off == 0x248u) continue;
+			uint32_t v4 = cpufreq_rd32(aud_o4, off), v6 = cpufreq_rd32(aud_o6, off);
+			if (v4 != v6) {
+				pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, " +%x(%x/%x)", off, v4, v6);
+				n++;
+			}
+		}
+		if (n == 0u) pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, " identical");
+		pos += (size_t)snprintf(buf + pos, sizeof(buf) - pos, "\n");
+	}
+	return SYSCTL_OUT(req, buf, pos + 1);
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, disp_clk_boost, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, disp_clk_boost_sysctl, "I",
+    "MT6895 DISP0/DISP1/MMINFRA clock OPP boost (0=orig, 1=436.8MHz, 2=624MHz; VCORE-gated)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, disp_hw_audit, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, disp_hw_audit_sysctl, "A",
+    "MT6895 TOPCKGEN DISP0/1 clock and left/right pipe (MMSYS/OVL/RDMA/DSC) RO symmetry audit");

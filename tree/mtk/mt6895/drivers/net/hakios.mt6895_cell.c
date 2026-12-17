@@ -55,6 +55,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #endif
 
@@ -285,3 +286,49 @@ hakios_mt6895_cell_start(void)
 	       "wired, so the interface has a lease and no traffic.\n");
 	return 0;
 }
+
+#if !defined(HAKIOS_HOST_TEST)
+static int
+modem_dpmaif_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	static vm_offset_t spm_va, ao_va;
+	uint32_t cell_arg = 0;
+	(void)PE_parse_boot_argn(CELL_ARG, &cell_arg, sizeof(cell_arg));
+
+	if (!spm_va) {
+		spm_va = ml_io_map(0x1c001000ULL, 0x1000u);
+	}
+	if (!ao_va) {
+		ao_va = gCell.dpmaif_ao ? gCell.dpmaif_ao
+		                        : ml_io_map((vm_offset_t)XAGA_WIN_DPMAIF_BASE, XAGA_WIN_DPMAIF_SIZE);
+	}
+
+	uint32_t md1_pwr  = spm_va ? *(const volatile uint32_t *)(spm_va + 0x0e00u) : 0u;
+	uint32_t pwr_sta  = spm_va ? *(const volatile uint32_t *)(spm_va + 0x0f34u) : 0u;
+	uint32_t pwr_sta2 = spm_va ? *(const volatile uint32_t *)(spm_va + 0x0f38u) : 0u;
+	/* Never touch DPMAIF PD (0x1022D000) / SRAM (0x1022E000) unless MD1 PD ACK bits[31:30]==3. */
+	bool md1_on = ((md1_pwr & 0xc0000000u) == 0xc0000000u) && ((pwr_sta & 1u) != 0u);
+
+	uint32_t ao_init = ao_va ? *(const volatile uint32_t *)((uintptr_t)ao_va + XAGA_DPMAIF_AO_UL_INIT_SET) : 0u;
+	uint32_t ao_ul_m = ao_va ? *(const volatile uint32_t *)((uintptr_t)ao_va + XAGA_DPMAIF_AO_UL_INT_MASK) : 0u;
+	uint32_t ao_dl_m = ao_va ? *(const volatile uint32_t *)((uintptr_t)ao_va + XAGA_DPMAIF_AO_DL_INT_MASK) : 0u;
+
+	char buf[384];
+	snprintf(buf, sizeof(buf),
+	    "modem_dpmaif: cell_arg=%u en1_up=%d mtu=%u "
+	    "ao_ro(0x10014000 ok=%d init=0x%x ul_mask=0x%x dl_mask=0x%x) "
+	    "spm(md1_pwr=0x%x pwr_sta=[0x%x,0x%x] md1_on=%d) "
+	    "pd_0x1022d000=%s ro=1",
+	    cell_arg, (int)gCell.up, (unsigned)gCell.cfg.mtu,
+	    (int)(ao_va != 0), ao_init, ao_ul_m, ao_dl_m,
+	    md1_pwr, pwr_sta, pwr_sta2, (int)md1_on,
+	    md1_on ? "powered_unmapped_ro" : "skipped_gated_safe");
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, modem_dpmaif, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, modem_dpmaif_sysctl, "A",
+    "MT6895 Modem DPMAIF AO/SPM read-only probe (skips gated PD 0x1022D000)");
+#endif

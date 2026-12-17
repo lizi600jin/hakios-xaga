@@ -108,6 +108,20 @@ struct minisurf_mali_pending {
 	uint64_t                        target_seq;
 };
 
+struct minisurf_mali_snap_entry {
+	struct mali_fence_timeline *    timeline;
+	uint64_t                        epoch;
+	uint64_t                        target_seq;
+	uint32_t                        slot;
+	uint32_t                        queue;
+};
+
+struct minisurf_mali_snap {
+	uint32_t                        count;
+	bool                            content_error;
+	struct minisurf_mali_snap_entry entries[MINISURF_MALI_SLOTS * MINISURF_MALI_QUEUES];
+};
+
 enum {
 	kMiniSurfMatchOk        = 0,
 	kMiniSurfMatchBadArg    = 1,
@@ -143,7 +157,10 @@ public:
 	uint64_t                        maliSeq;        /* legacy single-seq (mt6768); mt6895 uses maliPending[][] */
 	struct minisurf_mali_pending    maliPending[MINISURF_MALI_SLOTS][MINISURF_MALI_QUEUES];
 	uint64_t                        maliFenceVersion;
+	uint64_t                        maliLastFlushedVersion;
 	bool                            maliContentError;
+	uint32_t                        fbReading;      /* >0 while MiniIOMobileFramebuffer::drawLayer reads pixels */
+	uint32_t                        maliSkippedWhileReading; /* count of Mali tags skipped while fbReading>0 */
 	uint32_t                        purgeable;
 	bool                            traced;         /* made by a program of boot-arg surftrace_of: its ports are said too */
 
@@ -189,6 +206,9 @@ void            MiniIOSurfaceClearKept(void);
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
 /* ... the Mali's part of that: its last job into the surface done (mtk/mt6768/drivers/gpu/hakios.mali.cpp; yes when none) */
 bool            hakios_mali_surface_drawn(MiniIOSurface * surface, uint64_t milliseconds);
+void            hakios_mali_surface_snapshot_fences(MiniIOSurface * surface, struct minisurf_mali_snap * snap);
+void            hakios_mali_surface_drop_snapshot(struct minisurf_mali_snap * snap);
+bool            hakios_mali_surface_wait_snapshot(MiniIOSurface * surface, struct minisurf_mali_snap * snap, uint64_t milliseconds);
 void            hakios_mali_surface_release_fences(MiniIOSurface * surface);
 /* Match a prepared host descriptor to a unique native (non-wrapped, offset-0, full-alloc) MiniIOSurface. */
 MiniIOSurface * MiniIOSurfaceCopyUniqueNativeForPreparedMemory(IOMemoryDescriptor * mem, uint64_t len,

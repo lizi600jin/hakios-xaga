@@ -67,6 +67,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #endif
 
@@ -543,3 +544,50 @@ hakios_mt6895_bt_start(void)
 	       XAGA_BTIF_TX_FIFO_THRE, XAGA_BTIF_RX_FIFO_THRE);
 	return 0;
 }
+
+#if !defined(HAKIOS_HOST_TEST)
+static int
+bt_bridge_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	static vm_offset_t spm_va;
+	uint32_t bt_arg = 0;
+	(void)PE_parse_boot_argn(BT_ARG, &bt_arg, sizeof(bt_arg));
+
+	if (!spm_va) {
+		spm_va = ml_io_map(0x1c001000ULL, 0x1000u);
+	}
+	uint32_t spm_conn = spm_va ? *(const volatile uint32_t *)(spm_va + 0x0e04u) : 0u;
+
+	uint32_t ier = 0, fakelcr = 0, lsr = 0, sleep_en = 0, dma_en = 0, tri = 0, hsk = 0;
+	bool live_ro = gBt.mapped && gBt.btif != 0;
+	if (live_ro) {
+		/* Strictly side-effect-free BTIF registers only (never touches RBR/IIR or writes). */
+		ier      = bt_mmio_rd32((void *)gBt.btif, XAGA_BTIF_IER);
+		fakelcr  = bt_mmio_rd32((void *)gBt.btif, XAGA_BTIF_FAKELCR);
+		lsr      = bt_mmio_rd32((void *)gBt.btif, XAGA_BTIF_LSR);
+		sleep_en = bt_mmio_rd32((void *)gBt.btif, XAGA_BTIF_SLEEP_EN);
+		dma_en   = bt_mmio_rd32((void *)gBt.btif, XAGA_BTIF_DMA_EN);
+		tri      = bt_mmio_rd32((void *)gBt.btif, XAGA_BTIF_TRI_LVL);
+		hsk      = bt_mmio_rd32((void *)gBt.btif, XAGA_BTIF_HANDSHAKE);
+	}
+
+	char buf[384];
+	snprintf(buf, sizeof(buf),
+	    "bt_bridge: bt_arg=%u mapped=%d bdaddr=%d spm_conn=0x%x "
+	    "btif_ro(base=0x1100c000 ok=%d ier=0x%x fakelcr=0x%x lsr=0x%x[dr=%u,thre=%u,temt=%u] "
+	    "sleep=0x%x dma=0x%x tri=0x%x hsk=0x%x) ro=1",
+	    bt_arg, (int)gBt.mapped, (int)gBt.bdaddr_valid, spm_conn,
+	    (int)live_ro, ier, fakelcr, lsr,
+	    (unsigned)(lsr & XAGA_BTIF_LSR_DR),
+	    (unsigned)((lsr & XAGA_BTIF_LSR_THRE) != 0u),
+	    (unsigned)((lsr & XAGA_BTIF_LSR_TEMT) != 0u),
+	    sleep_en, dma_en, tri, hsk);
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, bt_bridge, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, bt_bridge_sysctl, "A",
+    "MT6895 BTIF / CONNSYS BT bridge read-only status probe");
+#endif

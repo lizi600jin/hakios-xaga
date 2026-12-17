@@ -477,7 +477,14 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	 * there is no wide gamut on this panel anyway. The surface is made as ordinary BGRA of
 	 * the same geometry, and says so: whoever uses it reads the format back from the surface.
 	 */
-	if (format == 'w30r' || format == 'l10r' || format == 'w30R') {
+	/* Allow 10-bit wide-gamut surfaces when Metal wide-gamut is opted in via boot-arg */
+	static int wide_gamut_checked = 0, wide_gamut_on = 0;
+	if (!wide_gamut_checked) {
+		uint32_t wg = 0;
+		wide_gamut_on = PE_parse_boot_argn("hakios_wide_gamut", &wg, sizeof(wg)) && wg != 0;
+		wide_gamut_checked = 1;
+	}
+	if (!wide_gamut_on && (format == 'w30r' || format == 'l10r' || format == 'w30R')) {
 		format = 'BGRA';
 	}
 	/*

@@ -75,7 +75,7 @@
 | :--- | :--- |
 | **硬件视频解码（VCP/VDEC → VideoToolbox）** | 🟡 **1080p H.264 & 720p HDR10 硬解 + Metal 呈现已实机 PASS，应用层接入推进中**：`boot-1320` 已在真机验收 1080p H.264（`M2CS` 4/4 bit-exact）与 720p HEVC Main10 HDR10（`MTST→P010→P3+EDR`）硬件解码及 Mali-G610 Metal 呈现；下一步推进 `VideoToolbox` / 第三方播放器默认硬解挂载与更高规格（1080p/4K HEVC）验证。 |
 | **系统级 Metal 渐进放行** | 🚧 **分阶段推进中**：当前采用 `metal=1` 白名单模式（第三方 App 走 Metal/PanVK，`backboardd` 走 Panfrost GLES）；正在收口跨进程 host IOSurface fence 与 `boSync` 一致性，随后按 `Preferences → 单个 UIKit App → SpringBoard → backboardd` 放行。 |
-| **内置双扬声器输出** | 🟡 **蓝牙 A2DP 已出声**：硬件侧 AFE I2S3 → 双 TFA9873 功放已实测发声，但 iOS 用户态 `Audio/Plug-Ins/HAL` 镜像绑定仍在完善（见 [`docs/AUDIO.md`](docs/AUDIO.md)）。 |
+| **内置双扬声器输出** | ✅ **双扬声器 PCM 已正常出声**：AFE I2S3 → 双 TFA9873 功放与音频路由/限幅驱动已接通，PiliPlus 视频声音与 USB 充电提示音效实机验证正常（见 [`docs/AUDIO.md`](docs/AUDIO.md)）。 |
 | **快充协议控制** | 🟡 **遥测已通，控制待补**：当前按 MT6375 默认 5 V / 500 mA 充电；TCPC PD 协商、SC8561 电荷泵与 MIPPS 67 W 协议控制尚在规划中（见 [`docs/CHARGE.md`](docs/CHARGE.md)）。 |
 | **蜂窝基带与相机** | 🚧 **ISP 探针首通，采集与基带未实现**：`boot-1317b` 已完成 Wave 17 `camera_isp` 核内探针实机验证；尚无完整相机成像流，无蜂窝通话/移动数据。 |
 
@@ -96,7 +96,7 @@
 | **蓝牙与 A2DP 音频** | MT6637 BTIF + Skywalk HCI 桥接（A2DP 耳机出声与音量调节） | ✅ | [`hakios.mt6895_bt.c`](tree/mtk/mt6895/drivers/net/hakios.mt6895_bt.c) · [`hakios_mt6895_bt_wmt.h`](tree/mtk/mt6895/drivers/net/hakios_mt6895_bt_wmt.h) |
 | **USB Gadget & 维护守护** | MTU3 USB CDC-ECM（`en0`）+ `hakid`（TCP `:2222`） | ✅ | [`hakios.mt6895_usb.c`](tree/mtk/mt6895/drivers/usb/hakios.mt6895_usb.c) · [`hakid.c`](tree/userland/src/hakid.c) · [`net_test.m`](tree/userland/src/net_test.m) |
 | **电池与电源管理** | NFG1000B 电量计（I²C-7）+ MT6375（I²C-5）+ `AppleSmartBattery` | 🟡 | [`hakios.power.c`](tree/mtk/mt6895/drivers/net/hakios.power.c) · [`hakios.battery.cpp`](tree/mtk/mt6895/drivers/net/hakios.battery.cpp) · [`hakios.mt6895_chg_arbiter.c`](tree/mtk/mt6895/drivers/net/hakios.mt6895_chg_arbiter.c) · [`hakios.mt6895_i2c.c`](tree/mtk/mt6895/drivers/i2c/hakios.mt6895_i2c.c) |
-| **耳机插拔 / 扬声器音频** | MT6368 ACCDET + AFE I2S3 / 双 TFA9873（HAL 绑定待补） | 🚧 | [`hakios.mt6895_headset.c`](tree/mtk/mt6895/drivers/audio/hakios.mt6895_headset.c) · [`test-headset.py`](tree/mtk/tools/test-headset.py) |
+| **耳机插拔 / 扬声器音频** | MT6368 ACCDET + AFE I2S3 / 双 TFA9873（PCM 播放、视频声音、USB 提示音实机正常） | ✅ | [`hakios.mt6895_headset.c`](tree/mtk/mt6895/drivers/audio/hakios.mt6895_headset.c) · [`test-headset.py`](tree/mtk/tools/test-headset.py) |
 | **视频硬解（VCP/VDEC + Metal）** | **1080p H.264 (`M2CS`) + 720p HEVC Main10 HDR10 (`MTST→P3+EDR`) 实机 PASS**（VideoToolbox 接入中） | 🟡 | [`hakios.mt6895_vcp_core.c`](tree/mtk/mt6895/drivers/vdec/hakios.mt6895_vcp_core.c) · [`hakios.mt6895_vcp.c`](tree/mtk/mt6895/drivers/vdec/hakios.mt6895_vcp.c) · [`hakios_video_metal.m`](tree/userland/src/hakios_video_metal.m) · [`metal_nv12.m`](tree/tools/tests/metal_nv12.m) |
 | **基带 / 相机** | DPMAIF 基带（未实现）/ `camera_isp` 探针实机 PASS（成像流待开发） | 🚧 | [`hakios.mt6895_cell.c`](tree/mtk/mt6895/drivers/net/hakios.mt6895_cell.c) · [`hakios.mt6895_camera_isp.c`](tree/mtk/mt6895/drivers/core/hakios.mt6895_camera_isp.c) |
 

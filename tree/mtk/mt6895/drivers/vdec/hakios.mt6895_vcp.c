@@ -1351,7 +1351,7 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	if (strncmp(cmd, "read-fb", 7) == 0 && cmd[7] >= '0' && cmd[7] <= '9' && cmd[8] == '\0') {
 		unsigned f = (unsigned)(cmd[7] - '0');
 		uint32_t stride_b = (gVcpCtx.fb_pages_per_buf ? gVcpCtx.fb_pages_per_buf : 2u) * VCP_PAGE_4K;
-		uint32_t vis_b = gVcpCtx.fb_probe_bytes ? gVcpCtx.fb_probe_bytes : 6144u;
+		uint32_t vis_b = gVcpCtx.fb_probe_bytes ? gVcpCtx.fb_probe_bytes : stride_b;
 		if (!gVcpCtx.fb_sampled || !gVcpCtx.fb_probe || !gVcpCtx.p2a.idr.retired ||
 		    gVcpCtx.dma_pending || gVcpCtx.engine_held || !gVcpCtx.fb_changed[f] || vis_b > stride_b) {
 			lck_mtx_unlock(&gVcpLock);

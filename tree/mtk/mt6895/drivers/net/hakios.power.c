@@ -62,6 +62,8 @@ static int power_probe;
 static struct power_sample gauge = { .error = ENODATA };
 static struct power_sample charger = { .error = ENODATA };
 static struct power_sample decision = { .error = ENODATA };
+static struct hakios_power_sample latest_power_sample;
+static bool latest_power_valid;
 static struct chg_arb arbiter;
 static bool arbiter_enabled;
 /*
@@ -471,8 +473,27 @@ hakios_power_read_sample(struct hakios_power_sample *sample)
 	gauge = gauge_sample;
 	charger = charger_sample;
 	decision = arb_sample;
+	latest_power_sample = *sample;
+	latest_power_valid = true;
 	lck_mtx_unlock(&power_lock);
 	return gauge_sample.error;
+}
+
+bool
+hakios_power_get_last_sample(struct hakios_power_sample *out)
+{
+	bool valid;
+
+	if (out == NULL) {
+		return false;
+	}
+	lck_mtx_lock(&power_lock);
+	valid = latest_power_valid;
+	if (valid) {
+		*out = latest_power_sample;
+	}
+	lck_mtx_unlock(&power_lock);
+	return valid;
 }
 
 static int
