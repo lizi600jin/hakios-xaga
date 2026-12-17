@@ -2551,18 +2551,23 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		bool big_bs = (do_1080 || do_hevc720_10b || do_720);
 		uint32_t bs_p = big_bs ? VCP_IDR_MAX_BS_PAGES : 1u;
 		uint32_t fbp = do_1080 ? 800u : (do_hevc720_10b ? 720u : (do_720 ? 360u : (do_hevc320 ? 36u : (do_320 ? 24u : 2u))));
-		uint32_t need_idr_p = bs_p + VCP_IDR_FB_COUNT * fbp;
 		uint32_t need_d8_p = (do_1080 || do_hevc720_10b || do_720 || do_hevc320) ? VCP_D8_WORK_PAGES : 4096u;
 		vcp_log_gicd_ro_snapshot();
 		int rc = vcp_p1a_query_hyp_only(&gVcpCtx);
 		if (rc == VCP_ERR_HYP_UNSUPPORTED && gVcpCtx.last_hyp_r0 == 1ull) {
 			rc = vcp_acquire_buffers_locked();
+			/* Cold-fixture scratch buffers are retained across stop/restart
+			 * (vcp_release_buffers_locked keeps the pool while dirty), and
+			 * vcp_alloc_pages_locked() reuses an existing KVA without
+			 * resizing.  Allocate the full maximum once so a smaller first
+			 * fixture (320p: 97 IDR pages) can never be reused by a larger
+			 * later fixture (720p: 3616 IDR pages) and overflow the buffer. */
 			if (rc == VCP_OK)
-				rc = vcp_alloc_pages_locked(&gD8WorkKva, gD8WorkPagePas, need_d8_p);
+				rc = vcp_alloc_pages_locked(&gD8WorkKva, gD8WorkPagePas, VCP_D8_WORK_PAGES);
 			if (rc == VCP_OK && do_ube)
 				rc = vcp_alloc_pages_locked(&gUbeKva, gUbePas, VCP_D1_UBE_PAGES);
 			if (rc == VCP_OK && do_idr) {
-				rc = vcp_alloc_pages_locked(&gIdrKva, gIdrPas, need_idr_p);
+				rc = vcp_alloc_pages_locked(&gIdrKva, gIdrPas, VCP_IDR_MAX_PAGES);
 				if (rc == VCP_OK) {
 					uint8_t *dst = (uint8_t *)gIdrKva;
 					memset(dst, 0, (size_t)bs_p * VCP_PAGE_4K);

@@ -1,0 +1,114 @@
+#import "hakios_vt_bridge_vt.h"
+#import "hakios_vt_vcpdev.h"
+
+#import <CoreFoundation/CoreFoundation.h>
+#import <Foundation/Foundation.h>
+#import <IOSurface/IOSurfaceRef.h>
+#import <stdlib.h>
+
+struct hk_vt_vt_session {
+    hk_vt_vcpdev_t      dev;
+    hk_vt_session_t     core;
+    hk_vt_vt_callback_t cb;
+    void               *refcon;
+    IOSurfaceRef        surf[HK_VT_MAX_SURFACES];
+    uint32_t            n_surf;
+    bool                valid;
+};
+
+static IOSurfaceRef make_surface(const hk_vt_plan_t *p) {
+    NSDictionary *props = @{
+        (NSString *)kIOSurfaceWidth:          @(p->pitch),
+        (NSString *)kIOSurfaceHeight:         @(p->rows),
+        (NSString *)kIOSurfaceBytesPerRow:    @(p->pitch),
+        (NSString *)kIOSurfaceAllocSize:      @(p->raw_bytes),
+        (NSString *)kIOSurfacePixelFormat:    @(p->pixfmt),
+    };
+    IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (s) return s;
+    /* Some raw decoder layouts do not fit a planar IOSurface description. */
+    NSDictionary *raw = @{
+        (NSString *)kIOSurfaceWidth:          @(p->raw_bytes),
+        (NSString *)kIOSurfaceHeight:         @1,
+        (NSString *)kIOSurfaceBytesPerRow:    @(p->raw_bytes),
+        (NSString *)kIOSurfaceAllocSize:      @(p->raw_bytes),
+    };
+    return IOSurfaceCreate((__bridge CFDictionaryRef)raw);
+}
+
+static void vt_adapter_cb(void *refcon, int32_t status, uint32_t info_flags,
+                          hk_vt_surface_t *surface, uint32_t sid, uint64_t pts) {
+    hk_vt_vt_session_t *v = (hk_vt_vt_session_t *)refcon;
+    IOSurfaceRef ios = NULL;
+    if (status == HK_VT_OK && surface && sid < v->n_surf) ios = v->surf[sid];
+    v->cb(v->refcon, status, info_flags, ios, pts);
+}
+
+int32_t hk_vt_vt_create(hk_vt_vt_session_t **out, const hk_vt_format_t *fmt,
+                        hk_vt_vt_callback_t cb, void *refcon) {
+    if (!out || !fmt || !cb) return HK_VT_ERR_PARAM;
+    *out = NULL;
+    hk_vt_vt_session_t *v = (hk_vt_vt_session_t *)calloc(1, sizeof(*v));
+    if (!v) return HK_VT_ERR_NO_SURFACE;
+    if (hk_vt_vcpdev_init(&v->dev, "/dev/hakios-vcp") != 0) { free(v); return HK_VT_ERR_MALFUNCTION; }
+    hk_vt_ops_t ops = { &v->dev, hk_vt_vcpdev_command, hk_vt_vcpdev_read_bin, NULL };
+    int32_t rc = hk_vt_session_create(&v->core, fmt, &ops, vt_adapter_cb, v);
+    if (rc) { hk_vt_vcpdev_close(&v->dev); free(v); return rc; }
+    v->cb = cb; v->refcon = refcon;
+    for (uint32_t i = 0; i < HK_VT_MAX_SURFACES; i++) {
+        IOSurfaceRef s = make_surface(&v->core.plan);
+        if (!s) break;
+        if (IOSurfaceGetAllocSize(s) < (size_t)v->core.plan.raw_bytes ||
+            !IOSurfaceGetBaseAddress(s)) {
+            CFRelease(s);
+            break;
+        }
+        uint32_t id = 0;
+        if (hk_vt_session_attach_surface(&v->core, (uint8_t *)IOSurfaceGetBaseAddress(s),
+                                         IOSurfaceGetAllocSize(s), &id) != HK_VT_OK) {
+            CFRelease(s);
+            break;
+        }
+        v->surf[v->n_surf++] = s;
+    }
+    if (v->n_surf == 0u) {
+        hk_vt_session_invalidate(&v->core);
+        hk_vt_vcpdev_close(&v->dev);
+        free(v);
+        return HK_VT_ERR_NO_SURFACE;
+    }
+    v->valid = true;
+    *out = v;
+    return HK_VT_OK;
+}
+
+int32_t hk_vt_vt_decode_fixture(hk_vt_vt_session_t *v, uint32_t n_frames, const uint64_t *pts) {
+    if (!v || !v->valid) return HK_VT_ERR_INVALID_SESSION;
+    return hk_vt_decode_fixture(&v->core, n_frames, pts);
+}
+
+int32_t hk_vt_vt_finish(hk_vt_vt_session_t *v) {
+    if (!v || !v->valid) return HK_VT_ERR_INVALID_SESSION;
+    return hk_vt_finish_delayed(&v->core);
+}
+
+void hk_vt_vt_invalidate(hk_vt_vt_session_t *v) {
+    if (!v) return;
+    if (v->valid) hk_vt_session_invalidate(&v->core);
+    for (uint32_t i = 0; i < v->n_surf; i++) {
+        if (v->surf[i]) CFRelease(v->surf[i]);
+        v->surf[i] = NULL;
+    }
+    v->n_surf = 0u;
+    hk_vt_vcpdev_close(&v->dev);
+    v->valid = false;
+    free(v);
+}
+
+uint32_t hk_vt_vt_surface_bytes(const hk_vt_vt_session_t *v) {
+    return (v && v->valid) ? v->core.plan.raw_bytes : 0u;
+}
+
+const hk_vt_plan_t *hk_vt_vt_plan(const hk_vt_vt_session_t *v) {
+    return (v && v->valid) ? &v->core.plan : NULL;
+}
