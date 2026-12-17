@@ -226,11 +226,11 @@ cp ${RC:-rc.launchd} root/etc/rc
 # build.  They compile here so that a clean tree produces them, which it did not before --
 # each was built by hand and copied in, and a rebuild lost them.
 for objtool in appreg:appreg.m installapp:installapp.m installipa:installipa.m \
-        miprobe:miprobe.m runas:runas.m; do
+        miprobe:miprobe.m runas:runas.m edr_probe:edr_probe.m; do
     name=${objtool%%:*}
     source=${objtool#*:}
     if [ -f src/$source ]; then
-        $DYN -x objective-c -framework Foundation -lobjc -o obj/$name src/$source 2>/dev/null || true
+        $DYN -x objective-c -framework Foundation -framework IOKit -lobjc -o obj/$name src/$source 2>/dev/null || true
     fi
 done
 # the tools written while bringing the phone up: they live beside the daemon so that a
@@ -239,7 +239,7 @@ done
 # hakid first: the daemon is the way into the phone at all, and it was in obj/ (built 25 November)
 # but never copied here, so an image made from this tree came up with no port to talk to. killx
 # and the two driver probes are the same kind of tool -- each was pushed by hand for one run.
-for tool in hakid killx chownx appreg installapp installipa miprobe runas; do
+for tool in hakid killx chownx appreg installapp installipa miprobe runas edr_probe; do
     [ -f obj/$tool ] && cp obj/$tool root/bin/
 done
 cp com.hakios.varstore.plist root/LaunchDaemons/
