@@ -67,6 +67,7 @@ extern void hakios_mt6895_cpufreq_quiesce(void);
 extern void hakios_mt6895_ufs_capacity_quiesce(void);
 extern void hakios_mt6895_ufs_varread_quiesce(void);
 extern void hakios_mt6895_ufs_twoblock_stop(void);
+extern void hakios_mt6895_usb_quiesce(void);
 extern void hakios_mt6895_ufs_twoblock_quiesce(void);
 extern void hakios_ufs_quiesce(void);
 __attribute__((weak)) bool hakios_vcp_quiesce(void) { return true; }
@@ -407,6 +408,7 @@ loader_return(void)
 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
 	hakios_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
 	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
+	hakios_mt6895_usb_quiesce();   /* detach USB cleanly before the next loader/kernel */
 	hakios_camera_quiesce();       /* the camera powered down, if it was powered up */
 	hakios_mic_quiesce();          /* (what the microphones' path did, said again: it happens in the log's middle) */
 	/*

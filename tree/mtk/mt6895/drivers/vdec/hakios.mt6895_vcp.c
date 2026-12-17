@@ -1307,6 +1307,7 @@ extern int sync_internal(void);
 extern void hakios_mt6895_ufs_twoblock_stop(void);
 extern void hakios_mt6895_headset_stop(void);
 extern void hakios_mali610_stop(void);
+extern void hakios_mt6895_usb_quiesce(void);
 
 static int
 xaga_reboot_bootloader(void)
@@ -1323,6 +1324,7 @@ xaga_reboot_bootloader(void)
 	hakios_mt6895_headset_stop();
 	hakios_mali610_stop();
 	hakios_mt6895_ufs_twoblock_stop();
+	hakios_mt6895_usb_quiesce();
 	old = rgu[0x24u / 4u];
 	if (old == 0xffffffffu) goto failed;
 	rgu[0x24u / 4u] = (old & ~0xfu) | 3u;

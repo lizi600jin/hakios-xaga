@@ -717,3 +717,10 @@ CoreAnimation: Failed to initialize Metal or OpenGLES contexts!
 
 ---
 
+
+### USB 稳定性：断开/复位全清理与重启前 quiesce（boot-1383）
+
+- `hakios.mt6895_usb.c` 新增 `usb_full_reset_state()`：RESET/DISCONN 时完整拆除 ECMP/EP2/EP1、清地址/配置/alt/过滤与队列、复位 EP0/FIFO 并重配 EP0；断开期间每 500 ms 脉冲 `SOFT_CONN` 触发主机关联。
+- 新增 `hakios_mt6895_usb_quiesce()`：清 `DC_SESSION`、`SOFT_CONN|SUSPENDM_ENABLE` 与中断使能，软断开约 25 ms；接入 `vcpctl reboot-bootloader`、`loader_return()`，并在 `hakios.stubs.c` 补空桩。
+- boot-1383 日志显示 HakiOS gadget 正常枚举到 speed=3、addr=5，完成设备/配置/字符串描述符（setup 1..10）；未见 `SET_CONFIGURATION`，因为 VMware 主机端仅枚举用于设备菜单、未自动交给虚拟机。VID/PID 保持 `18d1:d00d`。
+- 未闭环：`vcpctl reboot-bootloader` 后 VM 仍看不到 fastboot USB；物理热插拔尚未人工复测。可靠回收路径为 HAKID `RETURN` → Android → `adb reboot bootloader`。测试后已恢复原厂 `boot_a` 并校验 SHA-256。
