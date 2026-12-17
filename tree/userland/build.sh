@@ -169,6 +169,13 @@ fi
 # --- the small image ------------------------------------------------------------------------------
 rm -rf root
 mkdir -p root/sbin root/bin root/etc root/share root/LaunchDaemons
+# Bluetooth: BlueTool needs SystemVersion.plist ReleaseType=Vendor to accept the
+# HakiOS no-op boot/init scripts instead of looking for Broadcom firmware (the
+# kernel redirects BlueTool/bluetoothd lookups of /etc/bluetool and
+# SystemVersion.plist here, see bsd/vfs/vfs_lookup.c).
+mkdir -p root/etc/bluetool
+cp bluetooth/bt-sysver.plist root/etc/bt-sysver.plist
+cp bluetooth/boot.script bluetooth/init.script bluetooth/deepsleep.script root/etc/bluetool/
 # /dev and /private/var are not optional: devfs_kernel_mount("/dev") does an namei() on that path
 # before it mounts anything, so without the directory it fails with ENOENT and /dev/console never
 # appears -- init then cannot open its console and the boot dies right after load_init_program.

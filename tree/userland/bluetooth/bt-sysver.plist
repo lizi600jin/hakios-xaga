@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>BuildID</key>
+	<string>FFEC7764-F0B1-11ED-B719-7ADF6D06363D</string>
+	<key>ProductBuildVersion</key>
+	<string>20F66</string>
+	<key>ProductCopyright</key>
+	<string>1983-2023 Apple Inc.</string>
+	<key>ProductName</key>
+	<string>iPhone OS</string>
+	<key>ProductVersion</key>
+	<string>16.5</string>
+	<key>ReleaseType</key>
+	<string>Vendor</string>
+	<key>SystemImageID</key>
+	<string>6B192A83-67BB-4A64-844A-C38510C88973</string>
+</dict>
+</plist>
