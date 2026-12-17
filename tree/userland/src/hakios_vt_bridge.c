@@ -1,11 +1,12 @@
 #include "hakios_vt_bridge.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 /* ---------------------------------------------------------------- whitelist */
 
 static const char *const k_allowed[] = {
-    "status", "ro", "stop",
+    "status", "ro", "stop", "stream-cap",
     "p2b-lat-320-cold", "p2b-lat-720-cold", "p2b-lat-1080-cold",
     "p2b-lat-hevc-320-cold", "p2b-lat-hevc-720-10b-cold",
 };
@@ -26,7 +27,17 @@ static int32_t vt_cmd(hk_vt_session_t *s, const char *cmd) {
     s->last_reply[0] = '\0';
     int rc = s->ops.command(s->ops.ctx, cmd, s->last_reply, sizeof(s->last_reply));
     s->last_reply[sizeof(s->last_reply) - 1u] = '\0';
-    return rc == 0 ? HK_VT_OK : HK_VT_ERR_MALFUNCTION;
+    if (rc != 0) return HK_VT_ERR_MALFUNCTION;
+    /* The VCP char device returns 0 from write() even when its internal
+     * state machine failed; the authoritative status is "err=<n>" in the
+     * readback.  Never treat err=-6 (dirty one-shot cold session) as OK. */
+    const char *ep = strstr(s->last_reply, "err=");
+    if (ep != NULL) {
+        char *endp = NULL;
+        long erv = strtol(ep + 4, &endp, 10);
+        if (endp != ep + 4 && erv != 0) return HK_VT_ERR_KERNEL_REPLY;
+    }
+    return HK_VT_OK;
 }
 
 /* ---------------------------------------------------------------- planning */
@@ -93,9 +104,17 @@ int32_t hk_vt_session_create(hk_vt_session_t *s, const hk_vt_format_t *f, const 
     if (!f || !ops || !cb || !ops->command || !ops->read_bin) return HK_VT_ERR_PARAM;
     int32_t rc = hk_vt_plan_for_format(f, &s->plan, &s->budget);
     if (rc) return rc;
-    if (s->plan.fixture_cmd) s->mode = HK_VT_MODE_FIXTURE;
-    else if (ops->submit_au) s->mode = HK_VT_MODE_STREAM;
-    else return HK_VT_ERR_NO_STREAM_PATH;
+    if (s->plan.fixture_cmd) {
+        s->mode = HK_VT_MODE_FIXTURE;
+    } else if (ops->submit_au && ops->stream_cap && ops->stream_cap(ops->ctx) > 0) {
+        /* Fail closed: a callback pointer alone is not proof that the live
+         * kernel has the STREAM seam.  Capability must be explicitly probed
+         * (e.g. vcp stream-cap returns stream=1) or creation stays blocked. */
+        s->mode = HK_VT_MODE_STREAM;
+        s->stream_available = true;
+    } else {
+        return HK_VT_ERR_NO_STREAM_PATH;
+    }
     s->fmt = *f; s->ops = *ops; s->cb = cb; s->refcon = refcon;
     s->valid = true;
     return HK_VT_OK;
@@ -138,10 +157,19 @@ static void vt_error(hk_vt_session_t *s, int32_t st, uint64_t pts) {
 
 int32_t hk_vt_decode_fixture(hk_vt_session_t *s, uint32_t n_frames, const uint64_t *pts) {
     if (!s || !s->valid) return HK_VT_ERR_INVALID_SESSION;
-    if (s->mode != HK_VT_MODE_FIXTURE || !pts || n_frames == 0u || n_frames > HK_VT_MAX_SURFACES)
+    if (!pts || n_frames == 0u || n_frames > HK_VT_MAX_SURFACES)
         return HK_VT_ERR_PARAM;
+    if (s->mode != HK_VT_MODE_FIXTURE) return HK_VT_ERR_NO_STREAM_PATH;
+    /* boot-1370 proved a second cold fixture in the same boot returns
+     * err=-6 and leaves the sentinel-filled 0xa0 frame buffers untouched.
+     * Fail closed before issuing the command; never surface stale bytes. */
+    if (s->fixture_started) {
+        vt_error(s, HK_VT_ERR_SESSION_DIRTY, pts[0]);
+        return HK_VT_ERR_SESSION_DIRTY;
+    }
     int32_t rc = vt_cmd(s, s->plan.fixture_cmd);
     if (rc) { vt_error(s, rc, pts[0]); return rc; }
+    s->fixture_started = true;
     for (uint32_t f = 0; f < n_frames; f++) {
         uint32_t id;
         if (vt_free_surface(s, &id)) { vt_error(s, HK_VT_ERR_NO_SURFACE, pts[f]); return HK_VT_ERR_NO_SURFACE; }
@@ -164,7 +192,10 @@ int32_t hk_vt_decode_au(hk_vt_session_t *s, const uint8_t *au, size_t len, uint6
     if (!s || !s->valid) return HK_VT_ERR_INVALID_SESSION;
     if (!au || len == 0u) return HK_VT_ERR_PARAM;
     if (len > (size_t)HK_VCP_BS_BYTES) { vt_error(s, HK_VT_ERR_BAD_DATA, pts); return HK_VT_ERR_BAD_DATA; }
-    if (s->mode != HK_VT_MODE_STREAM || !s->ops.submit_au) return HK_VT_ERR_NO_STREAM_PATH;
+    if (s->mode != HK_VT_MODE_STREAM || !s->stream_available || !s->ops.submit_au)
+        return HK_VT_ERR_NO_STREAM_PATH;
+    if (s->ops.stream_cap && s->ops.stream_cap(s->ops.ctx) <= 0)
+        return HK_VT_ERR_NO_STREAM_PATH;
     return s->ops.submit_au(s->ops.ctx, au, len, pts) == 0 ? HK_VT_OK : HK_VT_ERR_MALFUNCTION;
 }
 

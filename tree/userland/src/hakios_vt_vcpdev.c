@@ -88,6 +88,13 @@ long hk_vt_vcpdev_read_bin(void *ctx, const char *cmd, uint8_t *dst, size_t cap)
     return (long)used;
 }
 
+int hk_vt_vcpdev_stream_cap(void *ctx) {
+    char reply[128];
+    if (hk_vt_vcpdev_command(ctx, "stream-cap", reply, sizeof(reply)) != 0)
+        return 0;
+    return strstr(reply, "stream=1") != NULL ? 1 : 0;
+}
+
 void hk_vt_vcpdev_close(hk_vt_vcpdev_t *d) {
     if (!d) return;
     memset(d, 0, sizeof(*d));

@@ -49,6 +49,8 @@
 #define HK_VT_ERR_SHORT_FRAME      (-17001)   /* hakios: kernel returned partial FB */
 #define HK_VT_ERR_FORBIDDEN_CMD    (-17002)   /* hakios: command not whitelisted    */
 #define HK_VT_ERR_NO_STREAM_PATH   (-17003)   /* hakios: kernel lacks submit-AU     */
+#define HK_VT_ERR_SESSION_DIRTY    (-17004)   /* hakios: cold session already consumed */
+#define HK_VT_ERR_KERNEL_REPLY     (-17005)   /* hakios: kernel reply reported err != 0 */
 
 typedef enum { HK_VT_CODEC_H264 = 0, HK_VT_CODEC_HEVC = 1 } hk_vt_codec_t;
 typedef enum { HK_VT_MODE_FIXTURE = 0, HK_VT_MODE_STREAM = 1 } hk_vt_mode_t;
@@ -65,6 +67,7 @@ typedef struct {
     int  (*command)(void *ctx, const char *cmd, char *reply, size_t reply_cap);   /* 0 or -errno */
     long (*read_bin)(void *ctx, const char *cmd, uint8_t *dst, size_t cap);       /* bytes or -errno */
     int  (*submit_au)(void *ctx, const uint8_t *au, size_t len, uint64_t pts);    /* STREAM seam; NULL today */
+    int  (*stream_cap)(void *ctx);   /* >0 kernel advertises generic submit-AU; 0/<0 absent */
 } hk_vt_ops_t;
 
 typedef struct {
@@ -118,6 +121,8 @@ typedef struct {
     uint64_t          next_emit_pts;
     bool              have_emit_pts;
     char              last_reply[128];
+    bool              fixture_started;   /* cold fixture is one-shot per boot */
+    bool              stream_available;  /* kernel advertised + validated STREAM seam */
     uint32_t          frames_out, errors;
 } hk_vt_session_t;
 

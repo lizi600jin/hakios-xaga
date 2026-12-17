@@ -2360,6 +2360,18 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		lck_mtx_unlock(&gVcpLock);
 		return 0;
 	}
+	if (strcmp(cmd, "stream-cap") == 0) {
+		/* Read-only capability probe for the VideoToolbox STREAM seam.
+		 * Generic submit-AU is intentionally NOT advertised yet: the
+		 * firmware cold session is one-shot per cold boot and clean
+		 * same-boot reset remains unverified.  Callers must stay on the
+		 * 320p fixture path until stream=1 is backed by a real seam. */
+		snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
+		    "stream=0 seam=unimplemented reason=cold_session_one_shot err=0 hz_clamp=0 ro=1\n");
+		gVcpReplyCustom = true;
+		lck_mtx_unlock(&gVcpLock);
+		return 0;
+	}
 	if (strcmp(cmd, "status") == 0) {
 		vcp_format_status_locked();
 		lck_mtx_unlock(&gVcpLock);

@@ -20,6 +20,7 @@ typedef struct {
 int  hk_vt_vcpdev_init(hk_vt_vcpdev_t *d, const char *path);
 int  hk_vt_vcpdev_command(void *ctx, const char *cmd, char *reply, size_t reply_cap);
 long hk_vt_vcpdev_read_bin(void *ctx, const char *cmd, uint8_t *dst, size_t cap);
+int  hk_vt_vcpdev_stream_cap(void *ctx);   /* 1 only when kernel replies stream=1 */
 void hk_vt_vcpdev_close(hk_vt_vcpdev_t *d);
 
 #endif
