@@ -61,20 +61,23 @@ typedef enum {
     HK_VT_METAL_MTST_TO_P010      = 2,   /* HKEncodeMTSTToP010                         */
 } hk_vt_metal_path_t;
 
-/* Kernel transport. Real impl: hakios_vt_vcpdev.c (POSIX open/write/read on /dev/hakios-vcp). */
-typedef struct {
-    void *ctx;
-    int  (*command)(void *ctx, const char *cmd, char *reply, size_t reply_cap);   /* 0 or -errno */
-    long (*read_bin)(void *ctx, const char *cmd, uint8_t *dst, size_t cap);       /* bytes or -errno */
-    int  (*submit_au)(void *ctx, const uint8_t *au, size_t len, uint64_t pts);    /* STREAM seam; NULL today */
-    int  (*stream_cap)(void *ctx);   /* >0 kernel advertises generic submit-AU; 0/<0 absent */
-} hk_vt_ops_t;
-
 typedef struct {
     hk_vt_codec_t codec;
     uint32_t width, height, bitdepth;
     uint32_t max_au_bytes;
 } hk_vt_format_t;
+
+/* Kernel transport. Real impl: hakios_vt_vcpdev.c (POSIX open/write/read on /dev/hakios-vcp). */
+typedef struct {
+    void *ctx;
+    int  (*command)(void *ctx, const char *cmd, char *reply, size_t reply_cap);   /* 0 or -errno */
+    long (*read_bin)(void *ctx, const char *cmd, uint8_t *dst, size_t cap);       /* bytes or -errno */
+    int  (*submit_au)(void *ctx, const uint8_t *au, size_t len, uint64_t pts);    /* STREAM seam */
+    int  (*stream_cap)(void *ctx);   /* >0 kernel advertises generic submit-AU; 0/<0 absent */
+    int  (*stream_open)(void *ctx, const hk_vt_format_t *fmt);   /* open persistent codec session */
+    int  (*stream_close)(void *ctx);                             /* close persistent codec session */
+    long (*stream_read_frame)(void *ctx, uint8_t *dst, size_t cap); /* latest decoded raw FB or -errno */
+} hk_vt_ops_t;
 
 typedef struct {
     uint32_t pixfmt;            /* HK_VT_PIXFMT_*        */

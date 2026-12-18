@@ -18,6 +18,7 @@ typedef void (*hk_vt_vt_callback_t)(void *refcon, int32_t status, uint32_t info_
 int32_t hk_vt_vt_create(hk_vt_vt_session_t **out, const hk_vt_format_t *fmt,
                         hk_vt_vt_callback_t cb, void *refcon);
 int32_t hk_vt_vt_decode_fixture(hk_vt_vt_session_t *v, uint32_t n_frames, const uint64_t *pts);
+int32_t hk_vt_vt_decode_au(hk_vt_vt_session_t *v, const uint8_t *au, size_t len, uint64_t pts);
 int32_t hk_vt_vt_finish(hk_vt_vt_session_t *v);
 void    hk_vt_vt_invalidate(hk_vt_vt_session_t *v);
 uint32_t hk_vt_vt_surface_bytes(const hk_vt_vt_session_t *v);

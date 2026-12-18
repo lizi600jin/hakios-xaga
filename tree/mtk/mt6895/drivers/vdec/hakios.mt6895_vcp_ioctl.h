@@ -27,6 +27,7 @@
 #define VCPIOC_STREAM_OPEN              0xC0285601UL   /* 40 bytes */
 #define VCPIOC_STREAM_SUBMIT            0xC0385602UL   /* 56 bytes */
 #define VCPIOC_STREAM_CLOSE             0xC0205603UL   /* 32 bytes */
+#define VCPIOC_STREAM_READ_FRAME        0xC0385604UL   /* 56 bytes */
 
 struct hakios_vcp_stream_open {
     uint32_t abi_version;
@@ -67,6 +68,22 @@ struct hakios_vcp_stream_close {
     uint32_t was_open;     /* out: 1 if a persistent session was open */
 };
 
+struct hakios_vcp_stream_read_frame {
+    uint32_t abi_version;
+    uint32_t session_id;
+    uint32_t flags;        /* must be 0 */
+    uint32_t dst_len;      /* in: user buffer capacity */
+    uint64_t dst_ptr;      /* in: user virtual address for raw frame */
+    uint32_t bytes;        /* out: bytes copied */
+    uint32_t fb_index;     /* out: decoder FB slot 0..9 */
+    uint32_t fb_display;   /* out: display counter after last submit */
+    uint32_t fourcc;       /* out: decoder VSI fourcc */
+    uint32_t pic_w;        /* out: coded picture width */
+    uint32_t pic_h;        /* out: coded picture height */
+    uint32_t buf_w;        /* out: decoder buffer width */
+    uint32_t buf_h;        /* out: decoder buffer height */
+};
+
 #define HK_VCP_STREAM_OUT_DMA_PENDING   (1u << 0)
 #define HK_VCP_STREAM_OUT_ENGINE_HELD   (1u << 1)
 #define HK_VCP_STREAM_OUT_VDE0_ON       (1u << 2)
@@ -76,6 +93,7 @@ struct hakios_vcp_stream_close {
 _Static_assert(sizeof(struct hakios_vcp_stream_open) == 40u, "open ABI size mismatch");
 _Static_assert(sizeof(struct hakios_vcp_stream_submit) == 56u, "submit ABI size mismatch");
 _Static_assert(sizeof(struct hakios_vcp_stream_close) == 32u, "close ABI size mismatch");
+_Static_assert(sizeof(struct hakios_vcp_stream_read_frame) == 56u, "read_frame ABI size mismatch");
 #endif
 
 #endif /* HAKIOS_MT6895_VCP_IOCTL_H */

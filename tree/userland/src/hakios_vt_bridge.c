@@ -104,18 +104,27 @@ int32_t hk_vt_session_create(hk_vt_session_t *s, const hk_vt_format_t *f, const 
     if (!f || !ops || !cb || !ops->command || !ops->read_bin) return HK_VT_ERR_PARAM;
     int32_t rc = hk_vt_plan_for_format(f, &s->plan, &s->budget);
     if (rc) return rc;
+    s->fmt = *f; s->ops = *ops; s->cb = cb; s->refcon = refcon;
     if (s->plan.fixture_cmd) {
         s->mode = HK_VT_MODE_FIXTURE;
-    } else if (ops->submit_au && ops->stream_cap && ops->stream_cap(ops->ctx) > 0) {
+    } else if (ops->submit_au && ops->stream_cap && ops->stream_open &&
+               ops->stream_close && ops->stream_read_frame &&
+               ops->stream_cap(ops->ctx) > 0) {
         /* Fail closed: a callback pointer alone is not proof that the live
          * kernel has the STREAM seam.  Capability must be explicitly probed
-         * (e.g. vcp stream-cap returns stream=1) or creation stays blocked. */
+         * (e.g. vcp stream-cap returns stream=1) or creation stays blocked.
+         * Once advertised, open the persistent codec session immediately so
+         * decode_au always owns a live session. */
         s->mode = HK_VT_MODE_STREAM;
+        rc = ops->stream_open(ops->ctx, f);
+        if (rc != 0) {
+            s->mode = HK_VT_MODE_FIXTURE;
+            return HK_VT_ERR_MALFUNCTION;
+        }
         s->stream_available = true;
     } else {
         return HK_VT_ERR_NO_STREAM_PATH;
     }
-    s->fmt = *f; s->ops = *ops; s->cb = cb; s->refcon = refcon;
     s->valid = true;
     return HK_VT_OK;
 }
@@ -192,11 +201,38 @@ int32_t hk_vt_decode_au(hk_vt_session_t *s, const uint8_t *au, size_t len, uint6
     if (!s || !s->valid) return HK_VT_ERR_INVALID_SESSION;
     if (!au || len == 0u) return HK_VT_ERR_PARAM;
     if (len > (size_t)HK_VCP_BS_BYTES) { vt_error(s, HK_VT_ERR_BAD_DATA, pts); return HK_VT_ERR_BAD_DATA; }
-    if (s->mode != HK_VT_MODE_STREAM || !s->stream_available || !s->ops.submit_au)
+    if (s->mode != HK_VT_MODE_STREAM || !s->stream_available || !s->ops.submit_au ||
+        !s->ops.stream_read_frame)
         return HK_VT_ERR_NO_STREAM_PATH;
     if (s->ops.stream_cap && s->ops.stream_cap(s->ops.ctx) <= 0)
         return HK_VT_ERR_NO_STREAM_PATH;
-    return s->ops.submit_au(s->ops.ctx, au, len, pts) == 0 ? HK_VT_OK : HK_VT_ERR_MALFUNCTION;
+    uint32_t id;
+    if (vt_free_surface(s, &id)) {
+        vt_error(s, HK_VT_ERR_NO_SURFACE, pts);
+        return HK_VT_ERR_NO_SURFACE;
+    }
+    hk_vt_surface_t *x = &s->surf[id];
+    if (s->ops.submit_au(s->ops.ctx, au, len, pts) != 0) {
+        vt_error(s, HK_VT_ERR_MALFUNCTION, pts);
+        return HK_VT_ERR_MALFUNCTION;
+    }
+    long got = s->ops.stream_read_frame(s->ops.ctx, x->data, x->cap);
+    if (got < 0) {
+        vt_error(s, HK_VT_ERR_BAD_DATA, pts);
+        return HK_VT_ERR_BAD_DATA;
+    }
+    if ((size_t)got < s->plan.raw_bytes) {
+        vt_error(s, HK_VT_ERR_SHORT_FRAME, pts);
+        return HK_VT_ERR_SHORT_FRAME;
+    }
+    x->in_use = true;
+    x->holds = HK_VT_HOLD_DECODER;
+    x->pts = pts;
+    x->fb_index = s->frames_out + s->n_pending;
+    x->bytes = (uint32_t)got;
+    s->pending[s->n_pending++] = id;
+    while (s->n_pending >= HK_VT_MAX_REORDER) vt_emit_one(s);
+    return HK_VT_OK;
 }
 
 int32_t hk_vt_finish_delayed(hk_vt_session_t *s) {
@@ -227,7 +263,14 @@ int32_t hk_vt_surface_gpu_acquire(hk_vt_session_t *s, uint32_t id) {
 
 void hk_vt_session_invalidate(hk_vt_session_t *s) {
     if (!s) return;
-    if (s->valid && s->ops.command) (void)vt_cmd(s, "stop");
+    if (s->valid) {
+        if (s->mode == HK_VT_MODE_STREAM && s->stream_available && s->ops.stream_close) {
+            if (s->ops.stream_close(s->ops.ctx) != 0) s->errors++;
+        } else if (s->ops.command) {
+            (void)vt_cmd(s, "stop");
+        }
+    }
+    s->stream_available = false;
     s->valid = false;
     s->n_pending = 0u;
 }

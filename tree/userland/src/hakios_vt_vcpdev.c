@@ -148,6 +148,25 @@ int hk_vt_vcpdev_submit_au(void *ctx, const uint8_t *au, size_t len, uint64_t pt
     return hk_vt_vcpdev_stream_submit(ctx, au, len, pts);
 }
 
+long hk_vt_vcpdev_stream_read_frame(void *ctx, uint8_t *dst, size_t cap, uint32_t *fb_index) {
+    hk_vt_vcpdev_t *d = (hk_vt_vcpdev_t *)ctx;
+    if (!d || !d->opened || d->session_id == 0u) return -ENOTCONN;
+    if (!dst || cap == 0u) return -EINVAL;
+    if (cap > 0xffffffffu) return -EOVERFLOW;
+    struct hakios_vcp_stream_read_frame req;
+    memset(&req, 0, sizeof(req));
+    req.abi_version = HAKIOS_VCP_STREAM_ABI_VERSION;
+    req.session_id = d->session_id;
+    req.dst_len = (uint32_t)cap;
+    req.dst_ptr = (uint64_t)(uintptr_t)dst;
+    int rc = vcpdev_ioctl(d, VCPIOC_STREAM_READ_FRAME, &req);
+    if (fb_index) *fb_index = req.fb_index;
+    if (rc != 0) return (req.bytes > 0u && rc == -EOVERFLOW) ? -(long)req.bytes : rc;
+    if (req.bytes == 0u) return -EIO;
+    if (req.bytes > cap) return -EOVERFLOW;
+    return (long)req.bytes;
+}
+
 int hk_vt_vcpdev_stream_close(void *ctx) {
     hk_vt_vcpdev_t *d = (hk_vt_vcpdev_t *)ctx;
     if (!d || !d->opened) return -EINVAL;

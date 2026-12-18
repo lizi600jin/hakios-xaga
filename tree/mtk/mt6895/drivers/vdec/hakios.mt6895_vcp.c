@@ -2424,12 +2424,13 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	}
 	if (strcmp(cmd, "stream-cap") == 0) {
 		/* Read-only capability probe for the VideoToolbox STREAM seam.
-		 * Generic submit-AU is intentionally NOT advertised yet: the
-		 * firmware cold session is one-shot per cold boot and clean
-		 * same-boot reset remains unverified.  Callers must stay on the
-		 * 320p fixture path until stream=1 is backed by a real seam. */
+		 * boot-1385 verified the persistent session ioctl ABI
+		 * OPEN/SUBMIT/READ_FRAME/CLOSE with real 720p M21S output
+		 * (1,413,120 B, FB slot 3->4, display 4->5).  stream=1 is
+		 * now backed by that frame path; all other hardware safety
+		 * locks stay unchanged (hz_clamp=0, ro=1). */
 		snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
-		    "stream=0 seam=p2_persistent_open_close persist_open=%u codec_open=%u state=%s err=0 hz_clamp=0 ro=1\n",
+		    "stream=1 seam=p2_persistent_ioctl_frame persist_open=%u codec_open=%u state=%s err=0 hz_clamp=0 ro=1\n",
 		    gVcpCtx.persistent_open ? 1u : 0u, gVcpCtx.codec_session_open ? 1u : 0u,
 		    vcp_state_name(gVcpCtx.state));
 		gVcpReplyCustom = true;
@@ -3074,6 +3075,102 @@ vcp_stream_close_ioctl(struct hakios_vcp_stream_close *req)
 	return 0;
 }
 
+/* Copy the most recently decoded FB out of the persistent codec session.
+ * The FW display counter increments once per displayed frame; FB slots are
+ * recycled 0..9. The frame bytes are copied through a kernel bounce buffer so
+ * the VCP lock is never held across copyout. */
+static int
+vcp_stream_read_frame_ioctl(struct hakios_vcp_stream_read_frame *req)
+{
+	if (req->abi_version != HAKIOS_VCP_STREAM_ABI_VERSION || req->session_id != 1u ||
+	    req->flags != 0u || req->dst_ptr == 0u || req->dst_len == 0u)
+		return EINVAL;
+
+	uint32_t stride_b = 0u, vis_b = 0u;
+	lck_mtx_lock(&gVcpLock);
+	vcp_init_ops_locked();
+	if (!gVcpCtx.persistent_open || !gVcpCtx.codec_session_open) {
+		lck_mtx_unlock(&gVcpLock);
+		return ENOTCONN;
+	}
+	if (!gVcpCtx.fb_probe || gVcpCtx.fb_pages_per_buf == 0u ||
+	    gVcpCtx.dma_pending || gVcpCtx.engine_held) {
+		lck_mtx_unlock(&gVcpLock);
+		return EBUSY;
+	}
+	stride_b = gVcpCtx.fb_pages_per_buf * VCP_PAGE_4K;
+	vis_b = gVcpCtx.fb_probe_bytes ? gVcpCtx.fb_probe_bytes : stride_b;
+	if (vis_b == 0u || vis_b > stride_b) {
+		lck_mtx_unlock(&gVcpLock);
+		return EIO;
+	}
+	if (req->dst_len < vis_b) {
+		req->bytes = vis_b;
+		lck_mtx_unlock(&gVcpLock);
+		return EOVERFLOW;
+	}
+	lck_mtx_unlock(&gVcpLock);
+
+	uint8_t *kbuf = kalloc_data(vis_b, Z_WAITOK);
+	if (kbuf == NULL) return ENOMEM;
+
+	uint32_t idx = 0u, disp = 0u, fcc = 0u, pw = 0u, ph = 0u, bw = 0u, bh = 0u;
+	int err = 0;
+	lck_mtx_lock(&gVcpLock);
+	vcp_init_ops_locked();
+	if (!gVcpCtx.persistent_open || !gVcpCtx.codec_session_open) {
+		err = ENOTCONN;
+		goto out_unlock;
+	}
+	if (!gVcpCtx.fb_probe || gVcpCtx.fb_pages_per_buf == 0u ||
+	    gVcpCtx.dma_pending || gVcpCtx.engine_held) {
+		err = EBUSY;
+		goto out_unlock;
+	}
+	stride_b = gVcpCtx.fb_pages_per_buf * VCP_PAGE_4K;
+	vis_b = gVcpCtx.fb_probe_bytes ? gVcpCtx.fb_probe_bytes : stride_b;
+	if (vis_b == 0u || vis_b > stride_b || req->dst_len < vis_b) {
+		err = (req->dst_len < vis_b) ? EOVERFLOW : EIO;
+		req->bytes = vis_b;
+		goto out_unlock;
+	}
+	disp = gVcpCtx.p2a.idr.fb_display;
+	if (disp == 0u) {
+		err = EAGAIN;
+		goto out_unlock;
+	}
+	idx = (disp - 1u) % VCP_IDR_FB_COUNT;
+	if (idx >= VCP_IDR_FB_COUNT) {
+		err = EIO;
+		goto out_unlock;
+	}
+	const uint8_t *src = gVcpCtx.fb_probe + (size_t)stride_b * idx;
+	FlushPoC_DcacheRegion((vm_offset_t)src, vis_b);
+	memcpy(kbuf, src, vis_b);
+	fcc = gVcpCtx.p2a.vsi_fourcc;
+	pw = gVcpCtx.p2a.vsi_pic_w;
+	ph = gVcpCtx.p2a.vsi_pic_h;
+	bw = gVcpCtx.p2a.vsi_buf_w;
+	bh = gVcpCtx.p2a.vsi_buf_h;
+	req->bytes = vis_b;
+	req->fb_index = idx;
+	req->fb_display = disp;
+	req->fourcc = fcc;
+	req->pic_w = pw;
+	req->pic_h = ph;
+	req->buf_w = bw;
+	req->buf_h = bh;
+out_unlock:
+	lck_mtx_unlock(&gVcpLock);
+	if (err == 0)
+		err = copyout(kbuf, (user_addr_t)req->dst_ptr, vis_b);
+	kfree_data(kbuf, vis_b);
+	if (err == 0)
+		printf("vcp: ioctl stream-read-frame idx=%u disp=%u bytes=%u fourcc=%#x pic=%ux%u buf=%ux%u\n",
+		    idx, disp, vis_b, fcc, pw, ph, bw, bh);
+	return err;
+}
+
 static int
 vcp_cdev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data,
     __unused int fflag, __unused struct proc *p)
@@ -3097,6 +3194,13 @@ vcp_cdev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data,
 		struct hakios_vcp_stream_close req;
 		memcpy(&req, data, sizeof(req));
 		int rc = vcp_stream_close_ioctl(&req);
+		memcpy(data, &req, sizeof(req));
+		return rc;
+	}
+	case VCPIOC_STREAM_READ_FRAME: {
+		struct hakios_vcp_stream_read_frame req;
+		memcpy(&req, data, sizeof(req));
+		int rc = vcp_stream_read_frame_ioctl(&req);
 		memcpy(data, &req, sizeof(req));
 		return rc;
 	}

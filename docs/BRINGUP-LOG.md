@@ -732,3 +732,14 @@ CoreAnimation: Failed to initialize Metal or OpenGLES contexts!
 - 用户态 `hakios_vt_vcpdev.{h,c}` 增加 typed ioctl 封装，`hakios_vt_bridge_vt.m` 接入 `submit_au/stream_cap`。
 - 验证：主机 `test_hakios_vt_bridge` PASS；boot-1384 repro PASS；真机（boot-1384, root-1362）720p ioctl 探针：open rc=0 session=1 status=0；submit rc=0 result=0 len=6234 fb_disp=5 stage=38 out=0xc；close rc=0 deinit=0 stop=0；stream-cap 仍 stream=0。
 - 注意：使用 VCP 流会话后 `hakios_vcp_quiesce()` 按 R17 安全线阻止 `loader_return()` 跳回 Android，设备会停在 WFE；测试后需用 `vcpctl reboot-bootloader` 或人工进 fastboot 恢复/回刷原厂 boot_a。当前设备尚待人工恢复。
+
+
+### A3-P2：VCPIOC_STREAM_READ_FRAME 与 VT bridge 720p 真实帧路径（boot-1385/1386）
+
+- `hakios.mt6895_vcp_ioctl.h` 新增 `VCPIOC_STREAM_READ_FRAME=0xC0385604`（56 B），返回 `bytes/fb_index/fb_display/fourcc/pic_w/pic_h/buf_w/buf_h` 并 copyout 原始 FB；内核按 `(fb_display-1)%10` 选择最新 FB 槽，通过 `FlushPoC_DcacheRegion` + 内核 bounce buffer 后 copyout，避免持锁睡眠。
+- 用户态 `hk_vt_vcpdev_stream_read_frame`、`hk_vt_ops_t.stream_open/stream_close/stream_read_frame` 接入；`hk_vt_bridge.c` 在 STREAM 模式创建时调用 `stream_open`，`hk_vt_decode_au` 提交 AU 后立即读取原始帧、校验长度并入 PTS 重排队列，invalidate 调用 `stream_close` 而非文本 `stop`。`hakios_vt_bridge_vt.m` 暴露 `hk_vt_vt_decode_au`。
+- 主机单测 `test_hakios_vt_bridge` 新增 STREAM open/read-frame/短帧/open失败/缺失回调/能力撤回用例，PASS。
+- boot-1385 真机 ioctl 探针：720p open → 首次 readf `bytes=1413120 idx=3 disp=4 fcc=0x5331324d pic=1280x720 buf=1280x736 hash=f42bd04b...`；submit AU → `fb_disp=5 stage=38 out=0xc`；第二次 readf `bytes=1413120 idx=4 disp=5 hash=f239ded2...`（首字节 `4a 4b 4d 50`）；close 正常 `deinit=0 stop=0`。
+- boot-1385 测试后用 `vcpctl reboot-bootloader` 成功进入 fastboot（USB 稳定性改善生效），恢复原厂 `boot_a` 并校验 SHA-256 `a0203023...d99a8`。
+- boot-1386 将 `stream-cap` 切换为 `stream=1 seam=p2_persistent_ioctl_frame`（其余安全锁不变）；ObjC `vt_stream_probe` 真机 PASS：create rc=0，连续 4 次 `hk_vt_vt_decode_au` rc=0，回调 PTS 顺序 100/200/300/400，IOSurface alloc=1425408，pts=400 帧 hash `f239ded286baf967` 与内核探针一致；finish rc=0，err=0。
+- 已再次经 `vcpctl reboot-bootloader` 回收，原厂 `boot_a` SHA-256 校验一致，Android 14 在线。
