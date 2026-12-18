@@ -3741,6 +3741,49 @@ vcp_p2a_submit_one_au_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms, uint32_
 	return rc;
 }
 
+/* Return a consumed display FB slot to the firmware after READ_FRAME has
+ * copied it out. Mirrors the SET_FB record used by vcp_idr_queue_frames so
+ * the persistent session can decode more than the initial 10 frames without
+ * touching the shared display ring metadata (consumer accounting remains
+ * owned by userland for now). */
+int
+vcp_p2a_requeue_fb_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
+    const void *shm0_va, uint32_t fb_index)
+{
+	if (ctx == NULL || !ctx->codec_session_open || !ctx->persistent_open ||
+	    !ctx->persist_shm0_va || shm0_va == NULL || ctx->persist_shm0_va != shm0_va)
+		return VCP_ERR_NOT_READY;
+	if (fb_index >= VCP_IDR_FB_COUNT)
+		return VCP_ERR_BAD_ARG;
+	struct vcp_p2a_init_res *pr = &ctx->p2a;
+	struct vcp_idr_result *r = &pr->idr;
+	const struct vcp_hw_ops *ops = &ctx->ops;
+	if (r->fb_iova == 0ull || !ctx->idr_pas || ctx->dma_pending != 0u)
+		return VCP_ERR_NOT_READY;
+	if (timeout_ms == 0u || timeout_ms > 5000u) timeout_ms = 1000u;
+	uint64_t t0 = ops->now_us(ops->ctx);
+	uint64_t deadline = t0 + (uint64_t)timeout_ms * 1000ull;
+	const uint64_t cookie = 0x484b56494e490200ull; /* "HKVINI\x02\x00" active-session cookie */
+	uint64_t addr = r->fb_iova + (uint64_t)fb_index * (uint64_t)vcp_fb_pages(ctx) * VCP_PAGE_4K;
+	uint64_t c_addr = pr->vsi_c_sz ? (addr + (((uint64_t)pr->vsi_y_sz + 4095ull) & ~4095ull)) : 0ull;
+	uint64_t handle = VCP_IDR_FIRST_FB_COOKIE + (uint64_t)fb_index;
+	uint32_t tx[18] = { VCP_VDEC_FB_LOGICAL_ID, 0x40u, VCP_VDEC_MSG_SET_FB,
+	    pr->ctx_id, pr->vsi_addr, 0u, (uint32_t)handle, (uint32_t)(handle >> 32),
+	    (uint32_t)addr, (uint32_t)(addr >> 32),
+	    (uint32_t)c_addr, (uint32_t)(c_addr >> 32), ~0u, ~0u, 0u, 0u, 0u, fb_index };
+	int rc = vcp_mbox0_send_words(ctx, tx, 18u,
+	    deadline - t0 < 100000u ? (uint32_t)(deadline - t0) : 100000u);
+	if (rc != VCP_OK) return rc;
+	r->fb_sent++;
+	uint32_t ack[VCP_MBOX0_MAX_WORDS];
+	rc = vcp_p2a_wait_ack(ctx, pr, VCP_VDEC_MSG_SET_FB_ACK, cookie,
+	    t0, deadline, NULL, 0u, ack);
+	if (rc != VCP_OK) return rc;
+	r->fb_status = (int32_t)ack[4];
+	if (r->fb_status) return VCP_ERR_IPI_STATUS;
+	return VCP_OK;
+}
+
 int
 vcp_p2a_deinit_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
     const void *shm0_va, uint32_t shm0_bytes,

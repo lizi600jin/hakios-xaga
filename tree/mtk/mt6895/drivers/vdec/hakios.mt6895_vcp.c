@@ -84,10 +84,13 @@ struct vcp_mmio_win {
 	vm_size_t size;
 };
 
+#define VCP_STREAM_FB_COOKIE 0x484b464200000001ull
+
 static LCK_GRP_DECLARE(gVcpLockGrp, "hakios.vcp");
 static LCK_MTX_DECLARE(gVcpLock, &gVcpLockGrp);
 
 static struct vcp_p1a_ctx gVcpCtx;
+static uint32_t gVcpStreamRequeuedMask;
 static bool gVcpInited;
 static int gVcpMajor = -1;
 static char gVcpStatusBuf[1024] = "state=OFF unprobed";
@@ -2993,6 +2996,7 @@ vcp_stream_open_ioctl(struct hakios_vcp_stream_open *req)
 	bool ready = gVcpCtx.persistent_open && gVcpCtx.codec_session_open &&
 	    gVcpCtx.state == VCP_ST_PERSISTENT_READY;
 	req->session_id = ready ? 1u : 0u;
+	if (ready) gVcpStreamRequeuedMask = 0u;
 	req->state = ready ? HK_VCP_STREAM_STATE_READY :
 	    (gVcpCtx.state == VCP_ST_QUARANTINED ? HK_VCP_STREAM_STATE_ERROR : HK_VCP_STREAM_STATE_CLOSED);
 	req->status = ready ? VCP_OK :
@@ -3034,6 +3038,7 @@ vcp_stream_submit_ioctl(struct hakios_vcp_stream_submit *req)
 		req->out_flags = 0u;
 		return ENOTCONN;
 	}
+	gVcpStreamRequeuedMask = 0u;
 	int rc = vcp_stream_submit_locked(kbuf, len);
 	req->result = rc;
 	req->fb_display = gVcpCtx.p2a.idr.fb_display;
@@ -3061,6 +3066,7 @@ vcp_stream_close_ioctl(struct hakios_vcp_stream_close *req)
 	int deinit_rc = VCP_OK, stop_rc = VCP_OK;
 	lck_mtx_lock(&gVcpLock);
 	vcp_init_ops_locked();
+	gVcpStreamRequeuedMask = 0u;
 	if (gVcpCtx.persistent_open)
 		vcp_stream_close_locked(&was_open, &deinit_rc, &stop_rc);
 	req->was_open = was_open ? 1u : 0u;
@@ -3134,19 +3140,44 @@ vcp_stream_read_frame_ioctl(struct hakios_vcp_stream_read_frame *req)
 		req->bytes = vis_b;
 		goto out_unlock;
 	}
-	disp = gVcpCtx.p2a.idr.fb_display;
+	/* The display ring is FIFO of completed FB handles; after FB requeue
+	 * the slot order is no longer (fb_display-1)%10, so read the newest
+	 * entry's handle (VCP_STREAM_FB_COOKIE + slot). */
+	uint8_t *vsi = (uint8_t *)gVcpCtx.persist_shm0_va + gVcpCtx.p2a.vsi_offset;
+	uint32_t wr = 0u;
+	uint64_t handle = 0ull;
+	FlushPoC_DcacheRegion((vm_offset_t)vsi, 0x1a30u);
+	memcpy(&disp, vsi + 0x1a28, 4);
+	memcpy(&wr, vsi + 0x1a24, 4);
 	if (disp == 0u) {
 		err = EAGAIN;
 		goto out_unlock;
 	}
-	idx = (disp - 1u) % VCP_IDR_FB_COUNT;
-	if (idx >= VCP_IDR_FB_COUNT) {
+	if (wr >= 64u) {
 		err = EIO;
 		goto out_unlock;
 	}
+	uint32_t ent = (wr + 63u) & 63u;
+	memcpy(&handle, vsi + 0xe20u + ent * 48u, 8);
+	if (handle < VCP_STREAM_FB_COOKIE ||
+	    (handle - VCP_STREAM_FB_COOKIE) >= VCP_IDR_FB_COUNT) {
+		err = EIO;
+		goto out_unlock;
+	}
+	idx = (uint32_t)(handle - VCP_STREAM_FB_COOKIE);
 	const uint8_t *src = gVcpCtx.fb_probe + (size_t)stride_b * idx;
 	FlushPoC_DcacheRegion((vm_offset_t)src, vis_b);
 	memcpy(kbuf, src, vis_b);
+	if (!(gVcpStreamRequeuedMask & (1u << idx))) {
+		int rrc = vcp_p2a_requeue_fb_live(&gVcpCtx, 500u,
+		    gVcpCtx.persist_shm0_va, idx);
+		if (rrc != VCP_OK) {
+			printf("vcp: ioctl stream-read-frame requeue idx=%u rc=%d\n", idx, rrc);
+			err = rrc;
+			goto out_unlock;
+		}
+		gVcpStreamRequeuedMask |= (1u << idx);
+	}
 	fcc = gVcpCtx.p2a.vsi_fourcc;
 	pw = gVcpCtx.p2a.vsi_pic_w;
 	ph = gVcpCtx.p2a.vsi_pic_h;

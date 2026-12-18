@@ -904,6 +904,8 @@ int vcp_p1a_run_hyp_ready_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_m
 int vcp_p1a_run_hyp_ready_wsff_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms);
 /* Sol R17-11 §5 P2a protocol lifecycle: A000 INIT -> B000 (VSI 0x35b4 bounds) -> A003 DEINIT -> B003 */
 int vcp_p2a_submit_one_au_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms, uint32_t au_len);
+int vcp_p2a_requeue_fb_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
+    const void *shm0_va, uint32_t fb_index);
 int vcp_p2a_deinit_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
     const void *shm0_va, uint32_t shm0_bytes,
     const uint64_t *d8_page_pas, uint32_t d8_page_count);

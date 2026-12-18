@@ -108,6 +108,15 @@ int32_t hk_vt_vt_decode_au(hk_vt_vt_session_t *v, const uint8_t *au, size_t len,
     return hk_vt_decode_au(&v->core, au, len, pts);
 }
 
+int32_t hk_vt_vt_surface_release(hk_vt_vt_session_t *v, IOSurfaceRef surf, uint32_t hold) {
+    if (!v || !v->valid || !surf) return HK_VT_ERR_PARAM;
+    for (uint32_t i = 0; i < v->n_surf; i++) {
+        if (v->surf[i] == surf)
+            return hk_vt_surface_release(&v->core, i, hold);
+    }
+    return HK_VT_ERR_PARAM;
+}
+
 int32_t hk_vt_vt_finish(hk_vt_vt_session_t *v) {
     if (!v || !v->valid) return HK_VT_ERR_INVALID_SESSION;
     return hk_vt_finish_delayed(&v->core);

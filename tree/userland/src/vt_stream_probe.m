@@ -11,7 +11,7 @@ static uint64_t fnv1a(const uint8_t *p, size_t n) {
     return h;
 }
 
-typedef struct { int ok, err; uint64_t last_pts; uint64_t hash; uint32_t bytes; } cb_t;
+typedef struct { int ok, err; uint64_t last_pts; uint64_t hash; uint32_t bytes; hk_vt_vt_session_t *v; } cb_t;
 
 static void on_vt(void *refcon, int32_t status, uint32_t info, IOSurfaceRef surf, uint64_t pts) {
     cb_t *c = (cb_t *)refcon;
@@ -25,6 +25,10 @@ static void on_vt(void *refcon, int32_t status, uint32_t info, IOSurfaceRef surf
         (unsigned long long)pts, alloc, (unsigned long long)h, base[0], base[1], base[2], base[3]);
     IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
     c->ok++; c->last_pts = pts; c->hash = h; c->bytes = (uint32_t)alloc;
+    if (c->v) {
+        int32_t rrc = hk_vt_vt_surface_release(c->v, surf, HK_VT_HOLD_CLIENT);
+        if (rrc != HK_VT_OK) { c->err++; printf("vtstream: release rc=%d\n", rrc); }
+    }
 }
 
 int main(void) {
@@ -35,18 +39,20 @@ int main(void) {
     int32_t rc = hk_vt_vt_create(&v, &f, on_vt, &c);
     printf("vtstream: create rc=%d v=%p\n", rc, v);
     if (rc != HK_VT_OK) return 2;
+    c.v = v;
     const uint8_t *au = kVcpMulti720Au1;
     size_t len = sizeof(kVcpMulti720Au1);
-    uint64_t pts[4] = { 400, 100, 300, 200 };
-    for (int i = 0; i < 4; i++) {
-        rc = hk_vt_vt_decode_au(v, au, len, pts[i]);
-        printf("vtstream: decode[%d] rc=%d\n", i, rc);
+    int n = 12;
+    for (int i = 0; i < n; i++) {
+        uint64_t pts = (uint64_t)(((i * 5) % n) + 1) * 100u;
+        rc = hk_vt_vt_decode_au(v, au, len, pts);
+        if (i < 4 || rc != HK_VT_OK) printf("vtstream: decode[%d] pts=%llu rc=%d\n", i, (unsigned long long)pts, rc);
         if (rc != HK_VT_OK) break;
     }
     int32_t frc = hk_vt_vt_finish(v);
     printf("vtstream: finish rc=%d ok=%d err=%d last_pts=%llu hash=%016llx\n",
         frc, c.ok, c.err, (unsigned long long)c.last_pts, (unsigned long long)c.hash);
     hk_vt_vt_invalidate(v);
-    printf("vtstream: done %s\n", (c.ok == 4 && c.err == 0 && frc == 0) ? "PASS" : "FAIL");
-    return (c.ok == 4 && c.err == 0 && frc == 0) ? 0 : 3;
+    printf("vtstream: done %s\n", (c.ok == n && c.err == 0 && frc == 0) ? "PASS" : "FAIL");
+    return (c.ok == n && c.err == 0 && frc == 0) ? 0 : 3;
 }

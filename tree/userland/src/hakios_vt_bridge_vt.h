@@ -20,6 +20,7 @@ int32_t hk_vt_vt_create(hk_vt_vt_session_t **out, const hk_vt_format_t *fmt,
 int32_t hk_vt_vt_decode_fixture(hk_vt_vt_session_t *v, uint32_t n_frames, const uint64_t *pts);
 int32_t hk_vt_vt_decode_au(hk_vt_vt_session_t *v, const uint8_t *au, size_t len, uint64_t pts);
 int32_t hk_vt_vt_finish(hk_vt_vt_session_t *v);
+int32_t hk_vt_vt_surface_release(hk_vt_vt_session_t *v, IOSurfaceRef surf, uint32_t hold);
 void    hk_vt_vt_invalidate(hk_vt_vt_session_t *v);
 uint32_t hk_vt_vt_surface_bytes(const hk_vt_vt_session_t *v);
 const hk_vt_plan_t *hk_vt_vt_plan(const hk_vt_vt_session_t *v);

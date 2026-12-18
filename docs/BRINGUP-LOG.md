@@ -743,3 +743,9 @@ CoreAnimation: Failed to initialize Metal or OpenGLES contexts!
 - boot-1385 测试后用 `vcpctl reboot-bootloader` 成功进入 fastboot（USB 稳定性改善生效），恢复原厂 `boot_a` 并校验 SHA-256 `a0203023...d99a8`。
 - boot-1386 将 `stream-cap` 切换为 `stream=1 seam=p2_persistent_ioctl_frame`（其余安全锁不变）；ObjC `vt_stream_probe` 真机 PASS：create rc=0，连续 4 次 `hk_vt_vt_decode_au` rc=0，回调 PTS 顺序 100/200/300/400，IOSurface alloc=1425408，pts=400 帧 hash `f239ded286baf967` 与内核探针一致；finish rc=0，err=0。
 - 已再次经 `vcpctl reboot-bootloader` 回收，原厂 `boot_a` SHA-256 校验一致，Android 14 在线。
+
+
+#### A3-P2 续：FB 回收与超过 10 帧解码（boot-1388/1389）
+- 发现 boot-1386 连续提交第 7 个 AU 时 `stream-submit rc=-16 stage=37 fb_disp=10`：初始 10 个 FB 槽全部被显示环占用后无空闲缓冲。新增 `vcp_p2a_requeue_fb_live()`：READ_FRAME 取走帧后发送单条 `SET_FB` 将对应 FB 槽归还固件并等待 `SET_FB_ACK`；`gVcpStreamRequeuedMask` 防止同一帧重复归还，submit 前清空。boot-1388 用 12 帧探针验证通过（PTS 重排 12 帧、err=0、finish rc=0）。
+- 修正 READ_FRAME 槽位查找：回收后 FB 选择不再满足 `(fb_display-1)%10`，改为读取显示环最新 entry（`vsi+0x1a24` wr，`vsi+0xe20+((wr-1)&63)*48` handle），按 `handle-VCP_STREAM_FB_COOKIE` 定位 FB 槽；boot-1389 真机 12 帧 `vt_stream_probe` PASS，`read-frame` 槽位日志 4,5,6,7,8,9,4,5,8,9,4,5（由固件实际选择、显示环如实记录），所有帧首字节 `4a 4b 4d 50`、alloc=1425408。
+- 已通过 `vcpctl reboot-bootloader` 回收并刷回原厂 boot_a，SHA-256 `a0203023...d99a8` 校验一致。
