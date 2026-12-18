@@ -2662,7 +2662,7 @@ vcp_idr_wait_async(struct vcp_p1a_ctx *ctx, uint8_t *vsi, uint64_t deadline, uin
 				}
 				continue;
 			}
-			if (ctx->allow_engine_cb && rx[2] == 0xc000u && r->put_seen < 32u && rx[0] == VCP_VDEC_LOGICAL_ID && rx[1] == 32u && vcp_u64_from_le_words(rx[6], rx[7]) == cookie) {
+			if (ctx->allow_engine_cb && rx[2] == 0xc000u && rx[0] == VCP_VDEC_LOGICAL_ID && rx[1] == 32u && vcp_u64_from_le_words(rx[6], rx[7]) == cookie) {
 					r->put_us = (uint32_t)(now - t0);
 					r->put_seen++; ops->dcache_inval(ops->ctx, vsi, VCP_VDEC_VSI_BYTES);
 					memcpy(&r->bs_free, vsi + 0x208, 4); memcpy(&r->fb_free, vsi + 0xe18, 4); memcpy(&r->fb_display, vsi + 0x1a28, 4);
@@ -3181,7 +3181,7 @@ wait_start_reply:
 			const struct vcp_ring_snapshot *s = &r->pending[i];
 			if (s->rd || s->wr || s->count || s->faults) empty = false;
 		}
-		if ((ctx->allow_engine_cb ? (r->put_seen <= 32u) : (empty && r->put_seen == 1)) && ctx->full_au && !r->error_map &&
+		if ((ctx->allow_engine_cb || (empty && r->put_seen == 1)) && ctx->full_au && !r->error_map &&
 		    pr->vsi_post_input_driven == 2 && r->fb_acked == VCP_IDR_FB_COUNT &&
 		    r->count_acked && !r->count_status && pr->ube_active &&
 		    rx[0] == VCP_VDEC_LOGICAL_ID && rx[1] == 32 && !rx[3] && !rx[4] &&
@@ -3713,6 +3713,12 @@ vcp_p2a_submit_one_au_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms, uint32_
 	memcpy(vsi + 0x1ae8, &zero64, 8);
 	memcpy(vsi + 0x1af0, &queued, sizeof(queued));
 	ops->dcache_clean(ops->ctx, vsi, VCP_VDEC_VSI_BYTES);
+	/* Sample display ring occupancy before START; READ_FRAME consumes the
+	 * ring after each frame, so the count can legitimately be 0 here. */
+	ops->dcache_inval(ops->ctx, vsi, VCP_VDEC_VSI_BYTES);
+	uint32_t prev_disp = 0u;
+	memcpy(&prev_disp, vsi + 0x1a28, 4);
+	uint32_t target_disp = prev_disp + 1u;
 	uint32_t tx[9] = { VCP_VDEC_LOGICAL_ID, 0x1cu, VCP_VDEC_MSG_START, pr->ctx_id,
 	    pr->vsi_addr, bs_alloc_bytes, au_len, 0u, 0u };
 	int rc = vcp_mbox0_send_words(ctx, tx, 9u, 100000u);
@@ -3730,8 +3736,6 @@ vcp_p2a_submit_one_au_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms, uint32_
 	r->acked = true;
 	r->status = (int32_t)ack[4];
 	pr->stage = 34u;
-	uint32_t prev_disp = r->fb_display;
-	uint32_t target_disp = prev_disp ? prev_disp + 1u : ((ctx->multi_au_count ? ctx->multi_au_count : 1u) + 1u);
 	rc = vcp_idr_wait_async(ctx, vsi, deadline, cookie, t0, target_disp);
 	if (rc == VCP_OK) {
 		pr->stage = 38u;

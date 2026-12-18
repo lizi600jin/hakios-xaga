@@ -21,8 +21,9 @@ static void on_vt(void *refcon, int32_t status, uint32_t info, IOSurfaceRef surf
     uint8_t *base = (uint8_t *)IOSurfaceGetBaseAddress(surf);
     size_t alloc = IOSurfaceGetAllocSize(surf);
     uint64_t h = base && alloc ? fnv1a(base, alloc < 4096 ? alloc : 4096) : 0;
-    if (base && alloc > 0) printf("vtstream: cb ok pts=%llu alloc=%zu hash=%016llx first=%02x%02x%02x%02x\n",
-        (unsigned long long)pts, alloc, (unsigned long long)h, base[0], base[1], base[2], base[3]);
+    if (base && alloc > 0 && (c->ok < 2 || ((c->ok + 1) % 12) == 0))
+        printf("vtstream: cb ok pts=%llu alloc=%zu hash=%016llx first=%02x%02x%02x%02x\n",
+            (unsigned long long)pts, alloc, (unsigned long long)h, base[0], base[1], base[2], base[3]);
     IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
     c->ok++; c->last_pts = pts; c->hash = h; c->bytes = (uint32_t)alloc;
     if (c->v) {
@@ -31,8 +32,10 @@ static void on_vt(void *refcon, int32_t status, uint32_t info, IOSurfaceRef surf
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    int n = (argc > 1) ? atoi(argv[1]) : 72;
+    if (n < 1 || n > 10000) n = 72;
     cb_t c = {0};
     hk_vt_vt_session_t *v = NULL;
     hk_vt_format_t f = { HK_VT_CODEC_H264, 1280, 720, 8, 65536 };
@@ -42,11 +45,12 @@ int main(void) {
     c.v = v;
     const uint8_t *au = kVcpMulti720Au1;
     size_t len = sizeof(kVcpMulti720Au1);
-    int n = 12;
+    printf("vtstream: n=%d\n", n);
     for (int i = 0; i < n; i++) {
         uint64_t pts = (uint64_t)(((i * 5) % n) + 1) * 100u;
         rc = hk_vt_vt_decode_au(v, au, len, pts);
-        if (i < 4 || rc != HK_VT_OK) printf("vtstream: decode[%d] pts=%llu rc=%d\n", i, (unsigned long long)pts, rc);
+        if (i < 3 || (i % 12) == 11 || rc != HK_VT_OK)
+            printf("vtstream: decode[%d] pts=%llu rc=%d\n", i, (unsigned long long)pts, rc);
         if (rc != HK_VT_OK) break;
     }
     int32_t frc = hk_vt_vt_finish(v);

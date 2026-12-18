@@ -3140,43 +3140,91 @@ vcp_stream_read_frame_ioctl(struct hakios_vcp_stream_read_frame *req)
 		req->bytes = vis_b;
 		goto out_unlock;
 	}
-	/* The display ring is FIFO of completed FB handles; after FB requeue
-	 * the slot order is no longer (fb_display-1)%10, so read the newest
-	 * entry's handle (VCP_STREAM_FB_COOKIE + slot). */
+	/* Consume every completed entry in the display ring (mirrors stock
+	 * vdec_get_fb: advance rd, decrement count), pick the newest FB slot,
+	 * then return all consumed slots to the firmware via SET_FB. */
 	uint8_t *vsi = (uint8_t *)gVcpCtx.persist_shm0_va + gVcpCtx.p2a.vsi_offset;
-	uint32_t wr = 0u;
-	uint64_t handle = 0ull;
+	uint32_t rd = 0u, wr = 0u, cnt = 0u;
+	uint32_t q1_rd = 0u, q1_wr = 0u, q1_cnt = 0u;
+	uint32_t consumed_mask = 0u, q1_mask = 0u;
 	FlushPoC_DcacheRegion((vm_offset_t)vsi, 0x1a30u);
-	memcpy(&disp, vsi + 0x1a28, 4);
+	memcpy(&rd, vsi + 0x1a20, 4);
 	memcpy(&wr, vsi + 0x1a24, 4);
-	if (disp == 0u) {
+	memcpy(&cnt, vsi + 0x1a28, 4);
+	memcpy(&q1_rd, vsi + 0xe10, 4);
+	memcpy(&q1_wr, vsi + 0xe14, 4);
+	memcpy(&q1_cnt, vsi + 0xe18, 4);
+	uint64_t q1_e0 = 0ull, q1_e1 = 0ull;
+	if (q1_cnt > 0u) memcpy(&q1_e0, vsi + 0x210u + ((q1_rd & 63u) * 48u), 8);
+	if (q1_cnt > 1u) memcpy(&q1_e1, vsi + 0x210u + (((q1_rd + 1u) & 63u) * 48u), 8);
+	if (cnt == 0u) {
 		err = EAGAIN;
 		goto out_unlock;
 	}
-	if (wr >= 64u) {
+	if (rd >= 64u || wr >= 64u || cnt > 64u || ((rd + cnt) & 63u) != wr) {
+		printf("vcp: ioctl stream-read-frame bad display ring rd=%u wr=%u cnt=%u\n", rd, wr, cnt);
 		err = EIO;
 		goto out_unlock;
 	}
-	uint32_t ent = (wr + 63u) & 63u;
-	memcpy(&handle, vsi + 0xe20u + ent * 48u, 8);
-	if (handle < VCP_STREAM_FB_COOKIE ||
-	    (handle - VCP_STREAM_FB_COOKIE) >= VCP_IDR_FB_COUNT) {
+	if (q1_rd >= 64u || q1_wr >= 64u || q1_cnt > 64u || ((q1_rd + q1_cnt) & 63u) != q1_wr) {
+		printf("vcp: ioctl stream-read-frame bad free ring rd=%u wr=%u cnt=%u\n", q1_rd, q1_wr, q1_cnt);
 		err = EIO;
 		goto out_unlock;
 	}
-	idx = (uint32_t)(handle - VCP_STREAM_FB_COOKIE);
+	for (uint32_t i = 0u; i < cnt; i++) {
+		uint64_t handle = 0ull;
+		uint32_t ent = (rd + i) & 63u;
+		memcpy(&handle, vsi + 0xe20u + ent * 48u, 8);
+		if (handle < VCP_STREAM_FB_COOKIE ||
+		    (handle - VCP_STREAM_FB_COOKIE) >= VCP_IDR_FB_COUNT) {
+			printf("vcp: ioctl stream-read-frame bad fb handle=%#llx ent=%u\n",
+			    (unsigned long long)handle, ent);
+			err = EIO;
+			goto out_unlock;
+		}
+		idx = (uint32_t)(handle - VCP_STREAM_FB_COOKIE);
+		consumed_mask |= (1u << idx);
+	}
+	/* Stock mtk_vdec_put_fb drains both display (q2) and free (q1) rings
+	 * on every firmware PUT_FB callback. Consume q1 entries too so firmware
+	 * obtains free-ring credit and its released slots re-enter SET_FB. */
+	for (uint32_t i = 0u; i < q1_cnt; i++) {
+		uint64_t handle = 0ull;
+		uint32_t ent = (q1_rd + i) & 63u;
+		memcpy(&handle, vsi + 0x210u + ent * 48u, 8);
+		if (handle < VCP_STREAM_FB_COOKIE ||
+		    (handle - VCP_STREAM_FB_COOKIE) >= VCP_IDR_FB_COUNT) {
+			printf("vcp: ioctl stream-read-frame bad free handle=%#llx ent=%u\n",
+			    (unsigned long long)handle, ent);
+			err = EIO;
+			goto out_unlock;
+		}
+		uint32_t q1idx = (uint32_t)(handle - VCP_STREAM_FB_COOKIE);
+		q1_mask |= (1u << q1idx);
+		consumed_mask |= (1u << q1idx);
+	}
+	disp = cnt;
 	const uint8_t *src = gVcpCtx.fb_probe + (size_t)stride_b * idx;
 	FlushPoC_DcacheRegion((vm_offset_t)src, vis_b);
 	memcpy(kbuf, src, vis_b);
-	if (!(gVcpStreamRequeuedMask & (1u << idx))) {
+	uint32_t zero_cnt = 0u;
+	memcpy(vsi + 0x1a20, &wr, 4);
+	memcpy(vsi + 0x1a28, &zero_cnt, 4);
+	memcpy(vsi + 0xe10, &q1_wr, 4);
+	memcpy(vsi + 0xe18, &zero_cnt, 4);
+	FlushPoC_DcacheRegion((vm_offset_t)vsi, 0x1a30u);
+	gVcpCtx.p2a.idr.fb_display = 0u;
+	for (uint32_t s = 0u; s < VCP_IDR_FB_COUNT; s++) {
+		if (!(consumed_mask & (1u << s)))
+			continue;
 		int rrc = vcp_p2a_requeue_fb_live(&gVcpCtx, 500u,
-		    gVcpCtx.persist_shm0_va, idx);
+		    gVcpCtx.persist_shm0_va, s);
 		if (rrc != VCP_OK) {
-			printf("vcp: ioctl stream-read-frame requeue idx=%u rc=%d\n", idx, rrc);
+			printf("vcp: ioctl stream-read-frame requeue idx=%u rc=%d\n", s, rrc);
 			err = rrc;
 			goto out_unlock;
 		}
-		gVcpStreamRequeuedMask |= (1u << idx);
+		gVcpStreamRequeuedMask |= (1u << s);
 	}
 	fcc = gVcpCtx.p2a.vsi_fourcc;
 	pw = gVcpCtx.p2a.vsi_pic_w;
@@ -3197,8 +3245,10 @@ out_unlock:
 		err = copyout(kbuf, (user_addr_t)req->dst_ptr, vis_b);
 	kfree_data(kbuf, vis_b);
 	if (err == 0)
-		printf("vcp: ioctl stream-read-frame idx=%u disp=%u bytes=%u fourcc=%#x pic=%ux%u buf=%ux%u\n",
-		    idx, disp, vis_b, fcc, pw, ph, bw, bh);
+		printf("vcp: ioctl stream-read-frame idx=%u disp=%u q1=(%u,%u,%u,e0=%#llx,e1=%#llx,q1m=%#x) q2=(%u,%u,%u,m=%#x) fb_sent=%u bytes=%u fourcc=%#x pic=%ux%u buf=%ux%u\n",
+		    idx, disp, q1_rd, q1_wr, q1_cnt,
+		    (unsigned long long)q1_e0, (unsigned long long)q1_e1, q1_mask,
+		    rd, wr, cnt, consumed_mask, gVcpCtx.p2a.idr.fb_sent, vis_b, fcc, pw, ph, bw, bh);
 	return err;
 }
 

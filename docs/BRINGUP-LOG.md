@@ -749,3 +749,15 @@ CoreAnimation: Failed to initialize Metal or OpenGLES contexts!
 - 发现 boot-1386 连续提交第 7 个 AU 时 `stream-submit rc=-16 stage=37 fb_disp=10`：初始 10 个 FB 槽全部被显示环占用后无空闲缓冲。新增 `vcp_p2a_requeue_fb_live()`：READ_FRAME 取走帧后发送单条 `SET_FB` 将对应 FB 槽归还固件并等待 `SET_FB_ACK`；`gVcpStreamRequeuedMask` 防止同一帧重复归还，submit 前清空。boot-1388 用 12 帧探针验证通过（PTS 重排 12 帧、err=0、finish rc=0）。
 - 修正 READ_FRAME 槽位查找：回收后 FB 选择不再满足 `(fb_display-1)%10`，改为读取显示环最新 entry（`vsi+0x1a24` wr，`vsi+0xe20+((wr-1)&63)*48` handle），按 `handle-VCP_STREAM_FB_COOKIE` 定位 FB 槽；boot-1389 真机 12 帧 `vt_stream_probe` PASS，`read-frame` 槽位日志 4,5,6,7,8,9,4,5,8,9,4,5（由固件实际选择、显示环如实记录），所有帧首字节 `4a 4b 4d 50`、alloc=1425408。
 - 已通过 `vcpctl reboot-bootloader` 回收并刷回原厂 boot_a，SHA-256 `a0203023...d99a8` 校验一致。
+
+#### A3-P2 长序列 720p 解码（boot-1394/1395）
+- boot-1394：`vcp_stream_read_frame_ioctl` 除消费显示环 q2 外，同步排空 firmware 释放环 q1（`vsi+0xe10/e14/e18`、entry base `vsi+0x210`）；合并 q2+q1 consumed mask 后全部 `SET_FB` requeue。仍复现 28 帧后超时，说明 q1 不是根因。
+- boot-1395：定位真墙为 `vcp_idr_wait_async` 的 0xc000 PUT_FB 回调条件 `r->put_seen < 32u` 与另一处 `<=32u` 门控；移除后不再把第 33 次起 PUT_FB 误判为 `VCP_ERR_UNEXPECTED_CB`。同时 submit 前新鲜采样显示环 `prev_disp` 再设 `target_disp=prev_disp+1`。
+- 验证：boot-1395（kernel sha256 `8a97a770...`）真机 `vt_stream_probe_new 300`：`finish rc=0 ok=300 err=0 last_pts=29600 hash=86847714b2a98896`，PASS；72 帧 PASS。证明显示环全消费 + q1 排空 + 全槽 SET_FB requeue 可支撑 300 帧长序列持续解码。
+- 同 boot 关闭流后再次 `stream-open-720` 返回 `rc=-6`（`state=READY_SEEN_AND_STOPPED_COLD`），根因是 `vcp_p1a_run_hyp_session_cold` 的 `p1a2_attempted || vde_pwr.attempted` 一次性门控未在 close 重置；尚未修改，需评估冷启动/hyp 一次性约束。
+
+#### 系统 VideoToolbox 基线探测（boot-1395）
+- 新探针 `tree/userland/src/vt_sys_probe.m`（系统 `VTDecompressionSessionCreate` + `CMVideoFormatDescriptionCreateFromH264ParameterSets`，输入 `vdec_vectors_720p.h` Au0 IDR+Au1..3 循环）：`VCPHEVC.videocodec` 可由 dyld 共享缓存 dlopen；`/System/Library/VideoCodecs` 目录本身不可 opendir。
+- 结果：AVC 720p 正常序列 `300/300` 全部出帧（1280x720 BGRA），耗时 857.9 ms（约 350 fps，软件解码路径）；重复 Au1 的非法序列 100 发送中 67 出帧并出现 `-8969` 坏数据。系统 VideoToolbox 当前已具备可用的 H.264 软件解码基线，后续可据此做 AVFoundation/AVPlayer 播放接入或用 VCP 硬件解码替换/加速。
+- 新探针 `tree/userland/src/avf_play_probe.m`（AVAssetReader/AVPlayer 测试）与 `test720.mp4` 已准备，尚未在真机上运行：上传期间 ECM 无 ARP/HAKID 无响应（USB 描述符仍为 HakiOS phone，gadget link up），设备疑似内核挂起/panic，需物理重启方可继续。
+- 设备当前仍刷着 boot-1395，未恢复原厂 boot_a；恢复后需从 `/home/lizi/IOS/hakios-mtk/backup/boot_a_hyperos2_ksu_20261209.img` 回刷并校验 SHA-256 `a02030232fe1080d6345f1ff5f1552ca2b773f747fa2d2c86133b9f3adad99a8`。
