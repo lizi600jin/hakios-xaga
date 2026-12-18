@@ -51,7 +51,8 @@ int32_t hk_vt_vt_create(hk_vt_vt_session_t **out, const hk_vt_format_t *fmt,
     hk_vt_vt_session_t *v = (hk_vt_vt_session_t *)calloc(1, sizeof(*v));
     if (!v) return HK_VT_ERR_NO_SURFACE;
     if (hk_vt_vcpdev_init(&v->dev, "/dev/hakios-vcp") != 0) { free(v); return HK_VT_ERR_MALFUNCTION; }
-    hk_vt_ops_t ops = { &v->dev, hk_vt_vcpdev_command, hk_vt_vcpdev_read_bin, NULL };
+    hk_vt_ops_t ops = { &v->dev, hk_vt_vcpdev_command, hk_vt_vcpdev_read_bin,
+                        hk_vt_vcpdev_submit_au, hk_vt_vcpdev_stream_cap };
     int32_t rc = hk_vt_session_create(&v->core, fmt, &ops, vt_adapter_cb, v);
     if (rc) { hk_vt_vcpdev_close(&v->dev); free(v); return rc; }
     v->cb = cb; v->refcon = refcon;

@@ -22,6 +22,7 @@
  */
 
 #include <kern/clock.h>
+#include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -35,9 +36,11 @@
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
+#include <sys/uio_internal.h>
 #include <vm/vm_kern.h>
 
 #include "hakios.mt6895_vcp_core.h"
+#include "hakios.mt6895_vcp_ioctl.h"
 #include "vdec_vectors_720p.h"
 #include "vdec_vectors_hevc_320.h"
 #include "vdec_vectors_1080p.h"
@@ -1348,6 +1351,43 @@ failed:
 	return EIO;
 }
 
+static void
+vcp_stream_close_locked(bool *was_open_out, int *deinit_out, int *stop_out)
+{
+	bool was_open = gVcpCtx.persistent_open;
+	int deinit_rc = VCP_OK, stop_rc = VCP_OK;
+
+	if (was_open && gVcpCtx.codec_session_open && gDataKva[0]) {
+		deinit_rc = vcp_p2a_deinit_live(&gVcpCtx, 2000u, (const void *)gDataKva[0],
+		    gVcpCtx.regions[0].payload_bytes, gD8WorkPagePas, VCP_D8_WORK_PAGES);
+		printf("vcp: stream-close deinit rc=%d\n", deinit_rc);
+	}
+	if (deinit_rc == VCP_OK)
+		stop_rc = vcp_p1a_stop_persistent_cold(&gVcpCtx);
+	if (deinit_rc == VCP_OK && stop_rc == VCP_OK) {
+		vcp_log_ro_diag();
+		vcp_release_buffers_locked();
+	}
+	if (was_open_out) *was_open_out = was_open;
+	if (deinit_out) *deinit_out = deinit_rc;
+	if (stop_out) *stop_out = stop_rc;
+}
+
+static int
+vcp_stream_submit_locked(const uint8_t *au, uint32_t len)
+{
+	uint32_t bs_bytes = gVcpCtx.bs_pages * VCP_PAGE_4K;
+	if (!au || len == 0u || len > bs_bytes)
+		return VCP_ERR_BAD_ARG;
+	if (!gVcpCtx.persistent_open || !gVcpCtx.codec_session_open || !gIdrKva)
+		return VCP_ERR_NOT_READY;
+	memset((void *)gIdrKva, 0, bs_bytes);
+	memcpy((void *)gIdrKva, au, len);
+	FlushPoC_DcacheRegion(gIdrKva, bs_bytes);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	return vcp_p2a_submit_one_au_live(&gVcpCtx, 4000u, len);
+}
+
 static int
 vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
@@ -2397,19 +2437,9 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		return 0;
 	}
 	if (strcmp(cmd, "stream-close") == 0) {
-		bool was_open = gVcpCtx.persistent_open;
+		bool was_open = false;
 		int deinit_rc = VCP_OK, stop_rc = VCP_OK;
-		if (was_open && gVcpCtx.codec_session_open && gDataKva[0]) {
-			deinit_rc = vcp_p2a_deinit_live(&gVcpCtx, 2000u, (const void *)gDataKva[0],
-			    gVcpCtx.regions[0].payload_bytes, gD8WorkPagePas, VCP_D8_WORK_PAGES);
-			printf("vcp: stream-close deinit rc=%d\n", deinit_rc);
-		}
-		if (deinit_rc == VCP_OK)
-			stop_rc = vcp_p1a_stop_persistent_cold(&gVcpCtx);
-		if (deinit_rc == VCP_OK && stop_rc == VCP_OK) {
-			vcp_log_ro_diag();
-			vcp_release_buffers_locked();
-		}
+		vcp_stream_close_locked(&was_open, &deinit_rc, &stop_rc);
 		snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
 		    "stream-close deinit_rc=%d stop_rc=%d was_open=%u codec_open=%u persist_open=%u state=%s err=%d p2a_stage=%u unexp=%#x\n",
 		    deinit_rc, stop_rc, was_open ? 1u : 0u,
@@ -2424,15 +2454,7 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		bool is720 = (strcmp(cmd, "stream-submit-720") == 0);
 		const uint8_t *au = is720 ? kVcpMulti720Au1 : kVcpMulti320Au1;
 		uint32_t len = is720 ? (uint32_t)sizeof(kVcpMulti720Au1) : (uint32_t)sizeof(kVcpMulti320Au1);
-		uint32_t bs_bytes = gVcpCtx.bs_pages * VCP_PAGE_4K;
-		int rc = VCP_ERR_NOT_READY;
-		if (gVcpCtx.persistent_open && gVcpCtx.codec_session_open && gIdrKva && len <= bs_bytes) {
-			memset((void *)gIdrKva, 0, bs_bytes);
-			memcpy((void *)gIdrKva, au, len);
-			FlushPoC_DcacheRegion(gIdrKva, bs_bytes);
-			__asm__ volatile ("dsb sy" ::: "memory");
-			rc = vcp_p2a_submit_one_au_live(&gVcpCtx, 4000u, len);
-		}
+		int rc = vcp_stream_submit_locked(au, len);
 		snprintf(gVcpReplyBuf, sizeof(gVcpReplyBuf),
 		    "stream-submit rc=%d len=%u fb_disp=%u p2a_stage=%u p2a_rc=%d err_map=%#x unexp=%#x dma=%u held=%u cbmask=%#x cbcount=%u cblast=%#x vde=(%u,%u) rx=%u lastrx=(%#x,%#x,%#x,%#x)\n",
 		    rc, len, gVcpCtx.p2a.idr.fb_display, gVcpCtx.p2a.stage,
@@ -2923,12 +2945,172 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	return EINVAL;
 }
 
+static int
+vcp_stream_open_ioctl(struct hakios_vcp_stream_open *req)
+{
+	if (req->abi_version != HAKIOS_VCP_STREAM_ABI_VERSION || req->flags != 0u ||
+	    req->reserved != 0u)
+		return EINVAL;
+	const char *cmd = NULL;
+	if (req->codec == HK_VCP_CODEC_H264 && req->bitdepth == 8u) {
+		if (req->width == 320u && (req->height == 180u || req->height == 192u)) {
+			cmd = "stream-open-320";
+		} else if (req->width == 1280u && req->height == 720u) {
+			cmd = "stream-open-720";
+		}
+	}
+	if (!cmd) {
+		req->session_id = 0u;
+		req->state = HK_VCP_STREAM_STATE_ERROR;
+		req->status = VCP_ERR_BAD_ARG;
+		return EOPNOTSUPP;
+	}
+
+	lck_mtx_lock(&gVcpLock);
+	vcp_init_ops_locked();
+	bool busy = gVcpCtx.persistent_open;
+	lck_mtx_unlock(&gVcpLock);
+	if (busy) {
+		req->session_id = 0u;
+		req->state = HK_VCP_STREAM_STATE_READY;
+		req->status = VCP_ERR_BAD_ARG;
+		return EBUSY;
+	}
+
+	char cmd_buf[24];
+	size_t cmd_len = strlen(cmd);
+	if (cmd_len >= sizeof(cmd_buf)) return EINVAL;
+	memcpy(cmd_buf, cmd, cmd_len + 1u);
+	char uio_buf[UIO_SIZEOF(1)];
+	uio_t uio = uio_createwithbuffer(1, 0, UIO_SYSSPACE, UIO_WRITE, uio_buf, sizeof(uio_buf));
+	if (uio == NULL) return ENOMEM;
+	uio_addiov(uio, CAST_USER_ADDR_T(cmd_buf), cmd_len);
+	int werr = vcp_cdev_write(0, uio, 0);
+
+	lck_mtx_lock(&gVcpLock);
+	vcp_init_ops_locked();
+	bool ready = gVcpCtx.persistent_open && gVcpCtx.codec_session_open &&
+	    gVcpCtx.state == VCP_ST_PERSISTENT_READY;
+	req->session_id = ready ? 1u : 0u;
+	req->state = ready ? HK_VCP_STREAM_STATE_READY :
+	    (gVcpCtx.state == VCP_ST_QUARANTINED ? HK_VCP_STREAM_STATE_ERROR : HK_VCP_STREAM_STATE_CLOSED);
+	req->status = ready ? VCP_OK :
+	    (gVcpCtx.last_error != VCP_OK ? gVcpCtx.last_error : VCP_ERR_NOT_READY);
+	lck_mtx_unlock(&gVcpLock);
+	printf("vcp: ioctl stream-open cmd=%s werr=%d status=%d state=%u session=%u\n",
+	    cmd, werr, req->status, req->state, req->session_id);
+	if (werr != 0) return werr;
+	return 0;
+}
+
+static int
+vcp_stream_submit_ioctl(struct hakios_vcp_stream_submit *req)
+{
+	if (req->abi_version != HAKIOS_VCP_STREAM_ABI_VERSION || req->session_id != 1u ||
+	    req->flags != 0u || req->au_len == 0u ||
+	    req->au_len > HK_VCP_STREAM_MAX_AU_BYTES || req->au_ptr == 0u)
+		return EINVAL;
+
+	uint32_t len = req->au_len;
+	uint8_t *kbuf = kalloc_data(len, Z_WAITOK);
+	if (kbuf == NULL) return ENOMEM;
+	int err = copyin((user_addr_t)req->au_ptr, kbuf, len);
+	if (err != 0) {
+		kfree_data(kbuf, len);
+		return err;
+	}
+
+	lck_mtx_lock(&gVcpLock);
+	vcp_init_ops_locked();
+	if (!gVcpCtx.persistent_open || !gVcpCtx.codec_session_open) {
+		lck_mtx_unlock(&gVcpLock);
+		kfree_data(kbuf, len);
+		req->result = VCP_ERR_NOT_READY;
+		req->fb_display = gVcpCtx.p2a.idr.fb_display;
+		req->stage = gVcpCtx.p2a.stage;
+		req->error_map = gVcpCtx.p2a.idr.error_map;
+		req->unexpected_msg = gVcpCtx.p2a.unexpected_msg_id;
+		req->out_flags = 0u;
+		return ENOTCONN;
+	}
+	int rc = vcp_stream_submit_locked(kbuf, len);
+	req->result = rc;
+	req->fb_display = gVcpCtx.p2a.idr.fb_display;
+	req->stage = gVcpCtx.p2a.stage;
+	req->error_map = gVcpCtx.p2a.idr.error_map;
+	req->unexpected_msg = gVcpCtx.p2a.unexpected_msg_id;
+	req->out_flags = (gVcpCtx.dma_pending ? HK_VCP_STREAM_OUT_DMA_PENDING : 0u) |
+	    (gVcpCtx.engine_held ? HK_VCP_STREAM_OUT_ENGINE_HELD : 0u) |
+	    (gVcpCtx.vde_pwr.vde0_on ? HK_VCP_STREAM_OUT_VDE0_ON : 0u) |
+	    (gVcpCtx.vde_pwr.vde1_on ? HK_VCP_STREAM_OUT_VDE1_ON : 0u);
+	lck_mtx_unlock(&gVcpLock);
+	kfree_data(kbuf, len);
+	printf("vcp: ioctl stream-submit rc=%d len=%u fb_disp=%u stage=%u flags=%#x\n",
+	    rc, len, req->fb_display, req->stage, req->out_flags);
+	return 0;
+}
+
+static int
+vcp_stream_close_ioctl(struct hakios_vcp_stream_close *req)
+{
+	if (req->abi_version != HAKIOS_VCP_STREAM_ABI_VERSION || req->session_id != 1u ||
+	    req->flags != 0u)
+		return EINVAL;
+	bool was_open = false;
+	int deinit_rc = VCP_OK, stop_rc = VCP_OK;
+	lck_mtx_lock(&gVcpLock);
+	vcp_init_ops_locked();
+	if (gVcpCtx.persistent_open)
+		vcp_stream_close_locked(&was_open, &deinit_rc, &stop_rc);
+	req->was_open = was_open ? 1u : 0u;
+	req->deinit_rc = deinit_rc;
+	req->stop_rc = stop_rc;
+	req->status = deinit_rc != VCP_OK ? deinit_rc : stop_rc;
+	req->state = (deinit_rc == VCP_OK && stop_rc == VCP_OK && !gVcpCtx.persistent_open) ?
+	    HK_VCP_STREAM_STATE_CLOSED : HK_VCP_STREAM_STATE_ERROR;
+	lck_mtx_unlock(&gVcpLock);
+	printf("vcp: ioctl stream-close was_open=%u deinit=%d stop=%d status=%d state=%u\n",
+	    req->was_open, deinit_rc, stop_rc, req->status, req->state);
+	return 0;
+}
+
+static int
+vcp_cdev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data,
+    __unused int fflag, __unused struct proc *p)
+{
+	switch (cmd) {
+	case VCPIOC_STREAM_OPEN: {
+		struct hakios_vcp_stream_open req;
+		memcpy(&req, data, sizeof(req));
+		int rc = vcp_stream_open_ioctl(&req);
+		memcpy(data, &req, sizeof(req));
+		return rc;
+	}
+	case VCPIOC_STREAM_SUBMIT: {
+		struct hakios_vcp_stream_submit req;
+		memcpy(&req, data, sizeof(req));
+		int rc = vcp_stream_submit_ioctl(&req);
+		memcpy(data, &req, sizeof(req));
+		return rc;
+	}
+	case VCPIOC_STREAM_CLOSE: {
+		struct hakios_vcp_stream_close req;
+		memcpy(&req, data, sizeof(req));
+		int rc = vcp_stream_close_ioctl(&req);
+		memcpy(data, &req, sizeof(req));
+		return rc;
+	}
+	default:
+		return ENOTTY;
+	}
+}
+
 static const struct cdevsw gVcpCdevsw = {
 	.d_open = vcp_cdev_open,
 	.d_close = vcp_cdev_close,
 	.d_read = vcp_cdev_read,
 	.d_write = vcp_cdev_write,
-	.d_ioctl = eno_ioctl,
+	.d_ioctl = vcp_cdev_ioctl,
 	.d_stop = eno_stop,
 	.d_reset = eno_reset,
 	.d_select = eno_select,

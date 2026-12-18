@@ -724,3 +724,11 @@ CoreAnimation: Failed to initialize Metal or OpenGLES contexts!
 - 新增 `hakios_mt6895_usb_quiesce()`：清 `DC_SESSION`、`SOFT_CONN|SUSPENDM_ENABLE` 与中断使能，软断开约 25 ms；接入 `vcpctl reboot-bootloader`、`loader_return()`，并在 `hakios.stubs.c` 补空桩。
 - boot-1383 日志显示 HakiOS gadget 正常枚举到 speed=3、addr=5，完成设备/配置/字符串描述符（setup 1..10）；未见 `SET_CONFIGURATION`，因为 VMware 主机端仅枚举用于设备菜单、未自动交给虚拟机。VID/PID 保持 `18d1:d00d`。
 - 未闭环：`vcpctl reboot-bootloader` 后 VM 仍看不到 fastboot USB；物理热插拔尚未人工复测。可靠回收路径为 HAKID `RETURN` → Android → `adb reboot bootloader`。测试后已恢复原厂 `boot_a` 并校验 SHA-256。
+
+### A3-P2：VCPIOC_STREAM_* ioctl ABI（boot-1384）
+
+- 新增 `hakios.mt6895_vcp_ioctl.h` ABI v1：OPEN（40B）、SUBMIT（56B，带用户 AU 指针/长度）、CLOSE（32B）；固定编码 `0xC0285601/0xC0385602/0xC0205603`，内核校验 ABI、session、flags 与 64 KiB 上限。
+- `vcp.c` 接入 `vcp_cdev_ioctl_{open,submit,close}` 并复用持久会话冷开/提交/关闭路径；`stream-cap` 继续保持 `stream=0` fail-closed。
+- 用户态 `hakios_vt_vcpdev.{h,c}` 增加 typed ioctl 封装，`hakios_vt_bridge_vt.m` 接入 `submit_au/stream_cap`。
+- 验证：主机 `test_hakios_vt_bridge` PASS；boot-1384 repro PASS；真机（boot-1384, root-1362）720p ioctl 探针：open rc=0 session=1 status=0；submit rc=0 result=0 len=6234 fb_disp=5 stage=38 out=0xc；close rc=0 deinit=0 stop=0；stream-cap 仍 stream=0。
+- 注意：使用 VCP 流会话后 `hakios_vcp_quiesce()` 按 R17 安全线阻止 `loader_return()` 跳回 Android，设备会停在 WFE；测试后需用 `vcpctl reboot-bootloader` 或人工进 fastboot 恢复/回刷原厂 boot_a。当前设备尚待人工恢复。
