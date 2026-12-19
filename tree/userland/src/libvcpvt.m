@@ -14,11 +14,15 @@
 
 typedef OSStatus (*CreateCB)(uint32_t codec, CFAllocatorRef alloc, void **out);
 static CreateCB g_orig;
+static CreateCB g_hevc_orig;
 static uint8_t g_vtable[0x1000] __attribute__((aligned(4096)));
+static uint8_t g_hevc_vtable[0x1000] __attribute__((aligned(4096)));
+static int g_hevc_fac_calls;
 
 static hk_vt_vt_session_t *g_vcp;
 static uint32_t g_pitch, g_rows, g_rawbytes;
 static hk_vt_plan_t g_plan;
+static CFDataRef g_hdr_mastering, g_hdr_cll;
 static int g_vcp_failed, g_vcp_ready, g_fac_calls, g_vcp_frames, g_vcp_good, g_emit_ok, g_dec_calls;
 static void *g_sessionRef;
 static void *g_frameRefCon;
@@ -154,6 +158,65 @@ static int m2_expand(const uint8_t *raw, uint8_t *dst, uint32_t idx) {
     return bit > end ? 1 : 0;
 }
 
+/* CPU expansion of MTST 10-bit tiled output (1280x768/720p Main10) into
+ * bi-planar P010 (x420) using the exact layout from the Metal detile_mtst
+ * shader in hakios_video_metal.m.  Keeps the full 10-bit left-justified
+ * sample so EDR/HDR10 conversion remains lossless. */
+static int detile_mtst_p010(const uint8_t *raw, size_t raw_len, uint32_t pitch,
+                            uint32_t rows, CVPixelBufferRef dst) {
+    OSType fmt = CVPixelBufferGetPixelFormatType(dst);
+    if (fmt != kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange &&
+        fmt != kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) return -1;
+    if (CVPixelBufferGetPlaneCount(dst) != 2) return -2;
+    if (!raw || pitch == 0u || rows == 0u || (pitch & 15u) || (rows & 31u)) return -3;
+    uint64_t need = ((uint64_t)pitch * (uint64_t)rows * 15ull) / 8ull;
+    if (raw_len < need) return -3;
+    size_t w = CVPixelBufferGetWidth(dst), h = CVPixelBufferGetHeight(dst);
+    if (!w || !h || ((w | h) & 1u) || w > pitch || h > rows) return -3;
+    if (CVPixelBufferLockBaseAddress(dst, 0) != kCVReturnSuccess) return -4;
+    uint8_t *yp = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dst, 0);
+    uint8_t *uvp = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dst, 1);
+    size_t ys = CVPixelBufferGetBytesPerRowOfPlane(dst, 0);
+    size_t uvs = CVPixelBufferGetBytesPerRowOfPlane(dst, 1);
+    if (!yp || !uvp) { CVPixelBufferUnlockBaseAddress(dst, 0); return -5; }
+    uint32_t wc = (uint32_t)(w >> 1), hc = (uint32_t)(h >> 1);
+    uint32_t txCnt = pitch >> 4;
+    size_t yPlane = (size_t)pitch * rows * 5u / 4u;
+    for (uint32_t py = 0; py < hc; py++) {
+        uint32_t ty = py >> 4;
+        uint32_t ry2 = (py & 15u) * 2u;
+        uint32_t ySub = ry2 >> 2;
+        uint32_t yr4 = ry2 & 3u;
+        uint32_t cry = py & 15u;
+        uint32_t cSub = cry >> 2;
+        uint32_t cr4 = cry & 3u;
+        size_t tileRow = (size_t)ty * txCnt;
+        for (uint32_t px = 0; px < wc; px++) {
+            uint32_t tx = px >> 3;
+            uint32_t col2 = (px & 7u) * 2u;
+            const uint8_t *yssub = raw + (tileRow + tx) * 640u + (size_t)ySub * 80u;
+            const uint8_t *cssub = raw + yPlane + (tileRow + tx) * 320u + (size_t)cSub * 80u;
+            uint32_t yx = px * 2u, yy = py * 2u;
+            uint16_t *yr0 = (uint16_t *)(yp + (size_t)yy * ys);
+            uint16_t *yr1 = (uint16_t *)(yp + (size_t)(yy + 1u) * ys);
+            uint16_t *uvrow = (uint16_t *)(uvp + (size_t)py * uvs);
+            #define MTST_SAMPLE(sub, r4, c) ({ \
+                uint32_t _msb = (sub)[16u + (r4) * 16u + (c)]; \
+                uint32_t _lsb = ((sub)[(c)] >> ((r4) * 2u)) & 3u; \
+                (uint16_t)(((_msb << 2) | _lsb) << 6); })
+            yr0[yx]     = MTST_SAMPLE(yssub, yr4, col2);
+            yr0[yx + 1] = MTST_SAMPLE(yssub, yr4, col2 + 1u);
+            yr1[yx]     = MTST_SAMPLE(yssub, yr4 + 1u, col2);
+            yr1[yx + 1] = MTST_SAMPLE(yssub, yr4 + 1u, col2 + 1u);
+            uvrow[px * 2u]     = MTST_SAMPLE(cssub, cr4, col2);
+            uvrow[px * 2u + 1u] = MTST_SAMPLE(cssub, cr4, col2 + 1u);
+            #undef MTST_SAMPLE
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(dst, 0);
+    return 0;
+}
+
 #define VCPVT_M2CS_PITCH 1920u
 #define VCPVT_M2CS_ROWS  1088u
 #define VCPVT_M2CS_RAW   3146048u
@@ -183,6 +246,8 @@ static int detile_dispatch(const uint8_t *raw, size_t raw_len, const hk_vt_plan_
         return detile_m21s(g_m2cs_yuv, sizeof(g_m2cs_yuv),
                            VCPVT_M2CS_PITCH, VCPVT_M2CS_ROWS, dst);
     }
+    if (pl->layout == HK_VT_LAYOUT_MTST)
+        return detile_mtst_p010(raw, raw_len, pl->pitch, pl->rows, dst);
     return -10;
 }
 
@@ -194,6 +259,35 @@ static void on_vcp_frame(void *refcon, int32_t status, uint32_t info, IOSurfaceR
     CVPixelBufferRef dst = NULL;
     CVReturn cr = pool ? CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dst) : -1;
     if (cr || !dst) { vlog("VCPVT: pool=%p cr=%d dst=%p\n", pool, cr, dst); hk_vt_vt_surface_release(g_vcp, surf, HK_VT_HOLD_CLIENT); return; }
+    if (g_plan.layout == HK_VT_LAYOUT_MTST) {
+        OSType pf = CVPixelBufferGetPixelFormatType(dst);
+        if (pf != kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange &&
+            pf != kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) {
+            CFRelease(dst); dst = NULL;
+            NSDictionary *attrs = @{ (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{} };
+            CVReturn cr2 = CVPixelBufferCreate(kCFAllocatorDefault, g_plan.pic_w, g_plan.pic_h,
+                kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                (__bridge CFDictionaryRef)attrs, &dst);
+            if (cr2 || !dst) {
+                vlog("VCPVT: 10b fallback poolfmt=%#x cr2=%d dst=%p\n", (unsigned)pf, cr2, dst);
+                hk_vt_vt_surface_release(g_vcp, surf, HK_VT_HOLD_CLIENT); return;
+            }
+            vlog("VCPVT: 10b fallback poolfmt=%#x -> x420 %ux%u\n", (unsigned)pf,
+                 CVPixelBufferGetWidth(dst), CVPixelBufferGetHeight(dst));
+        }
+        CVBufferSetAttachment(dst, kCVImageBufferColorPrimariesKey,
+            kCVImageBufferColorPrimaries_ITU_R_2020, kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(dst, kCVImageBufferTransferFunctionKey,
+            kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(dst, kCVImageBufferYCbCrMatrixKey,
+            kCVImageBufferYCbCrMatrix_ITU_R_2020, kCVAttachmentMode_ShouldPropagate);
+        if (g_hdr_mastering)
+            CVBufferSetAttachment(dst, kCVImageBufferMasteringDisplayColorVolumeKey,
+                g_hdr_mastering, kCVAttachmentMode_ShouldPropagate);
+        if (g_hdr_cll)
+            CVBufferSetAttachment(dst, kCVImageBufferContentLightLevelInfoKey,
+                g_hdr_cll, kCVAttachmentMode_ShouldPropagate);
+    }
     IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
     const uint8_t *base = (const uint8_t*)IOSurfaceGetBaseAddress(surf);
     int dr = base ? detile_dispatch(base, g_rawbytes, &g_plan, dst) : -6;
@@ -297,16 +391,46 @@ static uint32_t build_ext(CMSampleBufferRef sb, const uint8_t *raw, size_t blen,
     return (uint32_t)o;
 }
 
-static int vcp_init_once(const uint8_t *ext, uint32_t ext_len, uint32_t w, uint32_t h, int dynamic) {
+static uint32_t build_ext_hevc(CMSampleBufferRef sb, const uint8_t *raw, size_t blen,
+                               int lenb, const uint8_t *au, size_t au_len) {
+    (void)raw; (void)blen; (void)lenb;
+    CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(sb);
+    if (!fd || !au || au_len == 0u) return 0;
+    const uint8_t *ps[3] = { NULL, NULL, NULL };
+    size_t pn[3] = { 0, 0, 0 };
+    size_t count = 0; int nh = 0;
+    const uint8_t *p0 = NULL; size_t n0 = 0;
+    if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fd, 0, &p0, &n0, &count, &nh) != noErr ||
+        count < 3u) return 0;
+    for (size_t i = 0; i < 3u; i++) {
+        const uint8_t *pp = NULL; size_t nn = 0; size_t cc = 0; int hh = 0;
+        if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fd, i, &pp, &nn, &cc, &hh) != noErr ||
+            !pp || nn == 0u) return 0;
+        ps[i] = pp; pn[i] = nn;
+    }
+    size_t o = 0;
+    for (size_t i = 0; i < 3u; i++) {
+        if (pn[i] > sizeof(g_extbuf) - o - 4u) { vlog("VCPVT: hevc ext overflow ps=%zu\n", pn[i]); return 0; }
+        g_extbuf[o++] = 0; g_extbuf[o++] = 0; g_extbuf[o++] = 0; g_extbuf[o++] = 1;
+        memcpy(g_extbuf + o, ps[i], pn[i]); o += pn[i];
+    }
+    if (au_len > sizeof(g_extbuf) - o) { vlog("VCPVT: hevc ext overflow au=%zu\n", au_len); return 0; }
+    memcpy(g_extbuf + o, au, au_len); o += au_len;
+    return (uint32_t)o;
+}
+
+static int vcp_init_once(const uint8_t *ext, uint32_t ext_len, uint32_t w, uint32_t h,
+                         hk_vt_codec_t codec, uint32_t bitdepth, int dynamic) {
     if (g_vcp_ready) return 0;
     if (g_vcp_failed) return -1;
     hk_vt_format_t f;
     memset(&f, 0, sizeof(f));
-    f.codec = HK_VT_CODEC_H264;
-    f.width = w; f.height = h; f.bitdepth = 8; f.max_au_bytes = 65536;
+    f.codec = codec;
+    f.width = w; f.height = h; f.bitdepth = bitdepth; f.max_au_bytes = 65536;
     if (dynamic && ext && ext_len) { f.extradata = ext; f.extradata_len = ext_len; }
     int32_t rc = hk_vt_vt_create(&g_vcp, &f, on_vcp_frame, NULL);
-    vlog("VCPVT: create %s %ux%u ext=%u rc=%d\n", dynamic ? "dyn" : "fixture", w, h, ext_len, rc);
+    vlog("VCPVT: create %s %s %ux%u@%u ext=%u rc=%d\n", dynamic ? "dyn" : "fixture",
+         codec == HK_VT_CODEC_HEVC ? "hevc" : "h264", w, h, bitdepth, ext_len, rc);
     const hk_vt_plan_t *pl = rc == 0 ? hk_vt_vt_plan(g_vcp) : NULL;
     if (rc || !pl) {
         g_vcp_failed = 1; return -1;
@@ -325,6 +449,12 @@ static int vcp_init_once(const uint8_t *ext, uint32_t ext_len, uint32_t w, uint3
         (pl->pitch != VCPVT_M2CS_PITCH || pl->rows != VCPVT_M2CS_ROWS ||
          pl->raw_bytes != VCPVT_M2CS_RAW)) {
         vlog("VCPVT: M2CS plan mismatch pitch=%u rows=%u raw=%u\n",
+             pl->pitch, pl->rows, pl->raw_bytes);
+        g_vcp_failed = 1; return -1;
+    }
+    if (pl->layout == HK_VT_LAYOUT_MTST &&
+        (pl->pitch != 1280u || pl->rows != 768u || pl->raw_bytes != 1843200u)) {
+        vlog("VCPVT: MTST plan mismatch pitch=%u rows=%u raw=%u\n",
              pl->pitch, pl->rows, pl->raw_bytes);
         g_vcp_failed = 1; return -1;
     }
@@ -350,11 +480,28 @@ static OSStatus my_decode80_locked(void *obj, uint64_t x1, CMSampleBufferRef sb,
     if (!bb || blen == 0 || blen > sizeof(raw)) { vlog("VCPVT: bad bb blen=%zu\n", blen); return -12909; }
     if (CMBlockBufferCopyDataBytes(bb, 0, blen, raw) != noErr) return -12909;
     CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(sb);
+    uint32_t subtype = fd ? CMFormatDescriptionGetMediaSubType(fd) : 0u;
+    bool hevc = (subtype == 0x68766331u || subtype == 0x68657631u); /* 'hvc1' / 'hev1' */
+    if (hevc && fd) {
+        CFDictionaryRef ext = CMFormatDescriptionGetExtensions(fd);
+        CFDataRef md = ext ? (CFDataRef)CFDictionaryGetValue(ext, kCMFormatDescriptionExtension_MasteringDisplayColorVolume) : NULL;
+        CFDataRef cll = ext ? (CFDataRef)CFDictionaryGetValue(ext, kCMFormatDescriptionExtension_ContentLightLevelInfo) : NULL;
+        if (md && CFGetTypeID(md) == CFDataGetTypeID() && CFDataGetLength(md) == 24) {
+            if (g_hdr_mastering) CFRelease(g_hdr_mastering);
+            g_hdr_mastering = (CFDataRef)CFRetain(md);
+        }
+        if (cll && CFGetTypeID(cll) == CFDataGetTypeID() && CFDataGetLength(cll) == 4) {
+            if (g_hdr_cll) CFRelease(g_hdr_cll);
+            g_hdr_cll = (CFDataRef)CFRetain(cll);
+        }
+    }
     int lenb = 4;
     if (fd) {
         const uint8_t *ps = NULL; size_t pn = 0, pc = 0; int nh = 0;
-        if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, 0, &ps, &pn, &pc, &nh) == noErr &&
-            nh >= 1 && nh <= 4)
+        OSStatus psst = hevc
+            ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fd, 0, &ps, &pn, &pc, &nh)
+            : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, 0, &ps, &pn, &pc, &nh);
+        if (psst == noErr && nh >= 1 && nh <= 4)
             lenb = nh;
     }
     size_t w = 0, o = 0; int is_idr = 0;
@@ -362,51 +509,75 @@ static OSStatus my_decode80_locked(void *obj, uint64_t x1, CMSampleBufferRef sb,
         uint32_t nl = 0;
         for (int k = 0; k < lenb; k++) nl = (nl << 8) | raw[o + (size_t)k];
         if (nl == 0u || o + (size_t)lenb + nl > blen) break;
-        uint8_t nt = raw[o + (size_t)lenb] & 0x1f;
-        if (nt == 5) is_idr = 1;
-        if (nt == 1 || nt == 5) {
-            if (w + 4u + nl > sizeof(au)) { vlog("VCPVT: au overflow\n"); return -12909; }
-            au[w]=0; au[w+1]=0; au[w+2]=0; au[w+3]=1; w += 4;
-            memcpy(au + w, raw + o + (size_t)lenb, nl); w += nl;
+        if (hevc) {
+            uint8_t nt = (uint8_t)((raw[o + (size_t)lenb] >> 1) & 0x3fu);
+            if (nt >= 16u && nt <= 23u) is_idr = 1; /* IRAP */
+            if (nt < 32u) { /* VCL only: drop VPS/SPS/PPS/SEI/AUD */
+                if (w + 4u + nl > sizeof(au)) { vlog("VCPVT: hevc au overflow\n"); return -12909; }
+                au[w]=0; au[w+1]=0; au[w+2]=0; au[w+3]=1; w += 4;
+                memcpy(au + w, raw + o + (size_t)lenb, nl); w += nl;
+            }
+        } else {
+            uint8_t nt = raw[o + (size_t)lenb] & 0x1f;
+            if (nt == 5) is_idr = 1;
+            if (nt == 1 || nt == 5) {
+                if (w + 4u + nl > sizeof(au)) { vlog("VCPVT: au overflow\n"); return -12909; }
+                au[w]=0; au[w+1]=0; au[w+2]=0; au[w+3]=1; w += 4;
+                memcpy(au + w, raw + o + (size_t)lenb, nl); w += nl;
+            }
         }
         o += (size_t)lenb + nl;
     }
     if (!g_vcp_ready) {
         CMVideoDimensions dim = fd ? CMVideoFormatDescriptionGetDimensions(fd) : (CMVideoDimensions){0,0};
-        bool is720 = (dim.width == 1280 && dim.height == 720);
-        bool is1080 = (dim.width == 1920 && dim.height == 1080);
-        if (!is720 && !is1080) {
-            vlog("VCPVT: unsupported dims %dx%d\n", (int)dim.width, (int)dim.height);
-            return -12911;
-        }
-        if (!is_idr) { vlog("VCPVT: waiting for first IDR (non-idr sample)\n"); return -12909; }
-        int kind = -1;
-        uint32_t elen = build_ext(sb, raw, blen, lenb, au, w, &kind);
-        int dynamic = 0;
-        if (is1080) {
-            /* 1080p is always dynamic: the 720p baseline fixture SPS/PPS
-             * cannot describe a 1920x1080 stream. */
-            if (kind < 0 || elen == 0u) {
-                vlog("VCPVT: 1080p missing SPS/PPS/IDR ext kind=%d elen=%u\n", kind, elen);
-                return -12909;
+        if (hevc) {
+            if (dim.width != 1280 || dim.height != 720) {
+                vlog("VCPVT: unsupported HEVC dims %dx%d\n", (int)dim.width, (int)dim.height);
+                return -12911;
             }
-            dynamic = 1;
-        } else if (kind == 0) {
-            if (elen == 0u) { vlog("VCPVT: dynamic ext build failed sps/pps/au overflow\n"); return -12909; }
-            dynamic = 1;
-        } else if (kind < 0) {
-            vlog("VCPVT: format desc has no SPS/PPS; using fixture open\n");
+            if (!is_idr) { vlog("VCPVT: waiting for first HEVC IRAP (non-IDR sample)\n"); return -12909; }
+            if (w == 0u) { vlog("VCPVT: HEVC sample has no VCL NALs\n"); return -12909; }
+            uint32_t elen = build_ext_hevc(sb, raw, blen, lenb, au, w);
+            if (elen == 0u) { vlog("VCPVT: HEVC missing VPS/SPS/PPS/IRAP ext\n"); return -12909; }
+            if (vcp_init_once(g_extbuf, elen, (uint32_t)dim.width, (uint32_t)dim.height,
+                              HK_VT_CODEC_HEVC, 10u, 1))
+                return -12911;
+        } else {
+            bool is720 = (dim.width == 1280 && dim.height == 720);
+            bool is1080 = (dim.width == 1920 && dim.height == 1080);
+            if (!is720 && !is1080) {
+                vlog("VCPVT: unsupported dims %dx%d\n", (int)dim.width, (int)dim.height);
+                return -12911;
+            }
+            if (!is_idr) { vlog("VCPVT: waiting for first IDR (non-idr sample)\n"); return -12909; }
+            int kind = -1;
+            uint32_t elen = build_ext(sb, raw, blen, lenb, au, w, &kind);
+            int dynamic = 0;
+            if (is1080) {
+                if (kind < 0 || elen == 0u) {
+                    vlog("VCPVT: 1080p missing SPS/PPS/IDR ext kind=%d elen=%u\n", kind, elen);
+                    return -12909;
+                }
+                dynamic = 1;
+            } else if (kind == 0) {
+                if (elen == 0u) { vlog("VCPVT: dynamic ext build failed sps/pps/au overflow\n"); return -12909; }
+                dynamic = 1;
+            } else if (kind < 0) {
+                vlog("VCPVT: format desc has no SPS/PPS; using fixture open\n");
+            }
+            if (vcp_init_once(g_extbuf, elen, (uint32_t)dim.width, (uint32_t)dim.height,
+                              HK_VT_CODEC_H264, 8u, dynamic))
+                return -12911;
         }
-        if (vcp_init_once(g_extbuf, elen, (uint32_t)dim.width, (uint32_t)dim.height, dynamic))
-            return -12911;
     }
     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
     uint64_t pts_ms = (uint64_t)(CMTimeGetSeconds(pts) * 1000.0 + 0.5);
     int32_t rc = hk_vt_vt_decode_au(g_vcp, au, w, pts_ms);
     int32_t frc = rc == 0 ? hk_vt_vt_finish(g_vcp) : rc;
     if (g_dec_calls <= 4 || (g_dec_calls % 30) == 0)
-        vlog("VCPVT: dec#%d idr=%d blen=%zu au=%zu pts=%llu rc=%d fin=%d frames=%d good=%d emit=%d\n",
-             g_dec_calls, is_idr, blen, w, (unsigned long long)pts_ms, rc, frc, g_vcp_frames, g_vcp_good, g_emit_ok);
+        vlog("VCPVT: dec#%d %s idr=%d blen=%zu au=%zu pts=%llu rc=%d fin=%d frames=%d good=%d emit=%d\n",
+             g_dec_calls, hevc ? "hevc" : "h264", is_idr, blen, w, (unsigned long long)pts_ms,
+             rc, frc, g_vcp_frames, g_vcp_good, g_emit_ok);
     return rc ? rc : (g_vcp_frames > 0 ? 0 : -12909);
 }
 
@@ -417,24 +588,43 @@ static OSStatus my_decode80(void *obj, uint64_t x1, CMSampleBufferRef sb, uint64
     return st;
 }
 
+static int g_vt_dumped_h264, g_vt_dumped_hevc;
+static void patch_vt_vtable(void *objptr, uint8_t *vtbuf, const char *tag, size_t decode_off) {
+    if (!objptr || !vtbuf) return;
+    void **obj = (void **)objptr;
+    void **orig_vt = (void **)obj[3];
+    int *dump_flag = (strcmp(tag, "hevc") == 0) ? &g_vt_dumped_hevc : &g_vt_dumped_h264;
+    if (!*dump_flag) {
+        *dump_flag = 1;
+        vlog("VCPVT: %s obj[0..5]=%p %p %p %p %p %p vt=%p\n", tag, obj[0], obj[1], obj[2], obj[3], obj[4], obj[5], orig_vt);
+        for (int di = 0; di <= 0x100; di += 8)
+            vlog("VCPVT: %s vt[%#x]=%p\n", tag, di, orig_vt[di / 8]);
+    }
+    memcpy(vtbuf, orig_vt, 0x1000);
+    uintptr_t delta = (uintptr_t)vtbuf - (uintptr_t)orig_vt;
+    for (int i = 1; i <= 2; i++) {
+        uintptr_t v = ((uintptr_t *)vtbuf)[i];
+        if (v >= (uintptr_t)orig_vt && v < (uintptr_t)orig_vt + 0x1000)
+            ((uintptr_t *)vtbuf)[i] = v + delta;
+    }
+    ((void **)vtbuf)[decode_off / 8] = (void *)my_decode80;
+    obj[3] = vtbuf;
+    vlog("VCPVT: %s patched vtable off=%#zx orig=%p copy=%p delta=%ld\n", tag, decode_off, orig_vt, vtbuf, (long)delta);
+}
+
 static OSStatus my_factory(uint32_t codec, CFAllocatorRef alloc, void **out) {
     g_fac_calls++;
     OSStatus st = g_orig(codec, alloc, out);
     vlog("VCPVT: factory#%d codec=%#x st=%d obj=%p\n", g_fac_calls, codec, (int)st, out ? *out : NULL);
-    if (st == 0 && out && *out) {
-        void **obj = (void**)*out;
-        void **orig_vt = (void**)obj[3];
-        memcpy(g_vtable, orig_vt, 0x1000);
-        uintptr_t delta = (uintptr_t)g_vtable - (uintptr_t)orig_vt;
-        for (int i = 1; i <= 2; i++) {
-            uintptr_t v = ((uintptr_t*)g_vtable)[i];
-            if (v >= (uintptr_t)orig_vt && v < (uintptr_t)orig_vt + 0x1000)
-                ((uintptr_t*)g_vtable)[i] = v + delta;
-        }
-        ((void**)g_vtable)[0x80/8] = (void*)my_decode80;
-        obj[3] = g_vtable;
-        vlog("VCPVT: patched vtable orig=%p copy=%p delta=%ld\n", orig_vt, g_vtable, (long)delta);
-    }
+    if (st == 0 && out && *out) patch_vt_vtable(*out, g_vtable, "h264", 0x80);
+    return st;
+}
+
+static OSStatus my_hevc_factory(uint32_t codec, CFAllocatorRef alloc, void **out) {
+    g_hevc_fac_calls++;
+    OSStatus st = g_hevc_orig ? g_hevc_orig(codec, alloc, out) : -1;
+    vlog("VCPVT: hevc factory#%d codec=%#x st=%d obj=%p\n", g_hevc_fac_calls, codec, (int)st, out ? *out : NULL);
+    if (st == 0 && out && *out) patch_vt_vtable(*out, g_hevc_vtable, "hevc", 0xf0);
     return st;
 }
 
@@ -443,20 +633,44 @@ static void vcpvt_init(void) {
     const char *name = getprogname();
     if (!name || strcmp(name, "mediaserverd") != 0) return;
     vlog("\nVCPVT: ctor in mediaserverd pid=%d\n", getpid());
-    void *h = dlopen("/System/Library/VideoCodecs/H264SW.videocodec", RTLD_NOW | RTLD_GLOBAL);
-    void *regsym = h ? dlsym(h, "VCPAVCRegisterDecoder") : NULL;
-    if (!regsym) { vlog("VCPVT: H264SW dlopen=%p regsym=%p err=%s\n", h, regsym, dlerror()); return; }
-    uintptr_t base = (uintptr_t)regsym - 0xffc0;
-    g_orig = (CreateCB)(base + 0xfee4);
     p_getpool = (CVPixelBufferPoolRef(*)(void*))dlsym(RTLD_DEFAULT, "VTDecoderSessionGetPixelBufferPool");
     p_emit = (OSStatus(*)(void*,void*,OSStatus,uint32_t,CVPixelBufferRef))dlsym(RTLD_DEFAULT, "VTDecoderSessionEmitDecodedFrame");
-    vlog("VCPVT: base=%p origCB=%p getpool=%p emit=%p\n", (void*)base, (void*)g_orig, p_getpool, p_emit);
     void *apfn = dlsym(RTLD_DEFAULT, "VTApplyRestrictions");
     if (apfn) ((int(*)(uint32_t))apfn)(1);
     void *regfn = dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo");
     void *ksym = dlsym(RTLD_DEFAULT, "kVTVideoDecoder_IsHardwareAccelerated");
     CFStringRef key = ksym ? *(CFStringRef*)ksym : NULL;
     NSDictionary *info = key ? @{ (__bridge NSString*)key : @YES } : @{};
-    OSStatus rs = regfn ? ((OSStatus(*)(uint32_t, CFDictionaryRef, CreateCB))regfn)(0x61766331, (__bridge CFDictionaryRef)info, my_factory) : -1;
-    vlog("VCPVT: VTApplyRestrictions=%p regfn=%p key=%p regst=%d\n", apfn, regfn, key, (int)rs);
+
+    void *h = dlopen("/System/Library/VideoCodecs/H264SW.videocodec", RTLD_NOW | RTLD_GLOBAL);
+    void *avc_reg = h ? dlsym(h, "VCPAVCRegisterDecoder") : NULL;
+    if (avc_reg) {
+        uintptr_t base = (uintptr_t)avc_reg - 0xffc0;
+        g_orig = (CreateCB)(base + 0xfee4);
+        vlog("VCPVT: h264 base=%p origCB=%p getpool=%p emit=%p\n", (void*)base, (void*)g_orig, p_getpool, p_emit);
+        OSStatus rs = regfn ? ((OSStatus(*)(uint32_t, CFDictionaryRef, CreateCB))regfn)(
+            0x61766331, (__bridge CFDictionaryRef)info, my_factory) : -1;
+        vlog("VCPVT: VTApplyRestrictions=%p regfn=%p key=%p avc_regst=%d\n", apfn, regfn, key, (int)rs);
+    } else {
+        vlog("VCPVT: H264SW dlopen=%p regsym=%p err=%s\n", h, avc_reg, dlerror());
+    }
+
+    void *h2 = dlopen("/System/Library/VideoCodecs/VCPHEVC.videocodec", RTLD_NOW | RTLD_GLOBAL);
+    void *hevc_reg = h2 ? dlsym(h2, "VCPHEVCRegisterDecoder") : NULL;
+    if (hevc_reg && regfn) {
+        Dl_info di;
+        if (dladdr(hevc_reg, &di) && di.dli_fbase) {
+            g_hevc_orig = (CreateCB)((uintptr_t)di.dli_fbase + 0x32ec);
+            OSStatus r1 = ((OSStatus(*)(uint32_t, CFDictionaryRef, CreateCB))regfn)(
+                0x68766331, (__bridge CFDictionaryRef)info, my_hevc_factory); /* 'hvc1' */
+            OSStatus r2 = ((OSStatus(*)(uint32_t, CFDictionaryRef, CreateCB))regfn)(
+                0x68657631, (__bridge CFDictionaryRef)info, my_hevc_factory); /* 'hev1' */
+            vlog("VCPVT: hevc fbase=%p origCB=%p hvc1=%d hev1=%d\n",
+                 di.dli_fbase, (void*)g_hevc_orig, (int)r1, (int)r2);
+        } else {
+            vlog("VCPVT: hevc dladdr failed reg=%p\n", hevc_reg);
+        }
+    } else {
+        vlog("VCPVT: VCPHEVC dlopen=%p regsym=%p\n", h2, hevc_reg);
+    }
 }

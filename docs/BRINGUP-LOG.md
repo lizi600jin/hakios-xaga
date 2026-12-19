@@ -833,3 +833,13 @@ CoreAnimation: Failed to initialize Metal or OpenGLES contexts!
 - 真机探针确认 `/System/Library/VideoCodecs/VCPHEVC.videocodec` 可从 dyld cache `dlopen` 成功；导出符号 `VCPHEVCRegisterDecoder`（相对库基址偏移 `0xa2a0`）。
 - 反汇编其注册 block：`VTRegisterVideoDecoderWithInfo` 传入 fourcc `'hvc1'`（`0x68766331`）与原始 factory 回调位于库基址 **`+0x32ec`**（对应 H264SW 的 `+0xfee4` 模式）；后续 libvcpvt HEVC 扩展可直接使用该 factory 偏移，无需猜测。
 - HEVC VT 路径仍待实现：`hvc1`/`hev1` 参数集提取、2 字节 NAL 头过滤、MTST→P010/PixelBufferPool 10-bit 输出与 HDR10 附件。
+
+## 2026-12-19 20:20 — HEVC VT 用户态接入定位（boot-1407 待真机）
+- VCPHEVC vtable 取证：`StartSession=+0xe8`(0xb518)、`DecodeFrame=+0xf0`(0xb650，内部 0x125c 使用 CMSampleBufferGetDataBuffer)、`property=+0xf8`(0x11fc)，与 H264 的 `+0x78/+0x80/+0x88` 不同；此前覆写 `+0x80` 为空槽，故 `my_decode80` 不被调用。
+- `libvcpvt.m`：修正 HEVC decode slot 为 `+0xf0`；MTST→P010 CPU detile 输出路径增加 10-bit `x420` 自建缓冲 fallback、BT.2020/PQ/BT.2020 matrix 附件及 MasteringDisplayColorVolume/ContentLightLevelInfo 传播。
+- 离线验证：`run_all_staging_tests.sh` 47/47 PASS；`detile_mtst_p010` host ASan/UBSan PASS；用 `test720_hevc10_hdr10.mp4` 的 hvcC 实参构造 extradata，通过内核 `hk_vcp_stream_ext_validate_hevc` host 校验=1。
+- 构建 root-1372 / boot-1407（kernel-1402，sha256 `7121806979d3195857dbbf8ded6c08346d97e2cdc09193ae876c70e8db9b59c1`，verify+repro PASS），待设备 USB 恢复后刷入并跑 `avplay_vt_probe test720_hevc10_hdr10.mp4`。
+
+## 2026-12-19 20:03 — boot-1408 离线加固与自动接管
+- `libvcpvt.m` HDR 扩展字典值增加 `CFGetTypeID == CFDataGetTypeID` 前置检查，避免异常扩展类型先调用 `CFDataGetLength`；重新编译 `libvcpvt.dylib` 通过，构建 `root-1373.apfs`（apfsck clean，541 entries read back）与 `boot-1408.img`（sha256 `e2360d72642e44bd805173fcedcd83b8cf8269134d7b14ee12ef1b98dd6045be`，verify+repro PASS）。
+- 设备 USB 仍不稳定（曾短暂 0e8d:0003 后消失）；后台监控已切换为 boot-1408，设备一旦出现 adb/fastboot 即自动刷入并跑 HDR10 HEVC AVPlayer 验证（日志 `/tmp/autoresume1407.log`）。
