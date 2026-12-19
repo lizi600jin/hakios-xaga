@@ -761,3 +761,10 @@ CoreAnimation: Failed to initialize Metal or OpenGLES contexts!
 - 结果：AVC 720p 正常序列 `300/300` 全部出帧（1280x720 BGRA），耗时 857.9 ms（约 350 fps，软件解码路径）；重复 Au1 的非法序列 100 发送中 67 出帧并出现 `-8969` 坏数据。系统 VideoToolbox 当前已具备可用的 H.264 软件解码基线，后续可据此做 AVFoundation/AVPlayer 播放接入或用 VCP 硬件解码替换/加速。
 - 新探针 `tree/userland/src/avf_play_probe.m`（AVAssetReader/AVPlayer 测试）与 `test720.mp4` 已准备，尚未在真机上运行：上传期间 ECM 无 ARP/HAKID 无响应（USB 描述符仍为 HakiOS phone，gadget link up），设备疑似内核挂起/panic，需物理重启方可继续。
 - 设备当前仍刷着 boot-1395，未恢复原厂 boot_a；恢复后需从 `/home/lizi/IOS/hakios-mtk/backup/boot_a_hyperos2_ksu_20261209.img` 回刷并校验 SHA-256 `a02030232fe1080d6345f1ff5f1552ca2b773f747fa2d2c86133b9f3adad99a8`。
+
+#### A3-P2 真实 MP4 经 AVFoundation 解封装 → VCP 硬件解码（boot-1395，2026-12-19）
+- 新增 `tree/userland/src/avf_vcp_probe.m`：`AVAssetReaderTrackOutput`（outputSettings=nil，压缩样本）读取 MP4，将 AVCC 长度前缀 NAL 转为 Annex-B（仅提交 VCL NAL type 1/5），逐帧走 `hk_vt_vt_decode_au` 持久 VCP STREAM。
+- 关键兼容约束：当前 `stream-open-720` 固件会话由 `kVcpMulti720Au0` 预置 Baseline 3.1 SPS/PPS；真机测试流须使用 `ffmpeg -c:v libx264 -profile:v baseline -level:v 3.1 -pix_fmt yuv420p -qp 28 -g 30 -bf 0 -x264-params ref=1:scenecut=0`（SPS/PPS 与固件预置一致），且 AU 不得重复携带 SPS/PPS。
+- 误投 High Profile / 带 SPS/PPS 的 AU 会触发固件意外回调 `0xc005`，随后 `stream-close deinit_rc=-15`、同 boot 无法恢复；已通过重启冷清 VCP 恢复，测试后回刷原厂 boot_a 并校验 SHA-256 `a0203023...d99a8`。
+- 真机 `avf_vcp_probe /private/var/hakios/test720_b2.mp4 90` PASS：`samples=91 sent=90 keyframes=3 cb_ok=90 cb_err=0 distinct=90 finish=0 last_pts=2967`；`vcpctl status` 关闭后 `READY_SEEN_AND_STOPPED_COLD err=0`。
+- 时序探针 30 帧：VCP decode 总 `321.1ms`，平均 `10.7ms/frame`，最大 `35.1ms`（约 93fps 平均，满足 720p30 实时）；同轮 `AVAssetReader copyNextSampleBuffer` 耗时 `8656.3ms`，AVFoundation 解封装/启动是当前耗时主因，非 VCP 解码。
