@@ -3342,8 +3342,11 @@ hakios_mt6895_vcp_init(void)
 		printf("vcp: cdevsw_add failed\n");
 		return;
 	}
-	if (devfs_make_node(makedev(gVcpMajor, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL,
-	    0600, VCP_DEV_NAME) == NULL) {
+	/* Group mobile (gid 501): mediaserverd runs as UserName=mobile and opens
+	 * /dev/hakios-vcp from the injected VideoToolbox decoder.  Keep it 0660
+	 * rather than 0666 so only root and mobile can issue VCP ioctls. */
+	if (devfs_make_node(makedev(gVcpMajor, 0), DEVFS_CHAR, UID_ROOT, 501,
+	    0660, VCP_DEV_NAME) == NULL) {
 		printf("vcp: devfs_make_node /dev/%s failed\n", VCP_DEV_NAME);
 		return;
 	}

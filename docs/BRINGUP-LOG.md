@@ -792,3 +792,9 @@ CoreAnimation: Failed to initialize Metal or OpenGLES contexts!
   - 结论：AVPlayer 远程解码链路（mediaserverd 注入 `avc1` VT decoder → VCP 硬解 → CPU M21S→420v → VT emit → AVPlayer 输出）真机贯通。
 - 待持久化：`kern.exec_inject` 追加、`/dev/hakios-vcp` 权限 0666 均仅当次 boot 有效；后续需改 rootfs `/etc/inject.conf` 并评估内核 cdev 权限/调用方白名单，避免全局 0666。
 - 新增探针/工具源码（`tree/userland/src/`）：`libvcpvt.m`、`avplay_vt_probe.m`、`vt_mp4_probe.m`、`vt_vcp_probe.m`、`vt_tab.c`、`vt_tramp.S`、`setinject.c`、`vcp_devfix.c`、`hk_procs.c`、`metal_test.m`。
+
+#### VCP 权限与注入持久化准备（boot-1397 镜像已打包，待真机启动）
+- `hakios.mt6895_vcp.c`：`/dev/hakios-vcp` 从 `UID_ROOT/GID_WHEEL/0600` 改为 `UID_ROOT/gid 501(mobile)/0660`，允许以 `UserName=mobile` 运行的 `mediaserverd` 打开 VCP，而不再需要启动后手动 `chmod 0666`；root 仍可访问，普通第三方 uid 无权限。
+- 新增 `kernel-1397`（sha256 `4b28fde3a8ffc852...`）与 `root-1363.apfs`：ramdisk 内 `/redwood/lib/libvcpvt.dylib` 已内置注入库，`/etc/inject.conf` 增加 `/redwood/lib/libvcpvt.dylib mediaserverd` 行，重启后自动注入 `mediaserverd`（无需运行时 `setinject` 或 `/private/var/hakios/libvcpvt.dylib`）。
+- `root-1363.apfs` 通过 `check-image.py`（apfsck clean + 541 entries read back）；`boot-1397.img` 通过 `pack_xaga.py verify` 与 `--check-repro`，sha256 `20dcc4a2ab083f214b55e996ffeb957a1423ff48f5ad67263f39112a6c4d28e9`，boot-args 与 boot-1396 一致（含 `ufs_native=1 metal=1`），loader 复用 `loader-1396`。
+- 待真机验证：手动启动 boot-1397 后确认 `/dev/hakios-vcp` 为 `root:501 0660`、`vcpvt.log` 自动出现 `ctor in mediaserverd`，并再次跑 AVPlayer 90 帧链路；之后可删除手动 `setinject`/`chmod` 步骤。未自动刷入/重启，现设备仍运行 boot-1396。
