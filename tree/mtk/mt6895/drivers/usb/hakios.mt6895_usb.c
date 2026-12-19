@@ -846,8 +846,39 @@ static unsigned usb_setups;
 static unsigned usb_descriptors;
 static bool usb_configured;
 static volatile bool usb_quiesced;
-static volatile bool usb_disconnected;
-static volatile uint64_t usb_reconnect_at;
+
+/*
+ * Hotplug / VBUS recovery state machine.
+ *
+ * The port has no VBUS interrupt wired up: detach is only visible through the
+ * controller's DISCONN_INTR latch (or through the absence of the host after
+ * boot).  A host also refuses to re-enumerate a device that never dropped its
+ * D+ pullup.  Recovery therefore pulses SOFT_CONN with exponential backoff
+ * while the link is down, and re-asserts the VBUS force bits that take-over
+ * needs (clearing them makes the phy drop D+).  It never issues a device or
+ * PHY reset: the bring-up log shows that path clears OTG_STS.VBUS_VALID,
+ * which software cannot restore.
+ *
+ * Only usb_thread mutates this state; usb_quiesce() sets usb_quiesced and the
+ * thread observes it at every step that touches the pullup.
+ */
+enum usb_hotplug_state {
+	USB_HOTPLUG_WAITING = 0,        /* pullup asserted, no host activity yet */
+	USB_HOTPLUG_CONNECTED,          /* host reset / SOF / configured; no probing */
+	USB_HOTPLUG_DISCONNECTED,       /* detach seen; pullup pulses with backoff */
+	USB_HOTPLUG_QUIESCED,           /* handed off; never touch the port again */
+};
+
+#define USB_HOTPLUG_PULLDOWN_US    20000u  /* >= 10 ms so the host sees the detach */
+#define USB_HOTPLUG_BACKOFF_MIN_MS 250u
+#define USB_HOTPLUG_BACKOFF_MAX_MS 2000u
+#define USB_HOTPLUG_PROBE_GRACE_MS 500u    /* first retry only if host was silent */
+#define USB_HOTPLUG_LOG_EVERY      8u      /* throttle retry logging */
+
+static volatile uint8_t usb_hotplug_state = USB_HOTPLUG_WAITING;
+static uint32_t usb_hotplug_attempts;
+static uint32_t usb_hotplug_backoff_ms = USB_HOTPLUG_BACKOFF_MIN_MS;
+static uint64_t usb_hotplug_next_at;
 
 /* Complete a control request with no data stage. */
 static void
@@ -3254,6 +3285,162 @@ usb_take_over(void)
  * watching after 2.5 seconds and the host-side result was indistinguishable from "the port
  * never came up".
  */
+static uint64_t
+usb_hotplug_delay_ticks(uint32_t ms)
+{
+	uint64_t ticks = 0;
+
+	nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &ticks);
+	return ticks;
+}
+
+static void
+usb_hotplug_arm_retry(uint64_t now, uint32_t delay_ms)
+{
+	usb_hotplug_next_at = now + usb_hotplug_delay_ticks(delay_ms);
+}
+
+static void
+usb_hotplug_set_state(uint8_t state, uint64_t now, uint32_t delay_ms)
+{
+	usb_hotplug_state = state;
+	usb_hotplug_attempts = 0;
+	usb_hotplug_backoff_ms = USB_HOTPLUG_BACKOFF_MIN_MS;
+	if (delay_ms != 0u) {
+		usb_hotplug_arm_retry(now, delay_ms);
+	}
+}
+
+static void
+usb_hotplug_init(void)
+{
+	uint64_t now = mach_absolute_time();
+
+	usb_hotplug_set_state(USB_HOTPLUG_WAITING, now, USB_HOTPLUG_PROBE_GRACE_MS);
+}
+
+static void
+usb_hotplug_enter_disconnected(void)
+{
+	uint64_t now = mach_absolute_time();
+
+	/* Probe immediately: the cable may already be plugged back in. */
+	usb_hotplug_set_state(USB_HOTPLUG_DISCONNECTED, now, 0u);
+	usb_hotplug_next_at = now;
+}
+
+static void
+usb_hotplug_note_connected(const char *why)
+{
+	uint8_t prev = usb_hotplug_state;
+	uint32_t attempts = usb_hotplug_attempts;
+
+	if (prev == USB_HOTPLUG_QUIESCED || usb_quiesced) {
+		return;
+	}
+	usb_hotplug_set_state(USB_HOTPLUG_CONNECTED, 0u, 0u);
+	usb_hotplug_next_at = 0u;
+	if (prev != USB_HOTPLUG_CONNECTED) {
+		printf("usb: hotplug connected (%s), attempts %u\n", why, attempts);
+	}
+}
+
+static void
+usb_hotplug_note_vbus_attach(void)
+{
+	uint64_t now = mach_absolute_time();
+
+	/* VBUS appeared but the host has not reset us yet: give it a grace period. */
+	if (usb_quiesced || usb_hotplug_state == USB_HOTPLUG_CONNECTED ||
+	    usb_hotplug_state == USB_HOTPLUG_QUIESCED) {
+		return;
+	}
+	usb_hotplug_state = USB_HOTPLUG_WAITING;
+	usb_hotplug_attempts = 0;
+	usb_hotplug_backoff_ms = USB_HOTPLUG_BACKOFF_MIN_MS;
+	usb_hotplug_arm_retry(now, USB_HOTPLUG_PROBE_GRACE_MS);
+}
+
+/*
+ * Periodic recovery step, called from usb_thread with a fresh timestamp.
+ * Safe against quiesce: usb_quiesced is checked before and after the pullup
+ * low phase, and quiesce waits longer than the low phase before clearing the
+ * pullup itself, so a pulse can never re-assert SOFT_CONN after handoff.
+ */
+static void
+usb_hotplug_recover_tick(uint64_t now)
+{
+	uint32_t pm, misc;
+	uint32_t backoff;
+
+	if (usb_quiesced) {
+		if (usb_hotplug_state != USB_HOTPLUG_QUIESCED) {
+			usb_hotplug_state = USB_HOTPLUG_QUIESCED;
+			usb_hotplug_next_at = 0u;
+		}
+		return;
+	}
+	if (usb_hotplug_state == USB_HOTPLUG_QUIESCED) {
+		return;
+	}
+	if (usb_configured && usb_hotplug_state != USB_HOTPLUG_CONNECTED) {
+		usb_hotplug_note_connected("configured");
+	}
+	if (usb_hotplug_state == USB_HOTPLUG_CONNECTED) {
+		return;
+	}
+	if (now < usb_hotplug_next_at) {
+		return;
+	}
+	if (usb_mac == 0) {
+		return;
+	}
+
+	/*
+	 * Re-assert the VBUS force bits take-over depends on.  They are never
+	 * cleared here; losing them is what makes the phy drop D+ with no way
+	 * to recover VBUS_VALID through software.
+	 */
+	misc = mac_rd(U3D_MISC_CTRL);
+	if ((misc & (MISC_VBUS_FRC_EN | MISC_VBUS_ON)) !=
+	    (MISC_VBUS_FRC_EN | MISC_VBUS_ON)) {
+		mac_set(U3D_MISC_CTRL, MISC_VBUS_FRC_EN | MISC_VBUS_ON);
+	}
+
+	/* Drop the D+ pullup long enough for the host to register a detach. */
+	mac_clear(U3D_POWER_MANAGEMENT, SOFT_CONN);
+	delay(USB_HOTPLUG_PULLDOWN_US);
+	if (!usb_quiesced) {
+		mac_set(U3D_POWER_MANAGEMENT, SOFT_CONN | SUSPENDM_ENABLE);
+	}
+
+	usb_hotplug_attempts++;
+	backoff = usb_hotplug_backoff_ms;
+	/* Measure the next interval from the end of the low phase, not its start. */
+	usb_hotplug_arm_retry(mach_absolute_time(), backoff);
+	if (backoff < USB_HOTPLUG_BACKOFF_MAX_MS) {
+		backoff *= 2u;
+		if (backoff > USB_HOTPLUG_BACKOFF_MAX_MS) {
+			backoff = USB_HOTPLUG_BACKOFF_MAX_MS;
+		}
+	}
+	usb_hotplug_backoff_ms = backoff;
+
+	if (usb_hotplug_attempts <= 3u ||
+	    (usb_hotplug_attempts % USB_HOTPLUG_LOG_EVERY) == 0u) {
+		pm = mac_rd(U3D_POWER_MANAGEMENT);
+		printf("usb: hotplug retry %u state %u; power %#x softconn %u; "
+		    "otg sts %#x [vbus %u]; misc %#x [vbus frc %u on %u]\n",
+		    usb_hotplug_attempts, (unsigned)usb_hotplug_state, pm,
+		    (pm & SOFT_CONN) ? 1u : 0u,
+		    ippc_rd(OTG_STS),
+		    (ippc_rd(OTG_STS) & SSUSB_VBUS_VALID) ? 1u : 0u,
+		    mac_rd(U3D_MISC_CTRL),
+		    (mac_rd(U3D_MISC_CTRL) & MISC_VBUS_FRC_EN) ? 1u : 0u,
+		    (mac_rd(U3D_MISC_CTRL) & MISC_VBUS_ON) ? 1u : 0u);
+	}
+}
+
 static bool
 usb_service_once(uint32_t intr, uint32_t *seenp)
 {
@@ -3285,9 +3472,8 @@ usb_service_once(uint32_t intr, uint32_t *seenp)
 
 	if (intr & DISCONN_INTR) {
 		usb_full_reset_state();
-		usb_disconnected = true;
-		usb_reconnect_at = mach_absolute_time();
-		printf("usb: disconnected; cleaned state\n");
+		usb_hotplug_enter_disconnected();
+		printf("usb: disconnected; cleaned state, hotplug recovery armed\n");
 	}
 
 	if (intr & RESET_INTR) {
@@ -3296,12 +3482,22 @@ usb_service_once(uint32_t intr, uint32_t *seenp)
 		 * piece of host-visible state so a replug re-enumerates from scratch.
 		 */
 		usb_full_reset_state();
-		usb_disconnected = false;
+		usb_hotplug_note_connected("bus reset");
 		mac_set(U3D_POWER_MANAGEMENT, SOFT_CONN | SUSPENDM_ENABLE);
 		printf("usb: reset; ep0 csr %#x maxpacket %u opstate %#x speed %u\n",
 		    mac_rd(U3D_EP0CSR), mac_rd(U3D_EP0CSR) & EP0_MAXPKTSZ_MSK,
 		    mac_rd(U3D_USB20_OPSTATE),
 		    SSUSB_DEV_SPEED(mac_rd(U3D_DEVICE_CONF)));
+	}
+
+	if (intr & CONN_INTR) {
+		/* VBUS came back; let the host reset us before probing again. */
+		usb_hotplug_note_vbus_attach();
+	}
+	if ((intr & SOF_INTR) != 0u &&
+	    (intr & (DISCONN_INTR | RESET_INTR)) == 0u &&
+	    usb_hotplug_state != USB_HOTPLUG_CONNECTED) {
+		usb_hotplug_note_connected("sof");
 	}
 
 	/*
@@ -3443,28 +3639,29 @@ usb_thread(__unused void *parameter, __unused wait_result_t result)
 	usb_probe();
 	usb_take_over();
 	usb_watch_events();
+	usb_hotplug_init();
 
 	for (;;) {
 		uint32_t conf;
 
 		/*
+		 * After quiesce the port belongs to the next loader. Stop touching
+		 * it: the old recovery loop used to re-assert SOFT_CONN here and
+		 * fight the handoff.
+		 */
+		if (usb_quiesced) {
+			delay_for_interval(100, NSEC_PER_MSEC);
+			continue;
+		}
+
+		/*
 		 * MTP/ECM cable hotplug recovery: host controllers rarely reset a port
 		 * that already sees a stale pullup, and this driver has no VBUS IRQ.
-		 * While disconnected, pulse SOFT_CONN so any replug gets a fresh
-		 * attach/reset even if the controller missed DISCONN.
+		 * While disconnected (or while the host has not answered the initial
+		 * pullup), pulse SOFT_CONN with bounded exponential backoff so any
+		 * replug gets a fresh attach/reset even if the controller missed DISCONN.
 		 */
-		if (usb_disconnected) {
-			uint64_t now = mach_absolute_time();
-			if (now >= usb_reconnect_at) {
-				uint64_t step;
-
-				mac_clear(U3D_POWER_MANAGEMENT, SOFT_CONN);
-				delay(2);
-				mac_set(U3D_POWER_MANAGEMENT, SOFT_CONN | SUSPENDM_ENABLE);
-				nanoseconds_to_absolutetime(500u * NSEC_PER_MSEC, &step);
-				usb_reconnect_at = now + step;
-			}
-		}
+		usb_hotplug_recover_tick(mach_absolute_time());
 
 		/*
 		 * Trial798: keep servicing the port for the whole run, not just the first three
@@ -3486,6 +3683,9 @@ usb_thread(__unused void *parameter, __unused wait_result_t result)
 		nanoseconds_to_absolutetime(250u * NSEC_PER_USEC, &grace_ticks);
 
 		for (unsigned i = 0; i < 50u; i++) {
+			if (usb_quiesced) {
+				break;
+			}
 			/*
 			 * Trial804e: usb_service_once() returns void. Trial799 gave it a bool return and
 			 * that worked; the Trial802 rewrite dropped the return without dropping the use,
@@ -3595,8 +3795,14 @@ void
 hakios_mt6895_usb_quiesce(void)
 {
 	usb_quiesced = true;
+	usb_hotplug_state = USB_HOTPLUG_QUIESCED;
 	__asm__ volatile ("dsb sy" ::: "memory");
-	delay(5000);                    /* let an in-flight service pass finish */
+	/*
+	 * Wait out the longest in-flight recovery pulse (pullup low + restore)
+	 * and a service pass before clearing the pullup ourselves, so the pulse
+	 * cannot re-assert SOFT_CONN after handoff.
+	 */
+	delay(USB_HOTPLUG_PULLDOWN_US + 5000u);
 
 	if (usb_mac != 0) {
 		mac_clear(U3D_DEVICE_CONTROL, DC_SESSION);
@@ -3654,13 +3860,15 @@ cdc_ctrl_sysctl SYSCTL_HANDLER_ARGS
 	snprintf(buf, sizeof(buf),
 	    "cdc_ctrl: mode=CDC-ECM cfg=%d setups=%u desc=%u "
 	    "ep2(rx=%u tx=%u zlp=%u passes=%llu rx_seen=%llu) "
-	    "usb_ro(mapped=%d speed=%u addr=%u opstate=0x%x vbus=%u) ro=1",
+	    "usb_ro(mapped=%d speed=%u addr=%u opstate=0x%x vbus=%u) "
+	    "hotplug(state=%u retries=%u) ro=1",
 	    (int)usb_configured, usb_setups, usb_descriptors,
 	    ep2_rx_packets, ep2_tx_packets, ep2_zlp_count,
 	    (unsigned long long)gUsbPasses, (unsigned long long)gUsbRxSeen,
 	    (int)hw_mapped, (unsigned)SSUSB_DEV_SPEED(dev_conf),
 	    (unsigned)((dev_conf & DEV_ADDR_MSK) >> 24), opstate,
-	    (unsigned)((otg_sts & SSUSB_VBUS_VALID) != 0u));
+	    (unsigned)((otg_sts & SSUSB_VBUS_VALID) != 0u),
+	    (unsigned)usb_hotplug_state, usb_hotplug_attempts);
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
 
