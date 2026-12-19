@@ -152,6 +152,43 @@ int hk_vt_vcpdev_stream_open_ext(void *ctx, uint32_t codec, uint32_t width,
     return 0;
 }
 
+int hk_vt_vcpdev_stream_open_v2(void *ctx, uint32_t codec, uint32_t width,
+                                 uint32_t height, uint32_t bitdepth,
+                                 const uint8_t *extradata, size_t ext_len,
+                                 hk_vt_open_info_t *info_out) {
+    hk_vt_vcpdev_t *d = (hk_vt_vcpdev_t *)ctx;
+    if (!d || !d->opened) return -EINVAL;
+    if (!extradata || ext_len == 0u || ext_len > (size_t)HK_VCP_STREAM_MAX_AU_BYTES)
+        return -EINVAL;
+    struct hakios_vcp_stream_open_v2 req;
+    memset(&req, 0, sizeof(req));
+    req.abi_version = HAKIOS_VCP_STREAM_OPEN_V2_ABI;
+    req.codec = codec;
+    req.width = width;
+    req.height = height;
+    req.bitdepth = bitdepth;
+    req.extradata_ptr = (uint64_t)(uintptr_t)extradata;
+    req.extradata_len = (uint32_t)ext_len;
+    int rc = vcpdev_ioctl(d, VCPIOC_STREAM_OPEN_V2, &req);
+    if (rc != 0) return rc;
+    if (req.session_id == 0u || req.state != HK_VCP_STREAM_STATE_READY)
+        return req.status < 0 ? req.status : -EIO;
+    if (req.fourcc == 0u || req.pic_w == 0u || req.pic_h == 0u ||
+        req.buf_w == 0u || req.buf_h == 0u || req.raw_bytes == 0u) {
+        d->session_id = req.session_id;
+        (void)hk_vt_vcpdev_stream_close(d);
+        return -EIO;
+    }
+    d->session_id = req.session_id;
+    if (info_out) {
+        info_out->fourcc = req.fourcc;
+        info_out->pic_w = req.pic_w; info_out->pic_h = req.pic_h;
+        info_out->buf_w = req.buf_w; info_out->buf_h = req.buf_h;
+        info_out->raw_bytes = req.raw_bytes;
+    }
+    return 0;
+}
+
 int hk_vt_vcpdev_stream_submit(void *ctx, const uint8_t *au, size_t len, uint64_t pts) {
     hk_vt_vcpdev_t *d = (hk_vt_vcpdev_t *)ctx;
     if (!d || !d->opened || d->session_id == 0u) return -ENOTCONN;
@@ -173,7 +210,8 @@ int hk_vt_vcpdev_submit_au(void *ctx, const uint8_t *au, size_t len, uint64_t pt
     return hk_vt_vcpdev_stream_submit(ctx, au, len, pts);
 }
 
-long hk_vt_vcpdev_stream_read_frame(void *ctx, uint8_t *dst, size_t cap, uint32_t *fb_index) {
+long hk_vt_vcpdev_stream_read_frame_meta(void *ctx, uint8_t *dst, size_t cap,
+                                         hk_vt_frame_meta_t *meta) {
     hk_vt_vcpdev_t *d = (hk_vt_vcpdev_t *)ctx;
     if (!d || !d->opened || d->session_id == 0u) return -ENOTCONN;
     if (!dst || cap == 0u) return -EINVAL;
@@ -185,11 +223,26 @@ long hk_vt_vcpdev_stream_read_frame(void *ctx, uint8_t *dst, size_t cap, uint32_
     req.dst_len = (uint32_t)cap;
     req.dst_ptr = (uint64_t)(uintptr_t)dst;
     int rc = vcpdev_ioctl(d, VCPIOC_STREAM_READ_FRAME, &req);
-    if (fb_index) *fb_index = req.fb_index;
+    if (meta) {
+        meta->bytes = req.bytes;
+        meta->fb_index = req.fb_index;
+        meta->fb_display = req.fb_display;
+        meta->fourcc = req.fourcc;
+        meta->pic_w = req.pic_w; meta->pic_h = req.pic_h;
+        meta->buf_w = req.buf_w; meta->buf_h = req.buf_h;
+    }
     if (rc != 0) return (req.bytes > 0u && rc == -EOVERFLOW) ? -(long)req.bytes : rc;
     if (req.bytes == 0u) return -EIO;
     if (req.bytes > cap) return -EOVERFLOW;
     return (long)req.bytes;
+}
+
+long hk_vt_vcpdev_stream_read_frame(void *ctx, uint8_t *dst, size_t cap, uint32_t *fb_index) {
+    hk_vt_frame_meta_t meta;
+    memset(&meta, 0, sizeof(meta));
+    long got = hk_vt_vcpdev_stream_read_frame_meta(ctx, dst, cap, &meta);
+    if (fb_index) *fb_index = meta.fb_index;
+    return got;
 }
 
 int hk_vt_vcpdev_stream_close(void *ctx) {

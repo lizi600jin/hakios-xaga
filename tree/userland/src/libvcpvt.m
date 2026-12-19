@@ -18,6 +18,7 @@ static uint8_t g_vtable[0x1000] __attribute__((aligned(4096)));
 
 static hk_vt_vt_session_t *g_vcp;
 static uint32_t g_pitch, g_rows, g_rawbytes;
+static hk_vt_plan_t g_plan;
 static int g_vcp_failed, g_vcp_ready, g_fac_calls, g_vcp_frames, g_vcp_good, g_emit_ok, g_dec_calls;
 static void *g_sessionRef;
 static void *g_frameRefCon;
@@ -33,12 +34,15 @@ static void vlog(const char *fmt, ...) {
     if (fd >= 0) { write(fd, line, n); close(fd); }
 }
 
-static int detile_m21s(const uint8_t *raw, uint32_t sw, uint32_t sh, CVPixelBufferRef dst) {
+static int detile_m21s(const uint8_t *raw, size_t raw_len, uint32_t sw, uint32_t sh, CVPixelBufferRef dst) {
     OSType fmt = CVPixelBufferGetPixelFormatType(dst);
     if (fmt != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange && fmt != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) return -1;
     if (CVPixelBufferGetPlaneCount(dst) != 2) return -2;
+    if (!raw || sw == 0u || sh == 0u || (sw & 15u) || (sh & 31u)) return -3;
     size_t w = CVPixelBufferGetWidth(dst), h = CVPixelBufferGetHeight(dst);
     if (!w || !h || (w & 1) || (h & 1) || w > sw || h > sh) return -3;
+    size_t yplane_need = (size_t)sw * (size_t)sh;
+    if (raw_len < yplane_need + yplane_need / 2u) return -3;
     if (CVPixelBufferLockBaseAddress(dst, 0) != kCVReturnSuccess) return -4;
     uint8_t *yp = (uint8_t*)CVPixelBufferGetBaseAddressOfPlane(dst, 0);
     uint8_t *uvp = (uint8_t*)CVPixelBufferGetBaseAddressOfPlane(dst, 1);
@@ -69,6 +73,119 @@ static int detile_m21s(const uint8_t *raw, uint32_t sw, uint32_t sh, CVPixelBuff
     return 0;
 }
 
+/* CPU expansion of the kernel M2CS (1920x1088) block layout into M21S, ported
+ * from hakios_m2cs.inc (same codeword/predictor math, C instead of C++). */
+static uint32_t m2_take(const uint8_t *raw, uint32_t *pos, uint32_t end, uint32_t bits) {
+    uint32_t cursor = *pos;
+    if (cursor + bits > end) { *pos = end + 1u; return 0u; }
+    *pos = cursor + bits;
+    uint32_t b = cursor >> 3;
+    uint32_t pair = (uint32_t)raw[b ^ 15u] << 8;
+    uint32_t offset = cursor & 7u;
+    if (offset + bits > 8u) pair |= raw[(b + 1u) ^ 15u];
+    return (pair >> (16u - offset - bits)) & ((1u << bits) - 1u);
+}
+
+static int m2_delta(const uint8_t *raw, uint32_t *pos, uint32_t end, uint32_t k) {
+    uint32_t q = 0u;
+    while (q < k + 7u && m2_take(raw, pos, end, 1u)) ++q;
+    if (!q) {
+        int m = (int)m2_take(raw, pos, end, k - 1u);
+        return (m && m2_take(raw, pos, end, 1u)) ? -m : m;
+    }
+    uint32_t rest = q == k + 7u ? (k >= 4u ? 7u : 8u) : k;
+    uint32_t n = (q << k) + m2_take(raw, pos, end, rest);
+    int magnitude = (int)(n >> 1);
+    return (n & 1u) ? -magnitude : magnitude;
+}
+
+static uint32_t m2_component(const uint8_t *raw, uint8_t *dst, uint32_t pos, uint32_t end,
+                             uint32_t base, uint32_t step) {
+    uint32_t k = 1u + m2_take(raw, &pos, end, 3u);
+    int seed = (int)m2_take(raw, &pos, end, 8u);
+    uint32_t a = 0u, b = 0u, c = 0u, d = 0u;
+    uint32_t width = 16u / step;
+    for (uint32_t row = 0u; row < 4u; ++row) {
+        int upperRight = 0, right = 0;
+        for (uint32_t j = 0u; j < width; ++j) {
+            uint32_t prev = step == 1u ? d : b;
+            int up = (int)(prev >> 24);
+            int value = seed;
+            if (k != 8u && (row || j)) {
+                int pred = row ? up : right;
+                if (row && j) {
+                    int low = up < right ? up : right;
+                    int high = up + right - low;
+                    int corner = upperRight;
+                    if (j + 1u < width && (corner < low || corner > high))
+                        corner = (int)((prev >> 16) & 255u);
+                    pred = corner < low ? low : (corner > high ? high : up + right - corner);
+                }
+                value = (pred + m2_delta(raw, &pos, end, k)) & 255;
+            }
+            dst[base + row * 16u + (width - 1u - j) * step] = (uint8_t)value;
+            upperRight = up;
+            right = value;
+            d = (d << 8) | (c >> 24);
+            c = (c << 8) | (b >> 24);
+            b = (b << 8) | (a >> 24);
+            a = (a << 8) | (uint32_t)value;
+        }
+    }
+    return pos;
+}
+
+static int m2_expand(const uint8_t *raw, uint8_t *dst, uint32_t idx) {
+    bool chroma = idx >= 32640u;
+    uint32_t table = chroma ? 3141760u : 3133440u;
+    uint32_t n = chroma ? idx - 32640u : idx;
+    uint32_t code = (uint32_t)raw[table + n / 4u] >> ((n & 2u) * 2u);
+    uint32_t first = 16u + 16u * (code & 3u);
+    uint32_t len = (idx & 1u) ? 16u + 16u * ((code >> 2u) & 3u) : first;
+    uint32_t src = (idx / 2u) * 128u + ((idx & 1u) ? first : 0u);
+    uint32_t base = idx * 64u;
+    if (len == 64u) {
+        memcpy(dst + base, raw + src, 64u);
+        return 0;
+    }
+    uint32_t bit = src * 8u, end = bit + len * 8u;
+    if (chroma) bit = m2_component(raw, dst, bit, end, base + 1u, 2u);
+    bit = m2_component(raw, dst, bit, end, base, chroma ? 2u : 1u);
+    return bit > end ? 1 : 0;
+}
+
+#define VCPVT_M2CS_PITCH 1920u
+#define VCPVT_M2CS_ROWS  1088u
+#define VCPVT_M2CS_RAW   3146048u
+static uint8_t g_m2cs_yuv[VCPVT_M2CS_PITCH * VCPVT_M2CS_ROWS * 3u / 2u];
+
+static const char *vcpvt_layout_name(uint32_t layout) {
+    if (layout == HK_VT_LAYOUT_M21S) return "M21S";
+    if (layout == HK_VT_LAYOUT_M2CS) return "M2CS";
+    if (layout == HK_VT_LAYOUT_MTST) return "MTST";
+    return "UNKNOWN";
+}
+
+/* Detile using the exact pitch/rows/raw_bytes reported by the kernel plan
+ * (never a hard-coded 1280x720 layout). */
+static int detile_dispatch(const uint8_t *raw, size_t raw_len, const hk_vt_plan_t *pl,
+                           CVPixelBufferRef dst) {
+    if (!raw || !pl) return -1;
+    if (pl->layout == HK_VT_LAYOUT_M21S)
+        return detile_m21s(raw, raw_len, pl->pitch, pl->rows, dst);
+    if (pl->layout == HK_VT_LAYOUT_M2CS) {
+        if (pl->pitch != VCPVT_M2CS_PITCH || pl->rows != VCPVT_M2CS_ROWS ||
+            raw_len < VCPVT_M2CS_RAW)
+            return -7;
+        for (uint32_t idx = 0u; idx < 48960u; ++idx) {
+            if (m2_expand(raw, g_m2cs_yuv, idx)) return -9;
+        }
+        return detile_m21s(g_m2cs_yuv, sizeof(g_m2cs_yuv),
+                           VCPVT_M2CS_PITCH, VCPVT_M2CS_ROWS, dst);
+    }
+    return -10;
+}
+
 static void on_vcp_frame(void *refcon, int32_t status, uint32_t info, IOSurfaceRef surf, uint64_t pts) {
     (void)refcon; (void)info;
     g_vcp_frames++;
@@ -79,7 +196,7 @@ static void on_vcp_frame(void *refcon, int32_t status, uint32_t info, IOSurfaceR
     if (cr || !dst) { vlog("VCPVT: pool=%p cr=%d dst=%p\n", pool, cr, dst); hk_vt_vt_surface_release(g_vcp, surf, HK_VT_HOLD_CLIENT); return; }
     IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
     const uint8_t *base = (const uint8_t*)IOSurfaceGetBaseAddress(surf);
-    int dr = base ? detile_m21s(base, g_pitch, g_rows, dst) : -6;
+    int dr = base ? detile_dispatch(base, g_rawbytes, &g_plan, dst) : -6;
     IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
     hk_vt_vt_surface_release(g_vcp, surf, HK_VT_HOLD_CLIENT);
     if (g_vcp_frames <= 3 || (g_vcp_frames % 30) == 0)
@@ -114,7 +231,8 @@ static pthread_mutex_t g_dec_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Build Annex-B SPS+PPS+AU extradata.  *kind_out: -1 = no parameter sets
  * (caller keeps legacy fixture open), 1 = matches built-in fixture SPS/PPS,
  * 0 = dynamic stream that must use STREAM_OPEN_EXT. */
-static uint32_t build_ext(CMSampleBufferRef sb, const uint8_t *au, size_t au_len, int *kind_out) {
+static uint32_t build_ext(CMSampleBufferRef sb, const uint8_t *raw, size_t blen, int lenb,
+                          const uint8_t *au, size_t au_len, int *kind_out) {
     *kind_out = -1;
     CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(sb);
     if (!fd) return 0;
@@ -135,11 +253,46 @@ static uint32_t build_ext(CMSampleBufferRef sb, const uint8_t *au, size_t au_len
         vlog("VCPVT: ext overflow sps=%zu pps=%zu au=%zu\n", sps_n, pps_n, au_len);
         return 0;
     }
+    /* Keep leading SEI(6)/AUD(9) NALs that precede the first VCL NAL: the
+     * verified 1080p au0 order is SPS(7)+PPS(8)+SEI(6)+IDR(5), and the
+     * kernel validator accepts (but does not require) that sequence. */
+    size_t pre_total = 0;
+    if (raw && lenb >= 1 && lenb <= 4) {
+        size_t o = 0; int stop = 0;
+        while (!stop && o + (size_t)lenb <= blen) {
+            uint32_t nl = 0;
+            for (int k = 0; k < lenb; k++) nl = (nl << 8) | raw[o + (size_t)k];
+            if (nl == 0u || o + (size_t)lenb + nl > blen) break;
+            uint8_t nt = raw[o + (size_t)lenb] & 0x1f;
+            if (nt == 1 || nt == 5 || nt == 7 || nt == 8) stop = 1;
+            else if (nt == 6 || nt == 9) pre_total += 4u + nl;
+            o += (size_t)lenb + nl;
+        }
+        if (pre_total > sizeof(g_extbuf) - 8u - sps_n - pps_n - au_len) {
+            vlog("VCPVT: ext SEI skipped (overflow %zu)\n", pre_total);
+            pre_total = 0;
+        }
+    }
     size_t o = 0;
     g_extbuf[o++]=0; g_extbuf[o++]=0; g_extbuf[o++]=0; g_extbuf[o++]=1;
     memcpy(g_extbuf + o, sps, sps_n); o += sps_n;
     g_extbuf[o++]=0; g_extbuf[o++]=0; g_extbuf[o++]=0; g_extbuf[o++]=1;
     memcpy(g_extbuf + o, pps, pps_n); o += pps_n;
+    if (pre_total > 0u) {
+        size_t r = 0; int stop = 0;
+        while (!stop && r + (size_t)lenb <= blen) {
+            uint32_t nl = 0;
+            for (int k = 0; k < lenb; k++) nl = (nl << 8) | raw[r + (size_t)k];
+            if (nl == 0u || r + (size_t)lenb + nl > blen) break;
+            uint8_t nt = raw[r + (size_t)lenb] & 0x1f;
+            if (nt == 1 || nt == 5 || nt == 7 || nt == 8) stop = 1;
+            else if (nt == 6 || nt == 9) {
+                g_extbuf[o++]=0; g_extbuf[o++]=0; g_extbuf[o++]=0; g_extbuf[o++]=1;
+                memcpy(g_extbuf + o, raw + r + (size_t)lenb, nl); o += nl;
+            }
+            r += (size_t)lenb + nl;
+        }
+    }
     memcpy(g_extbuf + o, au, au_len); o += au_len;
     return (uint32_t)o;
 }
@@ -158,10 +311,28 @@ static int vcp_init_once(const uint8_t *ext, uint32_t ext_len, uint32_t w, uint3
     if (rc || !pl) {
         g_vcp_failed = 1; return -1;
     }
-    g_rows = pl->rows; g_rawbytes = pl->raw_bytes;
-    g_pitch = (pl->raw_bytes / 3u * 2u) / pl->rows;
-    vlog("VCPVT: plan pixfmt=%#x layout=%#x pitch=%u rows=%u raw=%u -> m21s pitch=%u rows=%u\n",
-         pl->pixfmt, pl->layout, pl->pitch, pl->rows, pl->raw_bytes, g_pitch, g_rows);
+    if (pl->pitch == 0u || pl->rows == 0u || pl->raw_bytes == 0u) {
+        vlog("VCPVT: bad plan pitch=%u rows=%u raw=%u\n", pl->pitch, pl->rows, pl->raw_bytes);
+        g_vcp_failed = 1; return -1;
+    }
+    uint64_t need = (uint64_t)pl->pitch * (uint64_t)pl->rows * 3ull / 2ull;
+    if ((uint64_t)pl->raw_bytes < need) {
+        vlog("VCPVT: plan raw=%u smaller than pitch*rows*3/2=%llu\n",
+             pl->raw_bytes, (unsigned long long)need);
+        g_vcp_failed = 1; return -1;
+    }
+    if (pl->layout == HK_VT_LAYOUT_M2CS &&
+        (pl->pitch != VCPVT_M2CS_PITCH || pl->rows != VCPVT_M2CS_ROWS ||
+         pl->raw_bytes != VCPVT_M2CS_RAW)) {
+        vlog("VCPVT: M2CS plan mismatch pitch=%u rows=%u raw=%u\n",
+             pl->pitch, pl->rows, pl->raw_bytes);
+        g_vcp_failed = 1; return -1;
+    }
+    g_plan = *pl;
+    g_rows = pl->rows; g_rawbytes = pl->raw_bytes; g_pitch = pl->pitch;
+    vlog("VCPVT: plan %s fcc=%#x pixfmt=%#x layout=%#x pitch=%u rows=%u raw=%u pic=%ux%u buf=%ux%u\n",
+         vcpvt_layout_name(pl->layout), pl->fourcc, pl->pixfmt, pl->layout,
+         g_pitch, g_rows, g_rawbytes, pl->pic_w, pl->pic_h, pl->buf_w, pl->buf_h);
     g_vcp_ready = 1;
     return 0;
 }
@@ -202,15 +373,25 @@ static OSStatus my_decode80_locked(void *obj, uint64_t x1, CMSampleBufferRef sb,
     }
     if (!g_vcp_ready) {
         CMVideoDimensions dim = fd ? CMVideoFormatDescriptionGetDimensions(fd) : (CMVideoDimensions){0,0};
-        if (dim.width != 1280 || dim.height != 720) {
+        bool is720 = (dim.width == 1280 && dim.height == 720);
+        bool is1080 = (dim.width == 1920 && dim.height == 1080);
+        if (!is720 && !is1080) {
             vlog("VCPVT: unsupported dims %dx%d\n", (int)dim.width, (int)dim.height);
             return -12911;
         }
         if (!is_idr) { vlog("VCPVT: waiting for first IDR (non-idr sample)\n"); return -12909; }
         int kind = -1;
-        uint32_t elen = build_ext(sb, au, w, &kind);
+        uint32_t elen = build_ext(sb, raw, blen, lenb, au, w, &kind);
         int dynamic = 0;
-        if (kind == 0) {
+        if (is1080) {
+            /* 1080p is always dynamic: the 720p baseline fixture SPS/PPS
+             * cannot describe a 1920x1080 stream. */
+            if (kind < 0 || elen == 0u) {
+                vlog("VCPVT: 1080p missing SPS/PPS/IDR ext kind=%d elen=%u\n", kind, elen);
+                return -12909;
+            }
+            dynamic = 1;
+        } else if (kind == 0) {
             if (elen == 0u) { vlog("VCPVT: dynamic ext build failed sps/pps/au overflow\n"); return -12909; }
             dynamic = 1;
         } else if (kind < 0) {

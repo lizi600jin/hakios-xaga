@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "hakios_vt_bridge.h"
 
 /*
  * POSIX transport for /dev/hakios-vcp used by hakios_vt_bridge.
@@ -34,11 +35,20 @@ int  hk_vt_vcpdev_stream_open(void *ctx, uint32_t codec, uint32_t width,
 int  hk_vt_vcpdev_stream_open_ext(void *ctx, uint32_t codec, uint32_t width,
                                   uint32_t height, uint32_t bitdepth,
                                   const uint8_t *extradata, size_t ext_len);
+/* 1080p dynamic open returning the kernel's exact VSI/fb plan metadata.
+ * Returns -EOPNOTSUPP/-ENOTTY when the running kernel lacks OPEN_V2. */
+int  hk_vt_vcpdev_stream_open_v2(void *ctx, uint32_t codec, uint32_t width,
+                                 uint32_t height, uint32_t bitdepth,
+                                 const uint8_t *extradata, size_t ext_len,
+                                 hk_vt_open_info_t *info_out);
 int  hk_vt_vcpdev_stream_submit(void *ctx, const uint8_t *au, size_t len, uint64_t pts);
 int  hk_vt_vcpdev_submit_au(void *ctx, const uint8_t *au, size_t len, uint64_t pts);
 int  hk_vt_vcpdev_stream_close(void *ctx);
 /* Returns raw frame bytes copied, or negative errno/VCP_ERR_*. */
 long hk_vt_vcpdev_stream_read_frame(void *ctx, uint8_t *dst, size_t cap, uint32_t *fb_index);
+/* Same read but also returns the exact per-frame VSI metadata. */
+long hk_vt_vcpdev_stream_read_frame_meta(void *ctx, uint8_t *dst, size_t cap,
+                                         hk_vt_frame_meta_t *meta);
 
 void hk_vt_vcpdev_close(hk_vt_vcpdev_t *d);
 

@@ -65,13 +65,29 @@ typedef struct {
     hk_vt_codec_t codec;
     uint32_t width, height, bitdepth;
     uint32_t max_au_bytes;
-    /* Optional caller-supplied Annex-B SPS+PPS+IDR (H.264 720p).  NULL/0 keeps
-     * the original built-in fixture stream-open path. */
+    /* Optional caller-supplied Annex-B parameter sets + first IDR/AU
+     * (H.264 720p/1080p).  NULL/0 keeps the built-in fixture stream-open path. */
     const uint8_t *extradata;
     uint32_t extradata_len;
 } hk_vt_format_t;
 
 /* Kernel transport. Real impl: hakios_vt_vcpdev.c (POSIX open/write/read on /dev/hakios-vcp). */
+typedef struct {
+    uint32_t fourcc;
+    uint32_t pic_w, pic_h;
+    uint32_t buf_w, buf_h;
+    uint32_t raw_bytes;
+} hk_vt_open_info_t;
+
+typedef struct {
+    uint32_t bytes;
+    uint32_t fb_index;
+    uint32_t fb_display;
+    uint32_t fourcc;
+    uint32_t pic_w, pic_h;
+    uint32_t buf_w, buf_h;
+} hk_vt_frame_meta_t;
+
 typedef struct {
     void *ctx;
     int  (*command)(void *ctx, const char *cmd, char *reply, size_t reply_cap);   /* 0 or -errno */
@@ -83,6 +99,12 @@ typedef struct {
     long (*stream_read_frame)(void *ctx, uint8_t *dst, size_t cap); /* latest decoded raw FB or -errno */
     int  (*stream_open_ext)(void *ctx, const hk_vt_format_t *fmt,
                             const uint8_t *ext, size_t ext_len); /* optional extradata open */
+    /* Appended optional ops: legacy initializers leave these NULL. */
+    int  (*stream_open_v2)(void *ctx, const hk_vt_format_t *fmt,
+                           const uint8_t *ext, size_t ext_len,
+                           hk_vt_open_info_t *info);            /* exact-plan open (1080p) */
+    long (*stream_read_frame_meta)(void *ctx, uint8_t *dst, size_t cap,
+                                   hk_vt_frame_meta_t *meta);   /* read frame + exact VSI meta */
 } hk_vt_ops_t;
 
 typedef struct {
@@ -93,6 +115,11 @@ typedef struct {
     uint32_t raw_bytes;         /* bytes of one decoder FB the GPU stage reads */
     bool     hdr10;             /* chain HKEncodeHDR10P010ToP3 for display */
     const char *fixture_cmd;    /* p2b-lat-*-cold, NULL if no fixture for this format */
+    /* Exact kernel-reported metadata (filled by hk_vt_open_info_t when
+     * stream_open_v2 is used; otherwise mirrors the static fixture table). */
+    uint32_t fourcc;
+    uint32_t pic_w, pic_h;
+    uint32_t buf_w, buf_h;
 } hk_vt_plan_t;
 
 typedef struct {
@@ -132,6 +159,8 @@ typedef struct {
     char              last_reply[128];
     bool              fixture_started;   /* cold fixture is one-shot per boot */
     bool              stream_available;  /* kernel advertised + validated STREAM seam */
+    bool              have_open_info;     /* plan rebuilt from kernel open_v2 metadata */
+    hk_vt_open_info_t open_info;
     uint32_t          frames_out, errors;
 } hk_vt_session_t;
 
