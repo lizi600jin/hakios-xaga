@@ -31,6 +31,9 @@ int  hk_vt_vcpdev_stream_cap(void *ctx);   /* 1 only when kernel replies stream=
 /* Typed STREAM ioctl wrappers. Return 0 or -errno / negative VCP_ERR_*. */
 int  hk_vt_vcpdev_stream_open(void *ctx, uint32_t codec, uint32_t width,
                               uint32_t height, uint32_t bitdepth);
+int  hk_vt_vcpdev_stream_open_ext(void *ctx, uint32_t codec, uint32_t width,
+                                  uint32_t height, uint32_t bitdepth,
+                                  const uint8_t *extradata, size_t ext_len);
 int  hk_vt_vcpdev_stream_submit(void *ctx, const uint8_t *au, size_t len, uint64_t pts);
 int  hk_vt_vcpdev_submit_au(void *ctx, const uint8_t *au, size_t len, uint64_t pts);
 int  hk_vt_vcpdev_stream_close(void *ctx);

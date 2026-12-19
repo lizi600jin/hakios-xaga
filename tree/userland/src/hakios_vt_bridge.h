@@ -65,6 +65,10 @@ typedef struct {
     hk_vt_codec_t codec;
     uint32_t width, height, bitdepth;
     uint32_t max_au_bytes;
+    /* Optional caller-supplied Annex-B SPS+PPS+IDR (H.264 720p).  NULL/0 keeps
+     * the original built-in fixture stream-open path. */
+    const uint8_t *extradata;
+    uint32_t extradata_len;
 } hk_vt_format_t;
 
 /* Kernel transport. Real impl: hakios_vt_vcpdev.c (POSIX open/write/read on /dev/hakios-vcp). */
@@ -77,6 +81,8 @@ typedef struct {
     int  (*stream_open)(void *ctx, const hk_vt_format_t *fmt);   /* open persistent codec session */
     int  (*stream_close)(void *ctx);                             /* close persistent codec session */
     long (*stream_read_frame)(void *ctx, uint8_t *dst, size_t cap); /* latest decoded raw FB or -errno */
+    int  (*stream_open_ext)(void *ctx, const hk_vt_format_t *fmt,
+                            const uint8_t *ext, size_t ext_len); /* optional extradata open */
 } hk_vt_ops_t;
 
 typedef struct {

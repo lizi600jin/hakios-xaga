@@ -798,3 +798,13 @@ CoreAnimation: Failed to initialize Metal or OpenGLES contexts!
 - 新增 `kernel-1397`（sha256 `4b28fde3a8ffc852...`）与 `root-1363.apfs`：ramdisk 内 `/redwood/lib/libvcpvt.dylib` 已内置注入库，`/etc/inject.conf` 增加 `/redwood/lib/libvcpvt.dylib mediaserverd` 行，重启后自动注入 `mediaserverd`（无需运行时 `setinject` 或 `/private/var/hakios/libvcpvt.dylib`）。
 - `root-1363.apfs` 通过 `check-image.py`（apfsck clean + 541 entries read back）；`boot-1397.img` 通过 `pack_xaga.py verify` 与 `--check-repro`，sha256 `20dcc4a2ab083f214b55e996ffeb957a1423ff48f5ad67263f39112a6c4d28e9`，boot-args 与 boot-1396 一致（含 `ufs_native=1 metal=1`），loader 复用 `loader-1396`。
 - 待真机验证：手动启动 boot-1397 后确认 `/dev/hakios-vcp` 为 `root:501 0660`、`vcpvt.log` 自动出现 `ctor in mediaserverd`，并再次跑 AVPlayer 90 帧链路；之后可删除手动 `setinject`/`chmod` 步骤。未自动刷入/重启，现设备仍运行 boot-1396。
+
+#### VCP 动态 SPS/PPS 720p STREAM_OPEN_EXT 支持（kernel-1398 / boot-1398）
+- 新增 `VCPIOC_STREAM_OPEN_EXT`（0xC0385605，56 字节）与 `struct hakios_vcp_stream_open_ext`：用户态可传入 Annex-B `SPS(7)+PPS(8)+IDR(5)...` 作为会话 AU0，内核严格校验 NAL 顺序/长度（<=65536B，禁止 IDR 后再出现内联 SPS/PPS，避免 0xc005 parser trap），并在 `stream-open-720` 内部用调用方 extradata 替换内置 `kVcpMulti720Au0`（仍使用原有已验证的持久 720p 路径与尺寸检查）。
+- `hakios_vt_bridge` 增加 `hk_vt_format_t.extradata/extradata_len` 与 `hk_vt_ops_t.stream_open_ext`；`hakios_vt_vcpdev_stream_open_ext()` 封装新 ioctl；`libvcpvt.m` 首次解码时从 `CMVideoFormatDescription` 提取 SPS/PPS 并与首个 IDR 拼成 extradata：
+  - 若 SPS/PPS 与内置 720p baseline fixture 完全一致（`test720_b2.mp4` 属此类），仍走原 fixture `stream-open-720`，保证已验证链路零回归。
+  - 否则走 `STREAM_OPEN_EXT` 动态 extradata；首帧非 IDR 会等待首个 IDR；旧内核不支持新 ioctl（-EOPNOTSUPP/-ENOTTY）时自动回退旧 fixture open。
+  - 当前内核仅放行 1280x720 8-bit H.264 与该 ABI；1080p/HEVC 仍走后续 ABI 扩展。
+- 离线门禁：`run_all_staging_tests.sh` **47/47 PASS**；kernel-1398 编译通过（mach.development.bcm2837 18959624 bytes，normal kext symbol-set exit 2 被 make-kernel 忽略）；`root-1364.apfs`（内含更新后 `libvcpvt.dylib` 72592B）apfsck clean + 541 entries read back；`boot-1398.img` verify + `--check-repro` PASS。
+- 产物：kernel-1398 sha256 `011e8d48a6745cc6300d983bda0d90ad6be589327acdd2d0095461c99ff90011`；root-1364.apfs sha256 `9342b33d60848d25e3a27f280a82715f15b8ce33b85e9ba8f758dddeaa1235f0`；boot-1398.img sha256 `7a1d47ace998914c5d9e4171ffd821433915d3860ea8c93fa0629f10da78724d`。
+- 待真机验证：boot-1398 上先跑一次 `test720_b2.mp4`（走 fixture 分支回归），再准备一个相同分辨率但 SPS/PPS 不同的 720p H.264 MP4，确认 `vcpvt.log` 出现 `VCPVT: create dyn 1280x720` 且帧数完整；如失败则回退 boot-1397。

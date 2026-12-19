@@ -28,6 +28,9 @@
 #define VCPIOC_STREAM_SUBMIT            0xC0385602UL   /* 56 bytes */
 #define VCPIOC_STREAM_CLOSE             0xC0205603UL   /* 32 bytes */
 #define VCPIOC_STREAM_READ_FRAME        0xC0385604UL   /* 56 bytes */
+/* ABI extension: caller supplies Annex-B SPS+PPS+IDR extradata instead of the
+ * built-in 720p baseline fixture, enabling arbitrary H.264 720p streams. */
+#define VCPIOC_STREAM_OPEN_EXT          0xC0385605UL   /* 56 bytes */
 
 struct hakios_vcp_stream_open {
     uint32_t abi_version;
@@ -84,6 +87,21 @@ struct hakios_vcp_stream_read_frame {
     uint32_t buf_h;        /* out: decoder buffer height */
 };
 
+struct hakios_vcp_stream_open_ext {
+    uint32_t abi_version;
+    uint32_t codec;        /* HK_VCP_CODEC_H264 */
+    uint32_t width;        /* 1280 today */
+    uint32_t height;       /* 720 today */
+    uint32_t bitdepth;     /* 8 */
+    uint32_t flags;        /* must be 0 */
+    uint64_t extradata_ptr;/* user VA: Annex-B SPS(7)+PPS(8)+IDR(5)... */
+    uint32_t extradata_len;/* 1..HK_VCP_STREAM_MAX_AU_BYTES */
+    uint32_t session_id;   /* out: 1 on success */
+    uint32_t state;        /* out: HK_VCP_STREAM_STATE_* */
+    int32_t  status;       /* out: 0 or negative VCP_ERR_* */
+    uint32_t reserved;     /* must be 0 */
+};
+
 #define HK_VCP_STREAM_OUT_DMA_PENDING   (1u << 0)
 #define HK_VCP_STREAM_OUT_ENGINE_HELD   (1u << 1)
 #define HK_VCP_STREAM_OUT_VDE0_ON       (1u << 2)
@@ -94,6 +112,7 @@ _Static_assert(sizeof(struct hakios_vcp_stream_open) == 40u, "open ABI size mism
 _Static_assert(sizeof(struct hakios_vcp_stream_submit) == 56u, "submit ABI size mismatch");
 _Static_assert(sizeof(struct hakios_vcp_stream_close) == 32u, "close ABI size mismatch");
 _Static_assert(sizeof(struct hakios_vcp_stream_read_frame) == 56u, "read_frame ABI size mismatch");
+_Static_assert(sizeof(struct hakios_vcp_stream_open_ext) == 56u, "open_ext ABI size mismatch");
 #endif
 
 #endif /* HAKIOS_MT6895_VCP_IOCTL_H */

@@ -127,6 +127,31 @@ int hk_vt_vcpdev_stream_open(void *ctx, uint32_t codec, uint32_t width,
     return 0;
 }
 
+int hk_vt_vcpdev_stream_open_ext(void *ctx, uint32_t codec, uint32_t width,
+                                  uint32_t height, uint32_t bitdepth,
+                                  const uint8_t *extradata, size_t ext_len) {
+    hk_vt_vcpdev_t *d = (hk_vt_vcpdev_t *)ctx;
+    if (!d || !d->opened) return -EINVAL;
+    if (!extradata || ext_len == 0u || ext_len > (size_t)HK_VCP_STREAM_MAX_AU_BYTES)
+        return -EINVAL;
+    struct hakios_vcp_stream_open_ext req;
+    memset(&req, 0, sizeof(req));
+    req.abi_version = HAKIOS_VCP_STREAM_ABI_VERSION;
+    req.codec = codec;
+    req.width = width;
+    req.height = height;
+    req.bitdepth = bitdepth;
+    req.extradata_ptr = (uint64_t)(uintptr_t)extradata;
+    req.extradata_len = (uint32_t)ext_len;
+    int rc = vcpdev_ioctl(d, VCPIOC_STREAM_OPEN_EXT, &req);
+    if (rc != 0) return rc;
+    if (req.session_id == 0u || req.state != HK_VCP_STREAM_STATE_READY) {
+        return req.status < 0 ? req.status : -EIO;
+    }
+    d->session_id = req.session_id;
+    return 0;
+}
+
 int hk_vt_vcpdev_stream_submit(void *ctx, const uint8_t *au, size_t len, uint64_t pts) {
     hk_vt_vcpdev_t *d = (hk_vt_vcpdev_t *)ctx;
     if (!d || !d->opened || d->session_id == 0u) return -ENOTCONN;

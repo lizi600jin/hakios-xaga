@@ -5,6 +5,7 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <stdlib.h>
+#include <errno.h>
 
 struct hk_vt_vt_session {
     hk_vt_vcpdev_t      dev;
@@ -41,6 +42,16 @@ static int vcpdev_ops_stream_open(void *ctx, const hk_vt_format_t *f) {
     return hk_vt_vcpdev_stream_open(ctx, (uint32_t)f->codec, f->width, f->height, f->bitdepth);
 }
 
+static int vcpdev_ops_stream_open_ext(void *ctx, const hk_vt_format_t *f,
+                                      const uint8_t *ext, size_t ext_len) {
+    if (!f || !ext || ext_len == 0u) return HK_VT_ERR_PARAM;
+    int rc = hk_vt_vcpdev_stream_open_ext(ctx, (uint32_t)f->codec, f->width, f->height,
+                                          f->bitdepth, ext, ext_len);
+    if (rc == -EOPNOTSUPP || rc == -ENOTTY || rc == -ENOSYS)
+        return hk_vt_vcpdev_stream_open(ctx, (uint32_t)f->codec, f->width, f->height, f->bitdepth);
+    return rc;
+}
+
 static int vcpdev_ops_stream_close(void *ctx) {
     return hk_vt_vcpdev_stream_close(ctx);
 }
@@ -67,7 +78,7 @@ int32_t hk_vt_vt_create(hk_vt_vt_session_t **out, const hk_vt_format_t *fmt,
     hk_vt_ops_t ops = { &v->dev, hk_vt_vcpdev_command, hk_vt_vcpdev_read_bin,
                         hk_vt_vcpdev_submit_au, hk_vt_vcpdev_stream_cap,
                         vcpdev_ops_stream_open, vcpdev_ops_stream_close,
-                        vcpdev_ops_stream_read_frame };
+                        vcpdev_ops_stream_read_frame, vcpdev_ops_stream_open_ext };
     int32_t rc = hk_vt_session_create(&v->core, fmt, &ops, vt_adapter_cb, v);
     if (rc) { hk_vt_vcpdev_close(&v->dev); free(v); return rc; }
     v->cb = cb; v->refcon = refcon;

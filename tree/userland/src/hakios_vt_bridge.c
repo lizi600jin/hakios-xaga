@@ -116,7 +116,10 @@ int32_t hk_vt_session_create(hk_vt_session_t *s, const hk_vt_format_t *f, const 
          * Once advertised, open the persistent codec session immediately so
          * decode_au always owns a live session. */
         s->mode = HK_VT_MODE_STREAM;
-        rc = ops->stream_open(ops->ctx, f);
+        if (f->extradata && f->extradata_len && ops->stream_open_ext)
+            rc = ops->stream_open_ext(ops->ctx, f, f->extradata, f->extradata_len);
+        else
+            rc = ops->stream_open(ops->ctx, f);
         if (rc != 0) {
             s->mode = HK_VT_MODE_FIXTURE;
             return HK_VT_ERR_MALFUNCTION;

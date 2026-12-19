@@ -91,6 +91,10 @@ static LCK_MTX_DECLARE(gVcpLock, &gVcpLockGrp);
 
 static struct vcp_p1a_ctx gVcpCtx;
 static uint32_t gVcpStreamRequeuedMask;
+#define VCP_STREAM_EXT_MAX_BYTES (VCP_IDR_MAX_BS_PAGES * VCP_PAGE_4K)
+static uint8_t gVcpOpenExtBuf[VCP_STREAM_EXT_MAX_BYTES] __attribute__((aligned(16)));
+static uint32_t gVcpOpenExtLen;
+static bool gVcpOpenExtActive;
 static bool gVcpInited;
 static int gVcpMajor = -1;
 static char gVcpStatusBuf[1024] = "state=OFF unprobed";
@@ -2691,7 +2695,10 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 					memset(dst, 0, (size_t)bs_p * VCP_PAGE_4K);
 					if (do_1080) memcpy(dst, vdec_1080p_au0, sizeof(vdec_1080p_au0));
 					else if (do_hevc720_10b) memcpy(dst, vdec_hevc_720p_hdr10_au0, sizeof(vdec_hevc_720p_hdr10_au0));
-					else if (do_720) memcpy(dst, kVcpMulti720Au0, sizeof(kVcpMulti720Au0));
+					else if (do_720) {
+						if (gVcpOpenExtActive) memcpy(dst, gVcpOpenExtBuf, gVcpOpenExtLen);
+						else memcpy(dst, kVcpMulti720Au0, sizeof(kVcpMulti720Au0));
+					}
 					else if (do_hevc320) memcpy(dst, kVcpHevc320Au0, sizeof(kVcpHevc320Au0));
 					else if (do_320) memcpy(dst, kVcpMulti320Au0, sizeof(kVcpMulti320Au0));
 					else if (do_multi) memcpy(dst, kVcpMultiAu0, sizeof(kVcpMultiAu0));
@@ -2711,7 +2718,10 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 					memset((void *)gD0BsKva, 0, (size_t)VCP_IDR_MAX_BS_PAGES * VCP_PAGE_4K);
 					if (do_1080) memcpy((void *)gD0BsKva, vdec_1080p_au0, sizeof(vdec_1080p_au0));
 					else if (do_hevc720_10b) memcpy((void *)gD0BsKva, vdec_hevc_720p_hdr10_au0, sizeof(vdec_hevc_720p_hdr10_au0));
-					else if (do_720) memcpy((void *)gD0BsKva, kVcpMulti720Au0, sizeof(kVcpMulti720Au0));
+					else if (do_720) {
+						if (gVcpOpenExtActive) memcpy((void *)gD0BsKva, gVcpOpenExtBuf, gVcpOpenExtLen);
+						else memcpy((void *)gD0BsKva, kVcpMulti720Au0, sizeof(kVcpMulti720Au0));
+					}
 					else if (do_hevc320) memcpy((void *)gD0BsKva, kVcpHevc320Au0, sizeof(kVcpHevc320Au0));
 					else if (do_320) memcpy((void *)gD0BsKva, kVcpMulti320Au0, sizeof(kVcpMulti320Au0));
 					else if (do_multi) memcpy((void *)gD0BsKva, kVcpMultiAu0, sizeof(kVcpMultiAu0));
@@ -2839,7 +2849,7 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 					gVcpCtx.multi_bs_kva = do_multi ? (void *)gIdrKva : NULL;
 					uint32_t sps_len = do_1080 ? (uint32_t)sizeof(vdec_1080p_au0) :
 					    (do_hevc720_10b ? (uint32_t)sizeof(vdec_hevc_720p_hdr10_au0) :
-					    (do_720 ? (uint32_t)sizeof(kVcpMulti720Au0) :
+					    (do_720 ? (gVcpOpenExtActive ? gVcpOpenExtLen : (uint32_t)sizeof(kVcpMulti720Au0)) :
 					    (do_hevc320 ? (uint32_t)sizeof(kVcpHevc320Au0) :
 					    (do_320 ? (uint32_t)sizeof(kVcpMulti320Au0) :
 					    (do_multi ? (uint32_t)sizeof(kVcpMultiAu0) :
@@ -2949,6 +2959,105 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	return EINVAL;
 }
 
+/* Strict Annex-B SPS(7) + PPS(8) + IDR(5) header validation for the
+ * caller-supplied extradata ABI.  Rejects in-band SPS/PPS after the first
+ * IDR: the firmware 0xc005 parser trap is what kills the session. */
+static int
+vcp_stream_ext_validate(const uint8_t *buf, uint32_t len)
+{
+	if (!buf || len < 12u || len > VCP_STREAM_EXT_MAX_BYTES) return EINVAL;
+	uint32_t off = 0u, idx = 0u;
+	bool saw_idr = false;
+	while (off + 3u < len) {
+		uint32_t sc = 0u;
+		if (off + 4u <= len && buf[off] == 0u && buf[off+1] == 0u &&
+		    buf[off+2] == 0u && buf[off+3] == 1u) sc = 4u;
+		else if (buf[off] == 0u && buf[off+1] == 0u && buf[off+2] == 1u) sc = 3u;
+		else return EINVAL;
+		if (off + sc >= len) return EINVAL;
+		uint8_t nt = buf[off+sc] & 0x1fu;
+		if (idx == 0u && nt != 7u) return EINVAL;
+		if (idx == 1u && nt != 8u) return EINVAL;
+		if (idx == 2u && nt != 5u) return EINVAL;
+		if (idx >= 3u && (nt == 7u || nt == 8u)) return EINVAL;
+		if (nt == 5u) saw_idr = true;
+		if (nt != 7u && nt != 8u && nt != 5u && nt != 1u) return EINVAL;
+		idx++;
+		off += sc;
+		while (off < len) {
+			if (off + 3u < len && buf[off] == 0u && buf[off+1] == 0u &&
+			    ((buf[off+2] == 0u && buf[off+3] == 1u) ||
+			     buf[off+2] == 1u)) break;
+			off++;
+		}
+	}
+	return (saw_idr && idx >= 3u) ? 0 : EINVAL;
+}
+
+static int
+vcp_stream_open_ioctl_ext(struct hakios_vcp_stream_open_ext *req)
+{
+	if (req->abi_version != HAKIOS_VCP_STREAM_ABI_VERSION || req->flags != 0u ||
+	    req->reserved != 0u || req->codec != HK_VCP_CODEC_H264 ||
+	    req->width != 1280u || req->height != 720u || req->bitdepth != 8u ||
+	    req->extradata_ptr == 0u || req->extradata_len < 12u ||
+	    req->extradata_len > VCP_STREAM_EXT_MAX_BYTES)
+		return EINVAL;
+	uint32_t len = req->extradata_len;
+	uint8_t *tmp = kalloc_data(len, Z_WAITOK);
+	if (!tmp) return ENOMEM;
+	int err = copyin((user_addr_t)req->extradata_ptr, tmp, len);
+	if (err == 0) err = vcp_stream_ext_validate(tmp, len);
+	if (err != 0) { kfree_data(tmp, len); return err; }
+
+	lck_mtx_lock(&gVcpLock);
+	vcp_init_ops_locked();
+	if (gVcpCtx.persistent_open || gVcpOpenExtActive) {
+		lck_mtx_unlock(&gVcpLock);
+		kfree_data(tmp, len);
+		req->session_id = 0u;
+		req->state = HK_VCP_STREAM_STATE_READY;
+		req->status = VCP_ERR_BAD_ARG;
+		return EBUSY;
+	}
+	memcpy(gVcpOpenExtBuf, tmp, len);
+	gVcpOpenExtLen = len;
+	gVcpOpenExtActive = true;
+	lck_mtx_unlock(&gVcpLock);
+	kfree_data(tmp, len);
+
+	char cmd_buf[24];
+	const char *cmd = "stream-open-720";
+	size_t cmd_len = strlen(cmd);
+	memcpy(cmd_buf, cmd, cmd_len + 1u);
+	char uio_buf[UIO_SIZEOF(1)];
+	uio_t uio = uio_createwithbuffer(1, 0, UIO_SYSSPACE, UIO_WRITE, uio_buf, sizeof(uio_buf));
+	if (uio == NULL) {
+		lck_mtx_lock(&gVcpLock); gVcpOpenExtActive = false; gVcpOpenExtLen = 0u;
+		lck_mtx_unlock(&gVcpLock);
+		return ENOMEM;
+	}
+	uio_addiov(uio, CAST_USER_ADDR_T(cmd_buf), cmd_len);
+	int werr = vcp_cdev_write(0, uio, 0);
+
+	lck_mtx_lock(&gVcpLock);
+	vcp_init_ops_locked();
+	gVcpOpenExtActive = false;
+	gVcpOpenExtLen = 0u;
+	bool ready = gVcpCtx.persistent_open && gVcpCtx.codec_session_open &&
+	    gVcpCtx.state == VCP_ST_PERSISTENT_READY;
+	req->session_id = ready ? 1u : 0u;
+	if (ready) gVcpStreamRequeuedMask = 0u;
+	req->state = ready ? HK_VCP_STREAM_STATE_READY :
+	    (gVcpCtx.state == VCP_ST_QUARANTINED ? HK_VCP_STREAM_STATE_ERROR : HK_VCP_STREAM_STATE_CLOSED);
+	req->status = ready ? VCP_OK :
+	    (gVcpCtx.last_error != VCP_OK ? gVcpCtx.last_error : VCP_ERR_NOT_READY);
+	lck_mtx_unlock(&gVcpLock);
+	printf("vcp: ioctl stream-open-ext werr=%d status=%d state=%u session=%u\n",
+	    werr, req->status, req->state, req->session_id);
+	return werr;
+}
+
 static int
 vcp_stream_open_ioctl(struct hakios_vcp_stream_open *req)
 {
@@ -2972,7 +3081,7 @@ vcp_stream_open_ioctl(struct hakios_vcp_stream_open *req)
 
 	lck_mtx_lock(&gVcpLock);
 	vcp_init_ops_locked();
-	bool busy = gVcpCtx.persistent_open;
+	bool busy = gVcpCtx.persistent_open || gVcpOpenExtActive;
 	lck_mtx_unlock(&gVcpLock);
 	if (busy) {
 		req->session_id = 0u;
@@ -3261,6 +3370,13 @@ vcp_cdev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data,
 		struct hakios_vcp_stream_open req;
 		memcpy(&req, data, sizeof(req));
 		int rc = vcp_stream_open_ioctl(&req);
+		memcpy(data, &req, sizeof(req));
+		return rc;
+	}
+	case VCPIOC_STREAM_OPEN_EXT: {
+		struct hakios_vcp_stream_open_ext req;
+		memcpy(&req, data, sizeof(req));
+		int rc = vcp_stream_open_ioctl_ext(&req);
 		memcpy(data, &req, sizeof(req));
 		return rc;
 	}

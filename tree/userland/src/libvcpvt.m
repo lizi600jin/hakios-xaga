@@ -92,13 +92,55 @@ static void on_vcp_frame(void *refcon, int32_t status, uint32_t info, IOSurfaceR
     CFRelease(dst);
 }
 
-static int vcp_init_once(void) {
+/* Built-in 720p baseline fixture header (SPS 27B + PPS 9B = 36B).
+ * When the container's SPS/PPS match byte-for-byte we keep the already
+ * validated fixture stream-open path; otherwise pass SPS+PPS+IDR through
+ * VCPIOC_STREAM_OPEN_EXT so arbitrary H.264 720p streams can open. */
+static const uint8_t g_fix_hdr[36] = {
+    0x00,0x00,0x00,0x01,0x67,0x42,0xc0,0x1f,0xda,0x01,0x40,0x16,0xec,0x04,0x40,0x00,
+    0x00,0x03,0x00,0x40,0x00,0x00,0x0f,0x03,0xc6,0x0c,0xa8,0x00,0x00,0x00,0x01,0x68,
+    0xce,0x09,0x2c,0x80
+};
+static uint8_t g_extbuf[65536];
+
+static uint32_t build_ext(CMSampleBufferRef sb, const uint8_t *au, size_t au_len) {
+    CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(sb);
+    if (!fd) return 0;
+    const uint8_t *sps = NULL, *pps = NULL;
+    size_t sps_n = 0, pps_n = 0, count = 0;
+    int nal_hdr = 0;
+    if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, 0, &sps, &sps_n, &count, &nal_hdr) != noErr ||
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fd, 1, &pps, &pps_n, &count, &nal_hdr) != noErr)
+        return 0;
+    if (!sps || !pps || sps_n == 0 || pps_n == 0 || au_len == 0) return 0;
+    size_t total = 4 + sps_n + 4 + pps_n + au_len;
+    if (total > sizeof(g_extbuf)) {
+        vlog("VCPVT: ext overflow sps=%zu pps=%zu au=%zu\n", sps_n, pps_n, au_len);
+        return 0;
+    }
+    size_t o = 0;
+    g_extbuf[o++]=0; g_extbuf[o++]=0; g_extbuf[o++]=0; g_extbuf[o++]=1;
+    memcpy(g_extbuf + o, sps, sps_n); o += sps_n;
+    g_extbuf[o++]=0; g_extbuf[o++]=0; g_extbuf[o++]=0; g_extbuf[o++]=1;
+    memcpy(g_extbuf + o, pps, pps_n); o += pps_n;
+    memcpy(g_extbuf + o, au, au_len); o += au_len;
+    return (uint32_t)o;
+}
+
+static int vcp_init_once(const uint8_t *ext, uint32_t ext_len, uint32_t w, uint32_t h, int dynamic) {
     if (g_vcp_ready) return 0;
     if (g_vcp_failed) return -1;
-    hk_vt_format_t f = { HK_VT_CODEC_H264, 1280, 720, 8, 65536 };
+    hk_vt_format_t f;
+    memset(&f, 0, sizeof(f));
+    f.codec = HK_VT_CODEC_H264;
+    f.width = w; f.height = h; f.bitdepth = 8; f.max_au_bytes = 65536;
+    if (dynamic && ext && ext_len) { f.extradata = ext; f.extradata_len = ext_len; }
     int32_t rc = hk_vt_vt_create(&g_vcp, &f, on_vcp_frame, NULL);
+    vlog("VCPVT: create %s %ux%u ext=%u rc=%d\n", dynamic ? "dyn" : "fixture", w, h, ext_len, rc);
     const hk_vt_plan_t *pl = rc == 0 ? hk_vt_vt_plan(g_vcp) : NULL;
-    if (rc || !pl) { vlog("VCPVT: create rc=%d\n", rc); g_vcp_failed = 1; return -1; }
+    if (rc || !pl) {
+        g_vcp_failed = 1; return -1;
+    }
     g_rows = pl->rows; g_rawbytes = pl->raw_bytes;
     g_pitch = (pl->raw_bytes / 3u * 2u) / pl->rows;
     vlog("VCPVT: plan pixfmt=%#x layout=%#x pitch=%u rows=%u raw=%u -> m21s pitch=%u rows=%u\n",
@@ -110,7 +152,6 @@ static int vcp_init_once(void) {
 static OSStatus my_decode80(void *obj, uint64_t x1, CMSampleBufferRef sb, uint64_t x3, void *x4, void *x5) {
     (void)x3; (void)x4; (void)x5;
     g_dec_calls++;
-    if (vcp_init_once()) return -12911;
     void *(*getst)(void*) = (void*(*)(void*))dlsym(RTLD_DEFAULT, "CMBaseObjectGetDerivedStorage");
     void *st = getst ? getst(obj) : ((char*)obj + 0x20);
     g_sessionRef = st ? *(void**)st : NULL;
@@ -132,6 +173,20 @@ static OSStatus my_decode80(void *obj, uint64_t x1, CMSampleBufferRef sb, uint64
             memcpy(au + w, raw + o + 4, nl); w += nl;
         }
         o += 4 + nl;
+    }
+    if (!g_vcp_ready) {
+        CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(sb);
+        CMVideoDimensions dim = fd ? CMVideoFormatDescriptionGetDimensions(fd) : (CMVideoDimensions){0,0};
+        if (dim.width != 1280 || dim.height != 720) {
+            vlog("VCPVT: unsupported dims %dx%d\n", (int)dim.width, (int)dim.height);
+            return -12911;
+        }
+        if (!is_idr) { vlog("VCPVT: waiting for first IDR (non-idr sample)\n"); return -12909; }
+        uint32_t elen = build_ext(sb, au, w);
+        int dynamic = 0;
+        if (elen > 36u && memcmp(g_extbuf, g_fix_hdr, 36u) != 0) dynamic = 1;
+        if (vcp_init_once(g_extbuf, elen, (uint32_t)dim.width, (uint32_t)dim.height, dynamic))
+            return -12911;
     }
     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
     uint64_t pts_ms = (uint64_t)(CMTimeGetSeconds(pts) * 1000.0 + 0.5);
