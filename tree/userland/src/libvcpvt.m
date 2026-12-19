@@ -588,7 +588,7 @@ static OSStatus my_decode80_locked(void *obj, uint64_t x1, CMSampleBufferRef sb,
     uint64_t pts_ms = (uint64_t)(CMTimeGetSeconds(pts) * 1000.0 + 0.5);
     int32_t rc = hk_vt_vt_decode_au(g_vcp, au, w, pts_ms);
     int32_t frc = rc == 0 ? hk_vt_vt_finish(g_vcp) : rc;
-    if (g_dec_calls <= 4 || (g_dec_calls % 30) == 0)
+    if (g_dec_calls <= 40 || (g_dec_calls % 30) == 0)
         vlog("VCPVT: dec#%d %s idr=%d blen=%zu au=%zu pts=%llu rc=%d fin=%d frames=%d good=%d emit=%d\n",
              g_dec_calls, hevc ? "hevc" : "h264", is_idr, blen, w, (unsigned long long)pts_ms,
              rc, frc, g_vcp_frames, g_vcp_good, g_emit_ok);

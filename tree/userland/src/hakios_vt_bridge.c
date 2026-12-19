@@ -339,51 +339,57 @@ int32_t hk_vt_decode_au(hk_vt_session_t *s, const uint8_t *au, size_t len, uint6
         vt_error(s, HK_VT_ERR_NO_SURFACE, pts);
         return HK_VT_ERR_NO_SURFACE;
     }
-    hk_vt_surface_t *x = &s->surf[id];
     int32_t subrc = s->ops.submit_au(s->ops.ctx, au, len, pts);
     if (subrc != 0) {
         vt_error(s, subrc, pts);
         return subrc;
     }
     bool have_meta = (s->ops.stream_read_frame_meta != NULL);
-    hk_vt_frame_meta_t meta;
-    memset(&meta, 0, sizeof(meta));
-    long got = have_meta ?
-        s->ops.stream_read_frame_meta(s->ops.ctx, x->data, x->cap, &meta) :
-        s->ops.stream_read_frame(s->ops.ctx, x->data, x->cap);
-    if (got == -EAGAIN || got == -EWOULDBLOCK) {
-        /* Decoder accepted the AU but the display frame is still reordered
-         * in the DPB; no output frame is available for this call. */
-        return HK_VT_OK;
+    uint32_t produced = 0u;
+    /* B-frame reorder can make several display frames ready after one AU.
+     * READ_FRAME now returns at most one FIFO frame per call; drain until
+     * EAGAIN so no reordered frame stays behind in the kernel display ring. */
+    for (uint32_t iter = 0u; iter < HK_VT_MAX_SURFACES; iter++) {
+        if (vt_free_surface(s, &id)) break;
+        hk_vt_surface_t *x = &s->surf[id];
+        hk_vt_frame_meta_t meta;
+        memset(&meta, 0, sizeof(meta));
+        long got = have_meta ?
+            s->ops.stream_read_frame_meta(s->ops.ctx, x->data, x->cap, &meta) :
+            s->ops.stream_read_frame(s->ops.ctx, x->data, x->cap);
+        if (got == -EAGAIN || got == -EWOULDBLOCK) {
+            /* No more display frames ready for this AU. */
+            break;
+        }
+        if (got < 0) {
+            /* Pass the raw kernel/errno value to the callback so diagnostics
+             * distinguish EBUSY (-EBUSY), EIO, meta errors, etc. */
+            vt_error(s, (int32_t)got, pts);
+            return HK_VT_ERR_BAD_DATA;
+        }
+        if ((size_t)got != s->plan.raw_bytes || (size_t)got > x->cap) {
+            vt_error(s, HK_VT_ERR_SHORT_FRAME, pts);
+            if (have_meta) hk_vt_session_invalidate(s);
+            return HK_VT_ERR_SHORT_FRAME;
+        }
+        if (have_meta && !vt_meta_matches(s, &meta, (uint32_t)got)) {
+            fprintf(stderr, "hakios-vt: frame meta mismatch got=%ld fcc=%#x pic=%ux%u buf=%ux%u plan(fcc=%#x pic=%ux%u buf=%ux%u raw=%u)\n",
+                    got, meta.fourcc, meta.pic_w, meta.pic_h, meta.buf_w, meta.buf_h,
+                    s->plan.fourcc, s->plan.pic_w, s->plan.pic_h, s->plan.buf_w, s->plan.buf_h,
+                    s->plan.raw_bytes);
+            vt_error(s, HK_VT_ERR_BAD_DATA, pts);
+            hk_vt_session_invalidate(s);
+            return HK_VT_ERR_BAD_DATA;
+        }
+        x->in_use = true;
+        x->holds = HK_VT_HOLD_DECODER;
+        x->pts = pts + produced;
+        x->fb_index = have_meta ? meta.fb_index : (s->frames_out + s->n_pending);
+        x->bytes = (uint32_t)got;
+        s->pending[s->n_pending++] = id;
+        produced++;
+        while (s->n_pending >= HK_VT_MAX_REORDER) vt_emit_one(s);
     }
-    if (got < 0) {
-        vt_error(s, HK_VT_ERR_BAD_DATA, pts);
-        return HK_VT_ERR_BAD_DATA;
-    }
-    if ((size_t)got != s->plan.raw_bytes || (size_t)got > x->cap) {
-        vt_error(s, HK_VT_ERR_SHORT_FRAME, pts);
-        /* Legacy mock ops (no metadata callback) keep the historical
-         * non-fatal short-frame behavior; the real VSI metadata path is
-         * fail-closed and invalidates the session. */
-        if (have_meta) hk_vt_session_invalidate(s);
-        return HK_VT_ERR_SHORT_FRAME;
-    }
-    if (have_meta && !vt_meta_matches(s, &meta, (uint32_t)got)) {
-        fprintf(stderr, "hakios-vt: frame meta mismatch got=%ld fcc=%#x pic=%ux%u buf=%ux%u plan(fcc=%#x pic=%ux%u buf=%ux%u raw=%u)\n",
-                got, meta.fourcc, meta.pic_w, meta.pic_h, meta.buf_w, meta.buf_h,
-                s->plan.fourcc, s->plan.pic_w, s->plan.pic_h, s->plan.buf_w, s->plan.buf_h,
-                s->plan.raw_bytes);
-        vt_error(s, HK_VT_ERR_BAD_DATA, pts);
-        hk_vt_session_invalidate(s);
-        return HK_VT_ERR_BAD_DATA;
-    }
-    x->in_use = true;
-    x->holds = HK_VT_HOLD_DECODER;
-    x->pts = pts;
-    x->fb_index = have_meta ? meta.fb_index : (s->frames_out + s->n_pending);
-    x->bytes = (uint32_t)got;
-    s->pending[s->n_pending++] = id;
-    while (s->n_pending >= HK_VT_MAX_REORDER) vt_emit_one(s);
     return HK_VT_OK;
 }
 
