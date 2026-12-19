@@ -775,3 +775,8 @@ CoreAnimation: Failed to initialize Metal or OpenGLES contexts!
 - 真机 `kern.bootargs` 确认收到 `ufs_native=1`；`kern.hakios.ufs_native` 仍返回 ENOENT（kernel-1395 无该 sysctl 字符串），原生 sysctl 路径未生效。但新 loader 下冷读 `/private/var/hakios/test720_b2.mp4`（1,685,864 B）仅 `284.5ms`（约 5.8 MB/s），另一冷文件 `test720.mp4`（777,853 B）`132.1ms`；此前旧 loader 同文件冷读 `30461.5ms`（约 55 KB/s），冷读瓶颈已消除约两个数量级。
 - 真机 `avf_vcp_probe /private/var/hakios/test720_b2.mp4 90` PASS：`samples=91 sent=90 keyframes=3 cb_ok=90 cb_err=0 distinct=90 finish=0 last_pts=2967 last_hash=e999e16c059d6392`；`timing total=734.2ms reader=30.8ms decode=664.8ms avg=7.4ms max=11.6ms`（约 135fps 解码余量）；`asset_tracks=635.6ms`、`reader_setup=912.2ms` 仍为启动固定开销。
 - 测试后已通过 `vcpctl reboot-bootloader` 回 fastboot，刷回原厂 `boot_a` 并校验 SHA-256 `a02030232fe1080d6345f1ff5f1552ca2b773f747fa2d2c86133b9f3adad99a8`，Android 14 在线。
+
+#### 系统 AVFoundation/AVPlayer 基线复核（boot-1396）
+- 同一 boot 上 `avf_play_probe /private/var/hakios/test720_b2.mp4 player`：`asset playable=1 dur=3.00`、`track 1280x720 fps=30.00`；AVAssetReader BGRA 输出 `samples=90 good=90 status=2 ms=699~791`（约 115~128 fps，软件 VT 路径）；`AVPlayer` 播放 2 秒后 `status=1`（readyToPlay）、`time=1.83~1.97s`、`rate=1.00`，说明系统 AVPlayer + 软件 VideoToolbox 链路在新的 UFS 读取速度下工作正常。
+- 新增查询探针 `tree/userland/src/ufs_native_query.c`（读取 `kern.version`/`kern.bootargs`/`kern.hakios.ufs_native*` 并测冷读耗时），用于后续内核更新验证。
+- 当前设备已恢复原厂 boot_a 并校验 SHA-256 `a0203023...d99a8`，Android 14 在线。
