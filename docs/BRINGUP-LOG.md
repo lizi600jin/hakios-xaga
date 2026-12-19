@@ -808,3 +808,10 @@ CoreAnimation: Failed to initialize Metal or OpenGLES contexts!
 - 离线门禁：`run_all_staging_tests.sh` **47/47 PASS**；kernel-1398 编译通过（mach.development.bcm2837 18959624 bytes，normal kext symbol-set exit 2 被 make-kernel 忽略）；`root-1364.apfs`（内含更新后 `libvcpvt.dylib` 72592B）apfsck clean + 541 entries read back；`boot-1398.img` verify + `--check-repro` PASS。
 - 产物：kernel-1398 sha256 `011e8d48a6745cc6300d983bda0d90ad6be589327acdd2d0095461c99ff90011`；root-1364.apfs sha256 `9342b33d60848d25e3a27f280a82715f15b8ce33b85e9ba8f758dddeaa1235f0`；boot-1398.img sha256 `7a1d47ace998914c5d9e4171ffd821433915d3860ea8c93fa0629f10da78724d`。
 - 待真机验证：boot-1398 上先跑一次 `test720_b2.mp4`（走 fixture 分支回归），再准备一个相同分辨率但 SPS/PPS 不同的 720p H.264 MP4，确认 `vcpvt.log` 出现 `VCPVT: create dyn 1280x720` 且帧数完整；如失败则回退 boot-1397。
+
+#### USB 热插拔硬化合入与 boot-1399 真机验证（2026-12-19）
+- 合并 `usb-hardening-r2`：修复 USB 热插拔状态机 4 项审查遗留（init 顺序/幂等、CONNECTED 静默断连检测、SOFT_CONN 脉冲真正发出、quiesce 竞态与幂等清理），主机测试 `cc -std=c11 -Wall -Wextra -Werror` 编译运行 **90 checks PASS**。
+- 合并 `verify-script-recover`：恢复 `tree/tools/hive_verify_vcp_dyn.py`、`gen_test720_alt.sh`、`README_vcp_dyn_verify.md`，`hive_verify_vcp_dyn.py --selftest` 全部通过。
+- 基于当前 main 重建 kernel-1399（含 VCP 硬化 + USB 硬化）与 root-1365.apfs（更新 `libvcpvt.dylib` 为当前 main 编译产物 72568 B，sha256 `31b0d677...adbb`）；`apfsck clean`、541 entries read back；`boot-1399.img` verify + `--check-repro` PASS，sha256 `7c5c833369eae57f744471eb987c0e6f6c44e98b633c7017bde84547b93296b0`。
+- 真机已刷入 boot_a 并冷启成功；设备通过 HAKID `10.0.0.2:2222` 在线。确认 `/redwood/etc/inject.conf` 持久化注入 `libvcpvt.dylib`，`vcpvt.log` 出现 `VCPVT: ctor in mediaserverd pid=43`，无需运行时 `setinject`/`chmod`。
+- 真机跑 `test720_alt.mp4`（SPS/PPS 与 fixture 不同）：`VCPVT: create dyn 1280x720 ext=12696 rc=0`，`dec#1..dec#90` 全部 `rc=0`，`frames=90 good=90 emit=90`，AVPlayer 输出 `out_new=24 out_got=24`；动态 SPS/PPS 分支真机通过。此前 fixture 分支 `test720_b2.mp4` 也已验证 90/90 帧，720p 双路径零回归。
