@@ -815,3 +815,8 @@ CoreAnimation: Failed to initialize Metal or OpenGLES contexts!
 - 基于当前 main 重建 kernel-1399（含 VCP 硬化 + USB 硬化）与 root-1365.apfs（更新 `libvcpvt.dylib` 为当前 main 编译产物 72568 B，sha256 `31b0d677...adbb`）；`apfsck clean`、541 entries read back；`boot-1399.img` verify + `--check-repro` PASS，sha256 `7c5c833369eae57f744471eb987c0e6f6c44e98b633c7017bde84547b93296b0`。
 - 真机已刷入 boot_a 并冷启成功；设备通过 HAKID `10.0.0.2:2222` 在线。确认 `/redwood/etc/inject.conf` 持久化注入 `libvcpvt.dylib`，`vcpvt.log` 出现 `VCPVT: ctor in mediaserverd pid=43`，无需运行时 `setinject`/`chmod`。
 - 真机跑 `test720_alt.mp4`（SPS/PPS 与 fixture 不同）：`VCPVT: create dyn 1280x720 ext=12696 rc=0`，`dec#1..dec#90` 全部 `rc=0`，`frames=90 good=90 emit=90`，AVPlayer 输出 `out_new=24 out_got=24`；动态 SPS/PPS 分支真机通过。此前 fixture 分支 `test720_b2.mp4` 也已验证 90/90 帧，720p 双路径零回归。
+
+#### VCP 1080p H.264 动态 SPS/PPS 阶段一（boot-1400 真机验证，2026-12-19）
+- 将归档提交 `1de28db`（`archive/vcp-1080p-impl-1de28db`）cherry-pick 合入 main 为 `5c56d1d`：新增 `VCPIOC_STREAM_OPEN_V2`（0xC0485606，72 字节，返回首 IDR 的 VSI 元数据 fourcc/pic/buf/raw_bytes）、1920x1080 8-bit H.264 白名单、共享 Annex-B 校验器、用户态 `stream_open_v2`/`read_frame_meta` 严格校验、CPU M2CS 展开路径；离线 ABI 自测 60 checks PASS。
+- 重建 `kernel-1400`（sha256 `42cc12feac04ad7fc55c12089a8229e52d0e28eaf2b09f17850cf6e703f1ddff`）与 `root-1366.apfs`（内含新 `libvcpvt.dylib` 89448 B，sha256 `1c23d502...40f3`，apfsck clean + 541 entries）；`boot-1400.img` verify + `--check-repro` PASS，sha256 `9e7482b8e796fbfee63e8c2c879546947d3187088e7e45785d24f3b1be47c32b`。
+- 真机刷入 boot_a 冷启，`vcpvt.log`：`create dyn 1920x1080 ext=56396 rc=0`、`plan M2CS ... pitch=1920 rows=1088 raw=3146048 pic=1920x1088 buf=1920x1088`，`dec#1..dec#90` 全部 `rc=0`，`frames=90 good=90 emit=90`；AVPlayer 输出 `PLAY: end ... 1920x1080 ... out_new=22 out_got=22`；1080p H.264 硬件解码真机通过。
