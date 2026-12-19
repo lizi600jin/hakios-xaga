@@ -1,0 +1,148 @@
+#include <stdint.h>
+void *g_orig_fn[256];
+extern void vt_wrap_7(void);
+extern void vt_wrap_8(void);
+extern void vt_wrap_9(void);
+extern void vt_wrap_10(void);
+extern void vt_wrap_15(void);
+extern void vt_wrap_16(void);
+extern void vt_wrap_17(void);
+extern void vt_wrap_20(void);
+extern void vt_wrap_22(void);
+extern void vt_wrap_23(void);
+extern void vt_wrap_25(void);
+extern void vt_wrap_26(void);
+extern void vt_wrap_27(void);
+extern void vt_wrap_28(void);
+extern void vt_wrap_29(void);
+extern void vt_wrap_30(void);
+extern void vt_wrap_31(void);
+extern void vt_wrap_35(void);
+extern void vt_wrap_36(void);
+extern void vt_wrap_37(void);
+extern void vt_wrap_38(void);
+extern void vt_wrap_42(void);
+extern void vt_wrap_43(void);
+extern void vt_wrap_44(void);
+extern void vt_wrap_45(void);
+extern void vt_wrap_49(void);
+extern void vt_wrap_50(void);
+extern void vt_wrap_51(void);
+extern void vt_wrap_52(void);
+extern void vt_wrap_56(void);
+extern void vt_wrap_57(void);
+extern void vt_wrap_58(void);
+extern void vt_wrap_59(void);
+extern void vt_wrap_63(void);
+extern void vt_wrap_64(void);
+extern void vt_wrap_65(void);
+extern void vt_wrap_66(void);
+extern void vt_wrap_70(void);
+extern void vt_wrap_71(void);
+extern void vt_wrap_72(void);
+extern void vt_wrap_73(void);
+extern void vt_wrap_77(void);
+extern void vt_wrap_78(void);
+extern void vt_wrap_79(void);
+extern void vt_wrap_80(void);
+extern void vt_wrap_81(void);
+extern void vt_wrap_82(void);
+extern void vt_wrap_83(void);
+extern void vt_wrap_84(void);
+extern void vt_wrap_85(void);
+extern void vt_wrap_86(void);
+extern void vt_wrap_87(void);
+extern void vt_wrap_88(void);
+extern void vt_wrap_89(void);
+extern void vt_wrap_90(void);
+extern void vt_wrap_91(void);
+extern void vt_wrap_92(void);
+extern void vt_wrap_93(void);
+extern void vt_wrap_94(void);
+extern void vt_wrap_95(void);
+extern void vt_wrap_96(void);
+extern void vt_wrap_97(void);
+extern void vt_wrap_98(void);
+extern void vt_wrap_99(void);
+extern void vt_wrap_100(void);
+extern void vt_wrap_101(void);
+extern void vt_wrap_102(void);
+extern void vt_wrap_103(void);
+extern void vt_wrap_104(void);
+extern void vt_wrap_105(void);
+extern void vt_wrap_106(void);
+extern void vt_wrap_107(void);
+void *g_wrap_tab[256] = {
+  [7] = (void*)vt_wrap_7,
+  [8] = (void*)vt_wrap_8,
+  [9] = (void*)vt_wrap_9,
+  [10] = (void*)vt_wrap_10,
+  [15] = (void*)vt_wrap_15,
+  [16] = (void*)vt_wrap_16,
+  [17] = (void*)vt_wrap_17,
+  [20] = (void*)vt_wrap_20,
+  [22] = (void*)vt_wrap_22,
+  [23] = (void*)vt_wrap_23,
+  [25] = (void*)vt_wrap_25,
+  [26] = (void*)vt_wrap_26,
+  [27] = (void*)vt_wrap_27,
+  [28] = (void*)vt_wrap_28,
+  [29] = (void*)vt_wrap_29,
+  [30] = (void*)vt_wrap_30,
+  [31] = (void*)vt_wrap_31,
+  [35] = (void*)vt_wrap_35,
+  [36] = (void*)vt_wrap_36,
+  [37] = (void*)vt_wrap_37,
+  [38] = (void*)vt_wrap_38,
+  [42] = (void*)vt_wrap_42,
+  [43] = (void*)vt_wrap_43,
+  [44] = (void*)vt_wrap_44,
+  [45] = (void*)vt_wrap_45,
+  [49] = (void*)vt_wrap_49,
+  [50] = (void*)vt_wrap_50,
+  [51] = (void*)vt_wrap_51,
+  [52] = (void*)vt_wrap_52,
+  [56] = (void*)vt_wrap_56,
+  [57] = (void*)vt_wrap_57,
+  [58] = (void*)vt_wrap_58,
+  [59] = (void*)vt_wrap_59,
+  [63] = (void*)vt_wrap_63,
+  [64] = (void*)vt_wrap_64,
+  [65] = (void*)vt_wrap_65,
+  [66] = (void*)vt_wrap_66,
+  [70] = (void*)vt_wrap_70,
+  [71] = (void*)vt_wrap_71,
+  [72] = (void*)vt_wrap_72,
+  [73] = (void*)vt_wrap_73,
+  [77] = (void*)vt_wrap_77,
+  [78] = (void*)vt_wrap_78,
+  [79] = (void*)vt_wrap_79,
+  [80] = (void*)vt_wrap_80,
+  [81] = (void*)vt_wrap_81,
+  [82] = (void*)vt_wrap_82,
+  [83] = (void*)vt_wrap_83,
+  [84] = (void*)vt_wrap_84,
+  [85] = (void*)vt_wrap_85,
+  [86] = (void*)vt_wrap_86,
+  [87] = (void*)vt_wrap_87,
+  [88] = (void*)vt_wrap_88,
+  [89] = (void*)vt_wrap_89,
+  [90] = (void*)vt_wrap_90,
+  [91] = (void*)vt_wrap_91,
+  [92] = (void*)vt_wrap_92,
+  [93] = (void*)vt_wrap_93,
+  [94] = (void*)vt_wrap_94,
+  [95] = (void*)vt_wrap_95,
+  [96] = (void*)vt_wrap_96,
+  [97] = (void*)vt_wrap_97,
+  [98] = (void*)vt_wrap_98,
+  [99] = (void*)vt_wrap_99,
+  [100] = (void*)vt_wrap_100,
+  [101] = (void*)vt_wrap_101,
+  [102] = (void*)vt_wrap_102,
+  [103] = (void*)vt_wrap_103,
+  [104] = (void*)vt_wrap_104,
+  [105] = (void*)vt_wrap_105,
+  [106] = (void*)vt_wrap_106,
+  [107] = (void*)vt_wrap_107,
+};

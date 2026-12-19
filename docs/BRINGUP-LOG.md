@@ -780,3 +780,15 @@ CoreAnimation: Failed to initialize Metal or OpenGLES contexts!
 - 同一 boot 上 `avf_play_probe /private/var/hakios/test720_b2.mp4 player`：`asset playable=1 dur=3.00`、`track 1280x720 fps=30.00`；AVAssetReader BGRA 输出 `samples=90 good=90 status=2 ms=699~791`（约 115~128 fps，软件 VT 路径）；`AVPlayer` 播放 2 秒后 `status=1`（readyToPlay）、`time=1.83~1.97s`、`rate=1.00`，说明系统 AVPlayer + 软件 VideoToolbox 链路在新的 UFS 读取速度下工作正常。
 - 新增查询探针 `tree/userland/src/ufs_native_query.c`（读取 `kern.version`/`kern.bootargs`/`kern.hakios.ufs_native*` 并测冷读耗时），用于后续内核更新验证。
 - 当前设备已恢复原厂 boot_a 并校验 SHA-256 `a0203023...d99a8`，Android 14 在线。
+
+#### AVPlayer → mediaserverd → VCP 硬件解码全链路真机打通（boot-1396，2026-12-19）
+- 进程内自定义 VideoToolbox H.264 decoder 已由 `vt_mp4_probe` 真机验证：`AVAssetReader` 压缩样本 → 系统 `VTDecompressionSessionDecodeFrame` → 自定义 VCP decoder → Metal M21S→NV12 → `VTDecoderSessionEmitDecodedFrame`，**90/90 帧 PASS**；但 `AVPlayer` 解码发生在 `mediaserverd`，进程内 factory 不会被调用（`fac=0 calls=0`）。
+- 新增 `tree/userland/src/libvcpvt.m`（注入 `mediaserverd` 的 CPU M21S→NV21 detile VT decoder dylib）：构造函数 `dlopen("H264SW.videocodec")`，由 `VCPAVCRegisterDecoder - 0xffc0` 推算 image base，取 `base+0xfee4` 原始 createCB；`VTApplyRestrictions(1)` 后 `VTRegisterVideoDecoderWithInfo('avc1', @{kVTVideoDecoder_IsHardwareAccelerated:@YES}, factory)`；复制原 vtable 并只替换 protocol `+0x80` 解码入口，保留 `+0x78` StartSession / `+0x88` 属性字典；`detile_m21s()` 按 M21S 块公式把 VCP raw FB 转写到 VT pool 的 420v/420f 缓冲，日志写 `/private/var/hakios/vcpvt.log`。
+- 新增 `tree/userland/src/setinject.c`：运行时读取 `kern.exec_inject` 并追加 `;/private/var/hakios/libvcpvt.dylib mediaserverd`，重启 mediaserverd 即生效（仅当次 boot 有效）。
+- 设备 `mediaserverd` 以 uid 501 运行，而 `/dev/hakios-vcp` 默认 `0600 root:root`；`vcp_devfix 1` chmod `0666` 后 VCP 打开成功（未改内核权限策略）。
+- 真机验证（boot-1396 新冷启，先注入再 killx -9 mediaserverd 由 launchd 拉起 pid 203）：
+  - `vcpvt.log`: `VCPVT: ctor in mediaserverd pid=203`、`regst=0`、`factory#1/#2 codec=0x61766331`、`plan pixfmt=0x34323076 layout=0x5331324d pitch=1280 rows=736 raw=1413120 -> m21s pitch=1280 rows=736`。
+  - 运行 `avplay_vt_probe` 播放 `test720_b2.mp4` 3 秒：`PLAY: end ... out_new=23 out_got=23`（1280x720 420v 输出帧）；`vcpvt.log` 记录 `dec#1..dec#90 rc=0 fin=0 frames=90 good=90 emit=90`。
+  - 结论：AVPlayer 远程解码链路（mediaserverd 注入 `avc1` VT decoder → VCP 硬解 → CPU M21S→420v → VT emit → AVPlayer 输出）真机贯通。
+- 待持久化：`kern.exec_inject` 追加、`/dev/hakios-vcp` 权限 0666 均仅当次 boot 有效；后续需改 rootfs `/etc/inject.conf` 并评估内核 cdev 权限/调用方白名单，避免全局 0666。
+- 新增探针/工具源码（`tree/userland/src/`）：`libvcpvt.m`、`avplay_vt_probe.m`、`vt_mp4_probe.m`、`vt_vcp_probe.m`、`vt_tab.c`、`vt_tramp.S`、`setinject.c`、`vcp_devfix.c`、`hk_procs.c`、`metal_test.m`。
