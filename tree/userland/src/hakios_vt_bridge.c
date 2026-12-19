@@ -10,6 +10,7 @@ static const char *const k_allowed[] = {
     "status", "ro", "stop", "stream-cap",
     "p2b-lat-320-cold", "p2b-lat-720-cold", "p2b-lat-1080-cold",
     "p2b-lat-hevc-320-cold", "p2b-lat-hevc-720-10b-cold",
+    "stream-open-hevc-720-10b",
 };
 
 bool hk_vt_cmd_allowed(const char *cmd) {
@@ -208,9 +209,11 @@ int32_t hk_vt_session_create(hk_vt_session_t *s, const hk_vt_format_t *f, const 
          * Once advertised, open the persistent codec session immediately so
          * decode_au always owns a live session. */
         s->mode = HK_VT_MODE_STREAM;
-        bool v2_dyn = (f->codec == HK_VT_CODEC_H264 && f->width == 1920u &&
-                       f->height == 1080u && f->bitdepth == 8u &&
-                       f->extradata && f->extradata_len && ops->stream_open_v2);
+        bool v2_dyn = (f->extradata && f->extradata_len && ops->stream_open_v2 &&
+                       ((f->codec == HK_VT_CODEC_H264 && f->width == 1920u &&
+                         f->height == 1080u && f->bitdepth == 8u) ||
+                        (f->codec == HK_VT_CODEC_HEVC && f->width == 1280u &&
+                         f->height == 720u && f->bitdepth == 10u)));
         if (v2_dyn) {
             hk_vt_open_info_t info;
             memset(&info, 0, sizeof(info));

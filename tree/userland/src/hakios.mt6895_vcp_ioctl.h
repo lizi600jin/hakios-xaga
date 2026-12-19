@@ -33,9 +33,9 @@
  * built-in 720p baseline fixture, enabling arbitrary H.264 streams.  Accepts
  * 1280x720 (stream-open-720) and 1920x1080 (stream-open-1080) 8-bit H.264. */
 #define VCPIOC_STREAM_OPEN_EXT          0xC0385605UL   /* 56 bytes */
-/* ABI extension v2: 1920x1080 8-bit H.264 dynamic open that also returns the
- * exact decoder output metadata (fourcc/pic/buf/raw_bytes) collected from the
- * first-IDR VSI before any user surface is allocated. */
+/* ABI extension v2: 1920x1080 8-bit H.264 or 1280x720 10-bit HEVC Main10
+ * dynamic open that also returns exact decoder output metadata
+ * (fourcc/pic/buf/raw_bytes) collected from the first-IDR VSI. */
 #define VCPIOC_STREAM_OPEN_V2           0xC0485606UL   /* 72 bytes */
 
 struct hakios_vcp_stream_open {
@@ -111,9 +111,9 @@ struct hakios_vcp_stream_open_ext {
 struct hakios_vcp_stream_open_v2 {
     uint32_t abi_version;    /* HAKIOS_VCP_STREAM_OPEN_V2_ABI */
     uint32_t codec;          /* HK_VCP_CODEC_H264=0, HK_VCP_CODEC_HEVC=1 */
-    uint32_t width;          /* pic width: 1920 (phase 1) */
-    uint32_t height;         /* pic height: 1080 (phase 1) */
-    uint32_t bitdepth;       /* 8 (phase 1) */
+    uint32_t width;          /* 1920 H.264 / 1280 HEVC */
+    uint32_t height;         /* 1080 H.264 / 720 HEVC */
+    uint32_t bitdepth;       /* 8 H.264 / 10 HEVC */
     uint32_t flags;          /* must be 0 */
     uint64_t extradata_ptr;  /* user VA: Annex-B parameter sets + first IRAP/AU */
     uint32_t extradata_len;  /* 12..65536 */

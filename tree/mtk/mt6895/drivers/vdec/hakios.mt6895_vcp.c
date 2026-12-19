@@ -2653,11 +2653,12 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	bool do_lat_map = (strcmp(cmd, "p2b-lat-map-cold") == 0);
 	bool do_persist_open_1080 = (strcmp(cmd, "stream-open-1080") == 0);
 	bool do_1080 = (strcmp(cmd, "p2b-lat-1080-cold") == 0) || do_persist_open_1080;
-	bool do_hevc720_10b = (strcmp(cmd, "p2b-lat-hevc-720-10b-cold") == 0);
+	bool do_persist_open_hevc720 = (strcmp(cmd, "stream-open-hevc-720-10b") == 0);
+	bool do_hevc720_10b = (strcmp(cmd, "p2b-lat-hevc-720-10b-cold") == 0) || do_persist_open_hevc720;
 	bool do_hevc320 = (strcmp(cmd, "p2b-lat-hevc-320-cold") == 0);
 	bool do_persist_open_320 = (strcmp(cmd, "stream-open-320") == 0);
 	bool do_persist_open_720 = (strcmp(cmd, "stream-open-720") == 0);
-	bool do_persist_open = do_persist_open_320 || do_persist_open_720 || do_persist_open_1080;
+	bool do_persist_open = do_persist_open_320 || do_persist_open_720 || do_persist_open_1080 || do_persist_open_hevc720;
 	bool do_keepalive = (strcmp(cmd, "p2b-lat-320-keepalive-cold") == 0);
 	bool do_320 = (strcmp(cmd, "p2b-lat-320-cold") == 0) || do_keepalive || do_persist_open_320;
 	bool do_720 = (strcmp(cmd, "p2b-lat-720-cold") == 0) || do_persist_open_720;
@@ -2668,6 +2669,8 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	bool use_ext_720 = do_persist_open_720 && gVcpOpenExtActive && gVcpOpenExtLen > 0u &&
 	    gVcpOpenExtLen <= VCP_STREAM_EXT_MAX_BYTES;
 	bool use_ext_1080 = do_persist_open_1080 && gVcpOpenExtActive && gVcpOpenExtLen > 0u &&
+	    gVcpOpenExtLen <= VCP_STREAM_EXT_MAX_BYTES;
+	bool use_ext_hevc720 = do_persist_open_hevc720 && gVcpOpenExtActive && gVcpOpenExtLen > 0u &&
 	    gVcpOpenExtLen <= VCP_STREAM_EXT_MAX_BYTES;
 	bool do_multi = do_1080 || do_hevc720_10b || do_720 || do_hevc320 || do_320 || (strcmp(cmd, "p2b-lat-multi-cold") == 0);
 	bool do_disp = do_multi || (strcmp(cmd, "p2b-lat-disp-cold") == 0);
@@ -2715,7 +2718,10 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 						if (use_ext_1080) memcpy(dst, gVcpOpenExtBuf, gVcpOpenExtLen);
 						else memcpy(dst, vdec_1080p_au0, sizeof(vdec_1080p_au0));
 					}
-					else if (do_hevc720_10b) memcpy(dst, vdec_hevc_720p_hdr10_au0, sizeof(vdec_hevc_720p_hdr10_au0));
+					else if (do_hevc720_10b) {
+						if (use_ext_hevc720) memcpy(dst, gVcpOpenExtBuf, gVcpOpenExtLen);
+						else memcpy(dst, vdec_hevc_720p_hdr10_au0, sizeof(vdec_hevc_720p_hdr10_au0));
+					}
 					else if (do_720) {
 						if (use_ext_720) memcpy(dst, gVcpOpenExtBuf, gVcpOpenExtLen);
 						else memcpy(dst, kVcpMulti720Au0, sizeof(kVcpMulti720Au0));
@@ -2741,7 +2747,10 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 						if (use_ext_1080) memcpy((void *)gD0BsKva, gVcpOpenExtBuf, gVcpOpenExtLen);
 						else memcpy((void *)gD0BsKva, vdec_1080p_au0, sizeof(vdec_1080p_au0));
 					}
-					else if (do_hevc720_10b) memcpy((void *)gD0BsKva, vdec_hevc_720p_hdr10_au0, sizeof(vdec_hevc_720p_hdr10_au0));
+					else if (do_hevc720_10b) {
+						if (use_ext_hevc720) memcpy((void *)gD0BsKva, gVcpOpenExtBuf, gVcpOpenExtLen);
+						else memcpy((void *)gD0BsKva, vdec_hevc_720p_hdr10_au0, sizeof(vdec_hevc_720p_hdr10_au0));
+					}
 					else if (do_720) {
 						if (use_ext_720) memcpy((void *)gD0BsKva, gVcpOpenExtBuf, gVcpOpenExtLen);
 						else memcpy((void *)gD0BsKva, kVcpMulti720Au0, sizeof(kVcpMulti720Au0));
@@ -2828,7 +2837,8 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 						gVcpCtx.expect_buf_h = 720u; gVcpCtx.expect_buf_h_max = 768u;
 						gVcpCtx.expect_y_sz_min = 1382400u;
 						gVcpCtx.expect_y_sz_max = fbp * VCP_PAGE_4K;
-						gVcpCtx.multi_au[0] = vdec_hevc_720p_hdr10_au0; gVcpCtx.multi_au_len[0] = sizeof(vdec_hevc_720p_hdr10_au0);
+						gVcpCtx.multi_au[0] = use_ext_hevc720 ? gVcpOpenExtBuf : vdec_hevc_720p_hdr10_au0;
+						gVcpCtx.multi_au_len[0] = use_ext_hevc720 ? gVcpOpenExtLen : (uint32_t)sizeof(vdec_hevc_720p_hdr10_au0);
 						gVcpCtx.multi_au[1] = vdec_hevc_720p_hdr10_au1; gVcpCtx.multi_au_len[1] = sizeof(vdec_hevc_720p_hdr10_au1);
 						gVcpCtx.multi_au[2] = vdec_hevc_720p_hdr10_au2; gVcpCtx.multi_au_len[2] = sizeof(vdec_hevc_720p_hdr10_au2);
 						gVcpCtx.multi_au[3] = vdec_hevc_720p_hdr10_au3; gVcpCtx.multi_au_len[3] = sizeof(vdec_hevc_720p_hdr10_au3);
@@ -2875,10 +2885,10 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 						gVcpCtx.multi_au[3] = do_320 ? kVcpMulti320Au3 : kVcpMultiAu3;
 						gVcpCtx.multi_au_len[3] = do_320 ? sizeof(kVcpMulti320Au3) : sizeof(kVcpMultiAu3);
 					}
-					gVcpCtx.multi_au_count = do_multi ? ((use_ext_720 || use_ext_1080) ? 1u : 4u) : 0u;
+					gVcpCtx.multi_au_count = do_multi ? ((use_ext_720 || use_ext_1080 || use_ext_hevc720) ? 1u : 4u) : 0u;
 					gVcpCtx.multi_bs_kva = do_multi ? (void *)gIdrKva : NULL;
 					uint32_t sps_len = do_1080 ? (use_ext_1080 ? gVcpOpenExtLen : (uint32_t)sizeof(vdec_1080p_au0)) :
-					    (do_hevc720_10b ? (uint32_t)sizeof(vdec_hevc_720p_hdr10_au0) :
+					    (do_hevc720_10b ? (use_ext_hevc720 ? gVcpOpenExtLen : (uint32_t)sizeof(vdec_hevc_720p_hdr10_au0)) :
 					    (do_720 ? (use_ext_720 ? gVcpOpenExtLen : (uint32_t)sizeof(kVcpMulti720Au0)) :
 					    (do_hevc320 ? (uint32_t)sizeof(kVcpHevc320Au0) :
 					    (do_320 ? (uint32_t)sizeof(kVcpMulti320Au0) :
@@ -2995,9 +3005,13 @@ vcp_cdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
  * after the first IDR: the firmware 0xc005 parser trap is what kills the
  * session.  Both 3-byte and 4-byte start codes are accepted. */
 static int
-vcp_stream_ext_validate(const uint8_t *buf, uint32_t len)
+vcp_stream_ext_validate(uint32_t codec, const uint8_t *buf, uint32_t len)
 {
-	return hk_vcp_stream_ext_validate_h264(buf, len) ? 0 : EINVAL;
+	if (codec == HK_VCP_CODEC_H264)
+		return hk_vcp_stream_ext_validate_h264(buf, len) ? 0 : EINVAL;
+	if (codec == HK_VCP_CODEC_HEVC)
+		return hk_vcp_stream_ext_validate_hevc(buf, len) ? 0 : EINVAL;
+	return EINVAL;
 }
 
 struct vcp_stream_open_outcome {
@@ -3023,7 +3037,7 @@ vcp_stream_open_with_ext(const char *cmd, const uint8_t *ext, uint32_t len,
 	memset(out, 0, sizeof(*out));
 	out->state = HK_VCP_STREAM_STATE_ERROR;
 	out->status = VCP_ERR_NOT_READY;
-	char cmd_buf[24];
+	char cmd_buf[32];
 	size_t cmd_len = strlen(cmd);
 	if (cmd_len == 0u || cmd_len >= sizeof(cmd_buf)) return EINVAL;
 	memcpy(cmd_buf, cmd, cmd_len + 1u);
@@ -3102,19 +3116,22 @@ vcp_stream_open_ioctl_ext(struct hakios_vcp_stream_open_ext *req)
 	    req->reserved != 0u || req->extradata_ptr == 0u || req->extradata_len < 12u ||
 	    req->extradata_len > VCP_STREAM_EXT_MAX_BYTES)
 		return EINVAL;
-	/* Frozen 56-byte ABI: 720p keeps stream-open-720; 1080p H.264 maps to
-	 * the verified persistent 1080 path (stream-open-1080). */
+	/* Frozen 56-byte ABI: 720p H.264 keeps stream-open-720; 1080p H.264 maps
+	 * to stream-open-1080; HEVC 720p Main10 maps to stream-open-hevc-720-10b. */
 	const char *cmd = NULL;
 	if (req->codec == HK_VCP_CODEC_H264 && req->bitdepth == 8u) {
 		if (req->width == 1280u && req->height == 720u) cmd = "stream-open-720";
 		else if (req->width == 1920u && req->height == 1080u) cmd = "stream-open-1080";
+	} else if (req->codec == HK_VCP_CODEC_HEVC && req->bitdepth == 10u &&
+	    req->width == 1280u && req->height == 720u) {
+		cmd = "stream-open-hevc-720-10b";
 	}
 	if (!cmd) return EOPNOTSUPP;
 	uint32_t len = req->extradata_len;
 	uint8_t *tmp = kalloc_data(len, Z_WAITOK);
 	if (!tmp) return ENOMEM;
 	int err = copyin((user_addr_t)req->extradata_ptr, tmp, len);
-	if (err == 0) err = vcp_stream_ext_validate(tmp, len);
+	if (err == 0) err = vcp_stream_ext_validate(req->codec, tmp, len);
 	if (err != 0) { kfree_data(tmp, len); return err; }
 
 	struct vcp_stream_open_outcome out;
@@ -3144,20 +3161,25 @@ vcp_stream_open_ioctl_v2(struct hakios_vcp_stream_open_v2 *req)
 	    req->extradata_ptr == 0u || req->extradata_len < 12u ||
 	    req->extradata_len > VCP_STREAM_EXT_MAX_BYTES)
 		return EINVAL;
-	/* Phase 1 whitelist: 1920x1080 8-bit H.264 only.  Everything else is
-	 * fail-closed (never falls back to a cold fixture). */
-	if (req->codec != HK_VCP_CODEC_H264 || req->width != 1920u ||
-	    req->height != 1080u || req->bitdepth != 8u)
-		return EOPNOTSUPP;
+	/* Whitelist: 1920x1080 8-bit H.264 and 1280x720 10-bit HEVC Main10.
+	 * Everything else is fail-closed (never falls back to a cold fixture). */
+	const char *cmd = NULL;
+	if (req->codec == HK_VCP_CODEC_H264 && req->width == 1920u &&
+	    req->height == 1080u && req->bitdepth == 8u)
+		cmd = "stream-open-1080";
+	else if (req->codec == HK_VCP_CODEC_HEVC && req->width == 1280u &&
+	    req->height == 720u && req->bitdepth == 10u)
+		cmd = "stream-open-hevc-720-10b";
+	if (!cmd) return EOPNOTSUPP;
 	uint32_t len = req->extradata_len;
 	uint8_t *tmp = kalloc_data(len, Z_WAITOK);
 	if (!tmp) return ENOMEM;
 	int err = copyin((user_addr_t)req->extradata_ptr, tmp, len);
-	if (err == 0) err = vcp_stream_ext_validate(tmp, len);
+	if (err == 0) err = vcp_stream_ext_validate(req->codec, tmp, len);
 	if (err != 0) { kfree_data(tmp, len); return err; }
 
 	struct vcp_stream_open_outcome out;
-	int oerr = vcp_stream_open_with_ext("stream-open-1080", tmp, len, true, &out);
+	int oerr = vcp_stream_open_with_ext(cmd, tmp, len, true, &out);
 	kfree_data(tmp, len);
 	if (oerr != 0) return oerr;
 	req->session_id = out.session_id;
@@ -3167,8 +3189,8 @@ vcp_stream_open_ioctl_v2(struct hakios_vcp_stream_open_v2 *req)
 	req->pic_w = out.pic_w; req->pic_h = out.pic_h;
 	req->buf_w = out.buf_w; req->buf_h = out.buf_h;
 	req->raw_bytes = out.raw_bytes;
-	printf("vcp: ioctl stream-open-v2 cmd=stream-open-1080 werr=%d status=%d state=%u session=%u fcc=%#x pic=%ux%u buf=%ux%u raw=%u\n",
-	    out.werr, req->status, req->state, req->session_id,
+	printf("vcp: ioctl stream-open-v2 cmd=%s werr=%d status=%d state=%u session=%u fcc=%#x pic=%ux%u buf=%ux%u raw=%u\n",
+	    cmd, out.werr, req->status, req->state, req->session_id,
 	    req->fourcc, req->pic_w, req->pic_h, req->buf_w, req->buf_h, req->raw_bytes);
 	if (out.werr != 0 && !out.ready) return out.werr;
 	return 0;
@@ -3193,7 +3215,7 @@ vcp_stream_open_ioctl(struct hakios_vcp_stream_open *req)
 	req->status = VCP_ERR_BAD_ARG;
 	if (!cmd) return EOPNOTSUPP;
 
-	char cmd_buf[24];
+	char cmd_buf[32];
 	size_t cmd_len = strlen(cmd);
 	if (cmd_len >= sizeof(cmd_buf)) return EINVAL;
 	memcpy(cmd_buf, cmd, cmd_len + 1u);
