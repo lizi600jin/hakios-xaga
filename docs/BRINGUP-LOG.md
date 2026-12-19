@@ -769,3 +769,9 @@ CoreAnimation: Failed to initialize Metal or OpenGLES contexts!
 - 真机 `avf_vcp_probe /private/var/hakios/test720_b2.mp4 90` PASS：`samples=91 sent=90 keyframes=3 cb_ok=90 cb_err=0 distinct=90 finish=0 last_pts=2967`；`vcpctl status` 关闭后 `READY_SEEN_AND_STOPPED_COLD err=0`。
 - 时序探针 30 帧：VCP decode 总 `321.1ms`，平均 `10.7ms/frame`，最大 `35.1ms`（约 93fps 平均，满足 720p30 实时）；同轮 `AVAssetReader copyNextSampleBuffer` 耗时 `8656.3ms`，AVFoundation 解封装/启动是当前耗时主因，非 VCP 解码。
 - 耗时定位补充：冷读 `/private/var/hakios/test720_b2.mp4`（1,685,864 B）经 HakiOS 文件系统耗时 `30461.5ms`（约 55 KB/s）；同一 boot 第二次读命中页缓存后 `289.1ms`。`AVAssetReader` 在未预热时同样受此拖慢（30 帧 `copyNextSampleBuffer` 8656ms），预热后 5 帧 reader 仅 2.9ms。VCP 解码 47.0ms/5帧（avg 9.4ms、max 11.8ms）不是瓶颈；后续播放需预热文件或启用原生 UFS 读取路径。
+
+#### A3-P2 UFS 冷读突破与真实 MP4 时序复核（boot-1396，2026-12-19）
+- 重建 loader（loader-src + mt6895 board，`BOARD_UFS_READ_LEASE=1`、`BOARD_NO_CONNSYS=1`、`BOARD_MALI_POWER/PREPOWER/EARLY/RETURN=0`、`XNU_WATCH_SECONDS=0`、`XNU_CORES=8`、`XNU_RETURN_AFTER=600`），新增 boot-arg `ufs_native=1`，其余与 boot-1395 一致；pack `--check-repro` PASS，boot-1396 sha256 `93badbeedd8a94737c7577a7b7e2215b215573e70999ee5c677082cb24f340ee`。
+- 真机 `kern.bootargs` 确认收到 `ufs_native=1`；`kern.hakios.ufs_native` 仍返回 ENOENT（kernel-1395 无该 sysctl 字符串），原生 sysctl 路径未生效。但新 loader 下冷读 `/private/var/hakios/test720_b2.mp4`（1,685,864 B）仅 `284.5ms`（约 5.8 MB/s），另一冷文件 `test720.mp4`（777,853 B）`132.1ms`；此前旧 loader 同文件冷读 `30461.5ms`（约 55 KB/s），冷读瓶颈已消除约两个数量级。
+- 真机 `avf_vcp_probe /private/var/hakios/test720_b2.mp4 90` PASS：`samples=91 sent=90 keyframes=3 cb_ok=90 cb_err=0 distinct=90 finish=0 last_pts=2967 last_hash=e999e16c059d6392`；`timing total=734.2ms reader=30.8ms decode=664.8ms avg=7.4ms max=11.6ms`（约 135fps 解码余量）；`asset_tracks=635.6ms`、`reader_setup=912.2ms` 仍为启动固定开销。
+- 测试后已通过 `vcpctl reboot-bootloader` 回 fastboot，刷回原厂 `boot_a` 并校验 SHA-256 `a02030232fe1080d6345f1ff5f1552ca2b773f747fa2d2c86133b9f3adad99a8`，Android 14 在线。
