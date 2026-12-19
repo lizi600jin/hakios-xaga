@@ -843,3 +843,6 @@ CoreAnimation: Failed to initialize Metal or OpenGLES contexts!
 ## 2026-12-19 20:03 — boot-1408 离线加固与自动接管
 - `libvcpvt.m` HDR 扩展字典值增加 `CFGetTypeID == CFDataGetTypeID` 前置检查，避免异常扩展类型先调用 `CFDataGetLength`；重新编译 `libvcpvt.dylib` 通过，构建 `root-1373.apfs`（apfsck clean，541 entries read back）与 `boot-1408.img`（sha256 `e2360d72642e44bd805173fcedcd83b8cf8269134d7b14ee12ef1b98dd6045be`，verify+repro PASS）。
 - 设备 USB 仍不稳定（曾短暂 0e8d:0003 后消失）；后台监控已切换为 boot-1408，设备一旦出现 adb/fastboot 即自动刷入并跑 HDR10 HEVC AVPlayer 验证（日志 `/tmp/autoresume1407.log`）。
+
+## 2026-12-19 20:07 — boot-1409 首帧 HDR10 取证日志
+- `libvcpvt.m` 在 MTST 分支首帧增加 `VCPVT: hdr10 dstfmt=... md=... cll=...` 日志，便于真机直接确认 fallback `x420` 像素格式与 Mastering/CLL 附件长度；重新构建 `root-1374.apfs`（apfsck clean，541 entries）与 `boot-1409.img`（sha256 `a0edae94e1368d58a5962c8342a4376c8b08f244811e29226b45bec82cfceb`，verify+repro PASS），后台监控已切换至 boot-1409。

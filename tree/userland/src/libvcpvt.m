@@ -251,6 +251,7 @@ static int detile_dispatch(const uint8_t *raw, size_t raw_len, const hk_vt_plan_
     return -10;
 }
 
+static int g_hdr_logged;
 static void on_vcp_frame(void *refcon, int32_t status, uint32_t info, IOSurfaceRef surf, uint64_t pts) {
     (void)refcon; (void)info;
     g_vcp_frames++;
@@ -287,6 +288,13 @@ static void on_vcp_frame(void *refcon, int32_t status, uint32_t info, IOSurfaceR
         if (g_hdr_cll)
             CVBufferSetAttachment(dst, kCVImageBufferContentLightLevelInfoKey,
                 g_hdr_cll, kCVAttachmentMode_ShouldPropagate);
+        if (!g_hdr_logged) {
+            g_hdr_logged = 1;
+            vlog("VCPVT: hdr10 dstfmt=%#x md=%ld cll=%ld\n",
+                 (unsigned)CVPixelBufferGetPixelFormatType(dst),
+                 g_hdr_mastering ? (long)CFDataGetLength(g_hdr_mastering) : 0L,
+                 g_hdr_cll ? (long)CFDataGetLength(g_hdr_cll) : 0L);
+        }
     }
     IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
     const uint8_t *base = (const uint8_t*)IOSurfaceGetBaseAddress(surf);
