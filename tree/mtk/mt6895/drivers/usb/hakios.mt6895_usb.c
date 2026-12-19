@@ -873,12 +873,28 @@ enum usb_hotplug_state {
 #define USB_HOTPLUG_BACKOFF_MIN_MS 250u
 #define USB_HOTPLUG_BACKOFF_MAX_MS 2000u
 #define USB_HOTPLUG_PROBE_GRACE_MS 500u    /* first retry only if host was silent */
+#define USB_HOTPLUG_SILENT_MS      250u    /* CONNECTED with opstate 0 and no SOF this long -> detach */
 #define USB_HOTPLUG_LOG_EVERY      8u      /* throttle retry logging */
 
 static volatile uint8_t usb_hotplug_state = USB_HOTPLUG_WAITING;
 static uint32_t usb_hotplug_attempts;
 static uint32_t usb_hotplug_backoff_ms = USB_HOTPLUG_BACKOFF_MIN_MS;
 static uint64_t usb_hotplug_next_at;
+static uint64_t usb_hotplug_silent_since;  /* 0 = link activity seen recently */
+static volatile bool usb_hotplug_sof_seen; /* set by usb_service_once on SOF_INTR */
+/*
+ * Serialises port access with hakios_mt6895_usb_quiesce().
+ *
+ * quiesce() sets usb_quiesced and then waits for usb_thread_busy to clear
+ * before clearing the pullup; usb_service_once()/usb_hotplug_recover_tick()
+ * mark themselves busy and re-check usb_quiesced with dsb sy barriers in
+ * between.  Both sides order a store before the other side's load, so either
+ * the worker sees usb_quiesced and leaves the port alone, or quiesce sees
+ * usb_thread_busy and waits for the current pass to finish.  Without this a
+ * worker preempted between its quiesce check and mac_set(SOFT_CONN) could
+ * re-assert the pullup after handoff.
+ */
+static volatile bool usb_thread_busy;
 
 /* Complete a control request with no data stage. */
 static void
@@ -3311,11 +3327,51 @@ usb_hotplug_set_state(uint8_t state, uint64_t now, uint32_t delay_ms)
 	}
 }
 
+/*
+ * Return false when the caller must not touch the port: either quiesce has
+ * started, or it raced with usb_port_enter() and won.  Every successful
+ * usb_port_enter() must be paired with usb_port_leave().
+ */
+static bool
+usb_port_enter(void)
+{
+	usb_thread_busy = true;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	if (usb_quiesced) {
+		usb_thread_busy = false;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		return false;
+	}
+	return true;
+}
+
+static void
+usb_port_leave(void)
+{
+	__asm__ volatile ("dsb sy" ::: "memory");
+	usb_thread_busy = false;
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
 static void
 usb_hotplug_init(void)
 {
 	uint64_t now = mach_absolute_time();
 
+	/*
+	 * Idempotent: if the watch window already saw a reset/SOF and moved the
+	 * state machine to CONNECTED (or armed a retry), preserve that instead
+	 * of resetting to WAITING and forgetting the live host.  usb_thread
+	 * calls this before usb_watch_events(), so normally this sets the
+	 * initial grace timer once.
+	 */
+	if (usb_quiesced || usb_hotplug_state == USB_HOTPLUG_QUIESCED) {
+		return;
+	}
+	if (usb_hotplug_state != USB_HOTPLUG_WAITING || usb_hotplug_next_at != 0u) {
+		return;
+	}
+	usb_hotplug_silent_since = 0u;
 	usb_hotplug_set_state(USB_HOTPLUG_WAITING, now, USB_HOTPLUG_PROBE_GRACE_MS);
 }
 
@@ -3324,7 +3380,16 @@ usb_hotplug_enter_disconnected(void)
 {
 	uint64_t now = mach_absolute_time();
 
+	/*
+	 * Once quiesce has started the port belongs to the next loader; do not
+	 * let an in-flight worker pass overwrite USB_HOTPLUG_QUIESCED.
+	 */
+	if (usb_quiesced || usb_hotplug_state == USB_HOTPLUG_QUIESCED) {
+		return;
+	}
 	/* Probe immediately: the cable may already be plugged back in. */
+	usb_hotplug_silent_since = 0u;
+	usb_hotplug_sof_seen = false;
 	usb_hotplug_set_state(USB_HOTPLUG_DISCONNECTED, now, 0u);
 	usb_hotplug_next_at = now;
 }
@@ -3338,6 +3403,8 @@ usb_hotplug_note_connected(const char *why)
 	if (prev == USB_HOTPLUG_QUIESCED || usb_quiesced) {
 		return;
 	}
+	usb_hotplug_silent_since = 0u;
+	usb_hotplug_sof_seen = false;
 	usb_hotplug_set_state(USB_HOTPLUG_CONNECTED, 0u, 0u);
 	usb_hotplug_next_at = 0u;
 	if (prev != USB_HOTPLUG_CONNECTED) {
@@ -3355,6 +3422,8 @@ usb_hotplug_note_vbus_attach(void)
 	    usb_hotplug_state == USB_HOTPLUG_QUIESCED) {
 		return;
 	}
+	usb_hotplug_silent_since = 0u;
+	usb_hotplug_sof_seen = false;
 	usb_hotplug_state = USB_HOTPLUG_WAITING;
 	usb_hotplug_attempts = 0;
 	usb_hotplug_backoff_ms = USB_HOTPLUG_BACKOFF_MIN_MS;
@@ -3372,28 +3441,73 @@ usb_hotplug_recover_tick(uint64_t now)
 {
 	uint32_t pm, misc;
 	uint32_t backoff;
+	uint32_t opstate, intr;
 
-	if (usb_quiesced) {
-		if (usb_hotplug_state != USB_HOTPLUG_QUIESCED) {
+	if (!usb_port_enter()) {
+		if (usb_quiesced && usb_hotplug_state != USB_HOTPLUG_QUIESCED) {
 			usb_hotplug_state = USB_HOTPLUG_QUIESCED;
 			usb_hotplug_next_at = 0u;
+			usb_hotplug_silent_since = 0u;
 		}
 		return;
 	}
 	if (usb_hotplug_state == USB_HOTPLUG_QUIESCED) {
-		return;
+		goto out;
 	}
 	if (usb_configured && usb_hotplug_state != USB_HOTPLUG_CONNECTED) {
 		usb_hotplug_note_connected("configured");
 	}
 	if (usb_hotplug_state == USB_HOTPLUG_CONNECTED) {
-		return;
+		/*
+		 * Silent-disconnect detector for CONNECTED.
+		 *
+		 * Some host controllers/PHYs drop D+ without ever latching
+		 * DISCONN_INTR (the reason this state machine exists).  Poll two
+		 * read-only status registers that are already read elsewhere in
+		 * this driver: U3D_USB20_OPSTATE and the COMMON_USB_INTR latch
+		 * (SOF_INTR is cleared only by usb_service_once; reading here
+		 * has no side effect).  Require BOTH opstate == 0 AND no SOF for
+		 * USB_HOTPLUG_SILENT_MS before arming recovery, so a merely
+		 * idle/suspended bus with a live PHY state cannot be mistaken
+		 * for an unplug.  On trigger we only change state; the existing
+		 * backoff pulse path does the actual SOFT_CONN pulse.
+		 *
+		 * Rollback boundary: set USB_HOTPLUG_SILENT_MS to 0 (or remove
+		 * this branch) to restore pure interrupt/configured-driven
+		 * recovery; no other state depends on it.  No register write or
+		 * reset is performed here.
+		 */
+		opstate = mac_rd(U3D_USB20_OPSTATE);
+		intr = mac_rd(U3D_COMMON_USB_INTR);
+		if (opstate != 0u || usb_hotplug_sof_seen || (intr & SOF_INTR) != 0u) {
+			usb_hotplug_sof_seen = false;
+			usb_hotplug_silent_since = 0u;
+		} else if (usb_hotplug_silent_since == 0u) {
+			usb_hotplug_silent_since = now;
+		} else if (now >= usb_hotplug_silent_since &&
+		    (now - usb_hotplug_silent_since) >=
+		    usb_hotplug_delay_ticks(USB_HOTPLUG_SILENT_MS)) {
+			/*
+			 * Clear usb_configured as well: otherwise the
+			 * configured override above revives the link on the
+			 * very next tick, hiding the pulse path and leaving
+			 * DISCONNECTED <-> CONNECTED oscillating every
+			 * silent timeout.  SET_CONFIGURATION will set it
+			 * again after the host re-enumerates.
+			 */
+			usb_configured = false;
+			printf("usb: hotplug silent disconnect (opstate 0, no sof %u ms)\n",
+			    (unsigned)USB_HOTPLUG_SILENT_MS);
+			usb_hotplug_enter_disconnected();
+		}
+		goto out;
 	}
+	usb_hotplug_silent_since = 0u;
 	if (now < usb_hotplug_next_at) {
-		return;
+		goto out;
 	}
 	if (usb_mac == 0) {
-		return;
+		goto out;
 	}
 
 	/*
@@ -3410,6 +3524,13 @@ usb_hotplug_recover_tick(uint64_t now)
 	/* Drop the D+ pullup long enough for the host to register a detach. */
 	mac_clear(U3D_POWER_MANAGEMENT, SOFT_CONN);
 	delay(USB_HOTPLUG_PULLDOWN_US);
+	/*
+	 * Re-check quiesced with a barrier immediately before restoring SOFT_CONN.
+	 * quiesce waits for usb_thread_busy (which we still hold) before it
+	 * clears the pullup itself, so even if quiesce lands right after this
+	 * check, it clears the pullup only after usb_port_leave() below.
+	 */
+	__asm__ volatile ("dsb sy" ::: "memory");
 	if (!usb_quiesced) {
 		mac_set(U3D_POWER_MANAGEMENT, SOFT_CONN | SUSPENDM_ENABLE);
 	}
@@ -3439,12 +3560,17 @@ usb_hotplug_recover_tick(uint64_t now)
 		    (mac_rd(U3D_MISC_CTRL) & MISC_VBUS_FRC_EN) ? 1u : 0u,
 		    (mac_rd(U3D_MISC_CTRL) & MISC_VBUS_ON) ? 1u : 0u);
 	}
+out:
+	usb_port_leave();
 }
 
 static bool
 usb_service_once(uint32_t intr, uint32_t *seenp)
 {
-	if (usb_quiesced) {
+	bool worked;
+	uint32_t tx_before, rx_before;
+
+	if (!usb_port_enter()) {
 		return false;
 	}
 	/*
@@ -3452,11 +3578,20 @@ usb_service_once(uint32_t intr, uint32_t *seenp)
 	 * fresh SETUP is answered before a bulk frame is moved; then EP2, which is what the
 	 * loopback test exercises.
 	 */
-	ep0_poll();
+	worked = ep0_poll();
+	tx_before = ep2_tx_off;
+	rx_before = ep2_rx_packets;
 	ep2_service();
+	if (ep2_tx_off != tx_before || ep2_rx_packets != rx_before) {
+		worked = true;
+	}
 
 	if (intr != 0u) {
 		mac_wr(U3D_COMMON_USB_INTR, intr);      /* W1C, every time */
+		worked = true;
+	}
+	if ((intr & SOF_INTR) != 0u) {
+		usb_hotplug_sof_seen = true;
 	}
 
 	if (intr & ~(*seenp)) {
@@ -3522,6 +3657,8 @@ usb_service_once(uint32_t intr, uint32_t *seenp)
 			}
 		}
 	}
+	usb_port_leave();
+	return worked;
 }
 
 static void
@@ -3529,6 +3666,17 @@ usb_watch_events(void)
 {
 	uint32_t seen = 0;
 
+	/*
+	 * The initial register writes are part of the port-access serialisation:
+	 * if quiesce already started (or races with us), usb_port_enter() keeps
+	 * them out, and quiesce waits for usb_thread_busy before clearing the
+	 * pullup.  The watch loop below only does register writes through
+	 * usb_service_once() (guarded the same way) and stops as soon as
+	 * usb_quiesced is observed; its remaining direct accesses are reads.
+	 */
+	if (!usb_port_enter()) {
+		return;
+	}
 	mac_wr(U3D_COMMON_USB_INTR_ENABLE, DISCONN_INTR | CONN_INTR | SOF_INTR |
 	    RESET_INTR | RESUME_INTR | SUSPEND_INTR);
 
@@ -3538,6 +3686,7 @@ usb_watch_events(void)
 	printf("usb: test mode %#x misc %#x opstate %#x host pdn %#x\n",
 	    mac_rd(U3D_USB2_TEST_MODE), mac_rd(U3D_USB20_MISC_CONTROL), mac_rd(U3D_USB20_OPSTATE),
 	    ippc_rd(IP_PW_CTRL1));
+	usb_port_leave();
 
 	/*
 	 * FORCE_FS stays off.
@@ -3558,10 +3707,15 @@ usb_watch_events(void)
 	uint32_t sofs = 0;
 
 	for (uint32_t round = 0; round < 3000u; round++) {
-		uint32_t intr = mac_rd(U3D_COMMON_USB_INTR);
-		uint32_t opstate = mac_rd(U3D_USB20_OPSTATE);
+		uint32_t intr, opstate;
 
-		usb_service_once(intr, &seen);
+		if (usb_quiesced) {
+			break;
+		}
+		intr = mac_rd(U3D_COMMON_USB_INTR);
+		opstate = mac_rd(U3D_USB20_OPSTATE);
+
+		(void)usb_service_once(intr, &seen);
 
 		if (live_at == 0xffffffffu && (round < 800u ? (round % 50u) == 0u : (round % 500u) == 0u)) {
 			printf("usb: [%u us] opstate %#x ltssm %#x dev conf %#x power %#x ep0 %#x lv1 %#x\n",
@@ -3638,8 +3792,15 @@ usb_thread(__unused void *parameter, __unused wait_result_t result)
 
 	usb_probe();
 	usb_take_over();
-	usb_watch_events();
+	/*
+	 * Initialise the hotplug state machine before the watch window: a reset
+	 * or SOF handled inside usb_watch_events() moves it to CONNECTED, and
+	 * calling usb_hotplug_init() afterwards used to reset that back to
+	 * WAITING and lose the live host.  usb_hotplug_init() is also
+	 * idempotent and preserves any non-WAITING state.
+	 */
 	usb_hotplug_init();
+	usb_watch_events();
 
 	for (;;) {
 		uint32_t conf;
@@ -3687,19 +3848,19 @@ usb_thread(__unused void *parameter, __unused wait_result_t result)
 				break;
 			}
 			/*
-			 * Trial804e: usb_service_once() returns void. Trial799 gave it a bool return and
-			 * that worked; the Trial802 rewrite dropped the return without dropping the use,
-			 * and a void value in a condition is undefined -- so the compiler emitted a trap
-			 * and the kernel stopped at _usb_thread+0x30 (brk #0x1) on the first pass of the
-			 * loop, about 23 seconds in, every time.
-			 *
-			 * Nothing here needs the answer any more: the endpoint work happens unconditionally
-			 * and the interrupt is acknowledged inside the call.
+			 * Trial804e history: the Trial802 rewrite left usb_service_once() declared
+			 * void while an earlier caller tested its bool result, so the compiler
+			 * emitted a trap (_usb_thread+0x30, brk #0x1).  It is declared bool again
+			 * and now returns a defined value on every path (falling off a non-void
+			 * function is undefined behaviour even when callers ignore the result).
+			 * The endpoint work happens unconditionally and the interrupt is
+			 * acknowledged inside the call, so the threaded loop ignores the result;
+			 * the busy/idle decision below uses the endpoint counters directly.
 			 */
 			uint32_t before = ep2_tx_off;
 			uint32_t before_rx = ep2_rx_packets;
 
-			usb_service_once(mac_rd(U3D_COMMON_USB_INTR), &last_intr);
+			(void)usb_service_once(mac_rd(U3D_COMMON_USB_INTR), &last_intr);
 			gUsbPasses++;
 
 			/*
@@ -3795,7 +3956,29 @@ void
 hakios_mt6895_usb_quiesce(void)
 {
 	usb_quiesced = true;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	/*
+	 * Handshake with the worker instead of relying on a fixed sleep alone:
+	 * usb_service_once(), usb_hotplug_recover_tick() and the initial writes
+	 * in usb_watch_events() set usb_thread_busy with a barrier before
+	 * re-checking usb_quiesced, so once this loop sees usb_thread_busy clear
+	 * no pass can still be writing the port.  Wait without a deadline: a
+	 * worker preempted between its quiesce re-check and mac_set(SOFT_CONN)
+	 * still holds usb_thread_busy, so releasing early could re-assert the
+	 * pullup after handoff.  The busy sections are all bounded (one service
+	 * pass or one <=20 ms pullup-low delay).
+	 */
+	while (usb_thread_busy) {
+		delay(1000);
+		__asm__ volatile ("dsb sy" ::: "memory");
+	}
+	/*
+	 * Only after the worker has left the port publish QUIESCED, so an
+	 * in-flight pass cannot overwrite the final state (sysctl telemetry).
+	 */
 	usb_hotplug_state = USB_HOTPLUG_QUIESCED;
+	usb_hotplug_next_at = 0u;
+	usb_hotplug_silent_since = 0u;
 	__asm__ volatile ("dsb sy" ::: "memory");
 	/*
 	 * Wait out the longest in-flight recovery pulse (pullup low + restore)

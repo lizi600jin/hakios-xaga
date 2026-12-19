@@ -174,6 +174,33 @@ body_has(const char *src, const char *name, const char *needle)
 	return found;
 }
 
+static bool
+body_has_in_order(const char *src, const char *name,
+    const char *first, const char *second)
+{
+	size_t len = 0;
+	const char *body = function_body(src, name, &len);
+	char *copy;
+	bool ok;
+
+	if (body == NULL) {
+		return false;
+	}
+	copy = malloc(len + 1u);
+	if (copy == NULL) {
+		return false;
+	}
+	memcpy(copy, body, len);
+	copy[len] = '\0';
+	{
+		const char *a = strstr(copy, first);
+		const char *b = strstr(copy, second);
+		ok = a != NULL && b != NULL && a < b;
+	}
+	free(copy);
+	return ok;
+}
+
 static long
 parse_define_u(const char *src, const char *name)
 {
@@ -204,6 +231,7 @@ test_source_static(const char *src)
 	long bmin = parse_define_u(src, "USB_HOTPLUG_BACKOFF_MIN_MS");
 	long bmax = parse_define_u(src, "USB_HOTPLUG_BACKOFF_MAX_MS");
 	long grace = parse_define_u(src, "USB_HOTPLUG_PROBE_GRACE_MS");
+	long silent = parse_define_u(src, "USB_HOTPLUG_SILENT_MS");
 	const char *f;
 
 	/* Legacy unbounded 2us pulse and its globals must be gone. */
@@ -222,6 +250,8 @@ test_source_static(const char *src)
 	CHECK(grace > 0, "probe grace must be positive");
 	CHECK(bmax <= 5000,
 	    "backoff max (%ld ms) should stay <= 5 s", bmax);
+	CHECK(silent > 0 && silent <= 2000,
+	    "silent disconnect timeout (%ld ms) must be in (0, 2 s]", silent);
 
 	/* State machine is explicit and initialized. */
 	CHECK(strstr(src, "enum usb_hotplug_state") != NULL,
@@ -233,10 +263,35 @@ test_source_static(const char *src)
 	    "hotplug states missing");
 	CHECK(strstr(src, "usb_hotplug_init();") != NULL,
 	    "usb_hotplug_init() not called");
+	/* Init must run before the watch window and preserve state seen there. */
+	{
+		size_t tlen = 0;
+		const char *tb = function_body(src, "usb_thread", &tlen);
+		CHECK(tb != NULL, "usb_thread body not found (init order)");
+		if (tb != NULL) {
+			char *copy = malloc(tlen + 1u);
+			if (copy != NULL) {
+				const char *init_at, *watch_at;
+				memcpy(copy, tb, tlen);
+				copy[tlen] = '\0';
+				init_at = strstr(copy, "usb_hotplug_init();");
+				watch_at = strstr(copy, "usb_watch_events();");
+				CHECK(init_at != NULL && watch_at != NULL &&
+				    init_at < watch_at,
+				    "usb_hotplug_init() must precede usb_watch_events()");
+				free(copy);
+			}
+		}
+	}
+	CHECK(body_has(src, "usb_hotplug_init", "USB_HOTPLUG_QUIESCED") &&
+	    body_has(src, "usb_hotplug_init",
+	    "usb_hotplug_state != USB_HOTPLUG_WAITING"),
+	    "usb_hotplug_init must preserve an already-active state");
 
 	/* Recover tick safety. */
-	CHECK(body_has(src, "usb_hotplug_recover_tick", "if (usb_quiesced)"),
-	    "recover_tick must check usb_quiesced");
+	CHECK(body_has(src, "usb_hotplug_recover_tick", "usb_port_enter()") &&
+	    body_has(src, "usb_port_enter", "if (usb_quiesced)"),
+	    "recover_tick must check usb_quiesced via usb_port_enter");
 	CHECK(body_has(src, "usb_hotplug_recover_tick", "USB_HOTPLUG_PULLDOWN_US"),
 	    "recover_tick must use the >=10ms pulldown");
 	CHECK(body_has(src, "usb_hotplug_recover_tick",
@@ -247,12 +302,47 @@ test_source_static(const char *src)
 	    "recover_tick must re-assert VBUS force bits");
 	CHECK(body_has(src, "usb_hotplug_recover_tick", "USB_HOTPLUG_BACKOFF_MAX_MS"),
 	    "recover_tick must clamp backoff to max");
+	/* CONNECTED silent-disconnect detector: read-only, conservative, guarded. */
+	CHECK(body_has(src, "usb_hotplug_recover_tick",
+	    "mac_rd(U3D_USB20_OPSTATE)") &&
+	    body_has(src, "usb_hotplug_recover_tick", "USB_HOTPLUG_SILENT_MS") &&
+	    body_has(src, "usb_hotplug_recover_tick",
+	    "usb_hotplug_enter_disconnected();"),
+	    "recover_tick must implement CONNECTED silent-disconnect detection");
+	CHECK(body_has(src, "usb_hotplug_recover_tick", "usb_configured = false;") &&
+	    body_has_in_order(src, "usb_hotplug_recover_tick",
+	    "usb_configured = false;", "usb_hotplug_enter_disconnected();"),
+	    "silent disconnect must clear usb_configured before arming recovery");
+	CHECK(body_has(src, "usb_hotplug_enter_disconnected", "if (usb_quiesced") &&
+	    body_has(src, "usb_hotplug_enter_disconnected", "USB_HOTPLUG_QUIESCED"),
+	    "enter_disconnected must not overwrite quiesced state");
+	CHECK(body_has(src, "usb_hotplug_recover_tick",
+	    "(intr & SOF_INTR) != 0u") ||
+	    body_has(src, "usb_hotplug_recover_tick", "usb_hotplug_sof_seen"),
+	    "silent detection must require no SOF activity");
+	/* Port access serialised against quiesce on worker and quiesce sides. */
+	CHECK(body_has(src, "usb_port_enter", "dsb sy") &&
+	    body_has(src, "usb_port_leave", "dsb sy") &&
+	    body_has(src, "usb_port_enter", "usb_quiesced"),
+	    "usb_port_enter/leave must provide a barrier handshake");
+	CHECK(body_has(src, "usb_hotplug_recover_tick", "usb_port_enter()") &&
+	    body_has(src, "usb_hotplug_recover_tick", "usb_port_leave();") &&
+	    body_has(src, "usb_service_once", "usb_port_enter()") &&
+	    body_has(src, "usb_service_once", "usb_port_leave();"),
+	    "service_once/recover_tick must bracket port access with enter/leave");
+	CHECK(body_has_in_order(src, "usb_watch_events", "usb_port_enter()",
+	    "mac_wr(U3D_COMMON_USB_INTR_ENABLE") &&
+	    body_has_in_order(src, "usb_watch_events", "usb_port_enter()",
+	    "mac_set(U3D_POWER_MANAGEMENT, SOFT_CONN") &&
+	    body_has(src, "usb_watch_events", "if (usb_quiesced)") &&
+	    body_has(src, "usb_watch_events", "break;"),
+	    "usb_watch_events writes must be guarded and loop must stop on quiesce");
 	/* Destructive resets are fatal on this board: never inside recovery. */
 	{
 		static const char *const forbidden[] = {
 			"USB_DEVICE_RESET", "USB_PORT_CYCLE", "USB_IP_SW_RESET",
 			"usb_take_over", "usb_full_reset_state", "SSUSB_DEV_SW_RST",
-			"mac_wr(U3D_DEVICE_CONF", "phy_wr(", "usb_probe(",
+			"mac_wr(U3D_DEVICE_CONF", "mac_wr(", "phy_wr(", "usb_probe(",
 		};
 		size_t i;
 
@@ -275,6 +365,13 @@ test_source_static(const char *src)
 	    "SOF must not override a simultaneous DISCONN/RESET");
 	CHECK(body_has(src, "usb_service_once", "usb_hotplug_note_vbus_attach();"),
 	    "CONN path must give the host a grace window");
+	/* bool return must be defined on every path, not fall off the end. */
+	CHECK(strstr(src, "static bool\nusb_service_once(") != NULL &&
+	    body_has(src, "usb_service_once", "return worked;") &&
+	    strstr(src, "Trial804e: usb_service_once() returns void.") == NULL,
+	    "usb_service_once must return a defined bool and stale comment must be gone");
+	CHECK(body_has(src, "usb_service_once", "return false;"),
+	    "usb_service_once must bail out when quiesced");
 
 	/* Thread loop. */
 	f = strstr(src, "usb_hotplug_recover_tick(mach_absolute_time());");
@@ -307,6 +404,12 @@ test_source_static(const char *src)
 	CHECK(body_has(src, "hakios_mt6895_usb_quiesce",
 	    "delay(USB_HOTPLUG_PULLDOWN_US + 5000u)"),
 	    "quiesce must wait out the longest recovery pulse");
+	CHECK(body_has(src, "hakios_mt6895_usb_quiesce",
+	    "while (usb_thread_busy)") &&
+	    !body_has(src, "hakios_mt6895_usb_quiesce", "waited_us") &&
+	    body_has_in_order(src, "hakios_mt6895_usb_quiesce",
+	    "while (usb_thread_busy)", "usb_hotplug_state = USB_HOTPLUG_QUIESCED;"),
+	    "quiesce must wait unbounded for worker then publish QUIESCED");
 
 	/* Telemetry exposes state for on-device verification. */
 	CHECK(strstr(src, "hotplug(state=%u retries=%u)") != NULL,
@@ -336,6 +439,11 @@ struct model {
 	unsigned pulses;
 	uint64_t last_low_start;
 	uint64_t last_low_dur;
+	bool opstate_live;
+	bool sof_activity;
+	bool sof_seen;
+	bool configured;
+	uint64_t silent_since_ms;
 };
 
 struct params {
@@ -343,6 +451,7 @@ struct params {
 	uint32_t bmin_ms;
 	uint32_t bmax_ms;
 	uint32_t grace_ms;
+	uint32_t silent_ms;
 };
 
 static void
@@ -358,7 +467,35 @@ model_tick(struct model *m, const struct params *p)
 	if (m->state == M_QUIESCED) {
 		return;
 	}
+	/* Mirror of recover_tick()'s usb_configured override at the top. */
+	if (m->configured && m->state != M_CONNECTED) {
+		m->attempts = 0;
+		m->backoff_ms = p->bmin_ms;
+		m->next_at_ms = 0;
+		m->silent_since_ms = 0;
+		m->sof_seen = false;
+		m->opstate_live = true;
+		m->state = M_CONNECTED;
+	}
 	if (m->state == M_CONNECTED) {
+		if (p->silent_ms == 0u) {
+			return;
+		}
+		if (m->opstate_live || m->sof_seen) {
+			m->sof_seen = false;
+			m->silent_since_ms = 0;
+		} else if (m->silent_since_ms == 0) {
+			m->silent_since_ms = m->now_ms;
+		} else if (m->now_ms - m->silent_since_ms >= p->silent_ms) {
+			/* Mirror driver: clear configured so next tick's override
+			 * cannot revive the silently detached link. */
+			m->configured = false;
+			m->silent_since_ms = 0;
+			m->state = M_DISCONNECTED;
+			m->attempts = 0;
+			m->backoff_ms = p->bmin_ms;
+			m->next_at_ms = m->now_ms;
+		}
 		return;
 	}
 	if (m->now_ms < m->next_at_ms) {
@@ -404,6 +541,20 @@ model_init(struct model *m, const struct params *p)
 }
 
 static void
+model_init_preserve(struct model *m, const struct params *p)
+{
+	/* Mirrors usb_hotplug_init(): idempotent, keeps active state. */
+	if (m->quiesced || m->state == M_QUIESCED) {
+		return;
+	}
+	if (m->state != M_WAITING || m->next_at_ms != 0) {
+		return;
+	}
+	m->silent_since_ms = 0;
+	m->next_at_ms = p->grace_ms;
+}
+
+static void
 model_connected(struct model *m, const struct params *p)
 {
 	if (m->state == M_QUIESCED || m->quiesced) {
@@ -412,12 +563,16 @@ model_connected(struct model *m, const struct params *p)
 	m->attempts = 0;
 	m->backoff_ms = p->bmin_ms;
 	m->next_at_ms = 0;
+	m->silent_since_ms = 0;
+	m->sof_seen = false;
+	m->opstate_live = true;
 	m->state = M_CONNECTED;
 }
 
 static void
 model_disconnected(struct model *m, const struct params *p)
 {
+	m->configured = false;
 	m->state = M_DISCONNECTED;
 	m->attempts = 0;
 	m->backoff_ms = p->bmin_ms;
@@ -471,6 +626,7 @@ test_model(const struct params *p)
 	}
 
 	/* 3. Reconnect stops probing and resets attempts. */
+	m.configured = true;
 	model_connected(&m, p);
 	CHECK(m.state == M_CONNECTED && m.attempts == 0,
 	    "model: reconnect did not reset state");
@@ -479,6 +635,52 @@ test_model(const struct params *p)
 		m.now_ms += 10000;
 		model_tick(&m, p);
 		CHECK(m.pulses == before, "model: pulsed while connected");
+	}
+
+	/* 3b. Init after connect must preserve CONNECTED. */
+	model_init_preserve(&m, p);
+	CHECK(m.state == M_CONNECTED, "model: init reset a live connection");
+
+	/* 3c. CONNECTED silent disconnect: live opstate/SOF keeps it; sustained
+	 * opstate==0 with no SOF transitions to DISCONNECTED without pulsing in
+	 * the same tick. */
+	{
+		unsigned pulses = m.pulses;
+		m.now_ms += 5000;
+		m.opstate_live = true;
+		model_tick(&m, p);
+		CHECK(m.state == M_CONNECTED,
+		    "model: live opstate falsely detected as silent detach");
+		m.opstate_live = false;
+		m.now_ms += 100;
+		model_tick(&m, p);       /* starts silent window */
+		CHECK(m.state == M_CONNECTED, "model: detached before silent timeout");
+		m.sof_seen = true;
+		m.now_ms += p->silent_ms;
+		model_tick(&m, p);       /* SOF keeps it connected */
+		CHECK(m.state == M_CONNECTED,
+		    "model: SOF activity did not prevent silent detach");
+		m.now_ms += 1;
+		model_tick(&m, p);       /* restart silent window */
+		m.now_ms += p->silent_ms - 1;
+		model_tick(&m, p);
+		CHECK(m.state == M_CONNECTED, "model: silent detach fired early");
+		m.now_ms += 1;
+		model_tick(&m, p);
+		CHECK(m.state == M_DISCONNECTED && m.pulses == pulses,
+		    "model: silent detach did not arm recovery");
+		CHECK(!m.configured,
+		    "model: silent detach left configured set (would oscillate)");
+		model_tick(&m, p);
+		CHECK(m.state == M_DISCONNECTED,
+		    "model: configured override revived silent-detached link");
+		CHECK(m.pulses == pulses + 1u,
+		    "model: silent detach did not probe immediately");
+		/* A later tick must not revive it either; backoff continues. */
+		m.now_ms = m.next_at_ms;
+		model_tick(&m, p);
+		CHECK(m.state == M_DISCONNECTED && m.pulses == pulses + 2u,
+		    "model: recovery after silent detach stopped pulsing");
 	}
 
 	/* 4. Disconnect arms immediate probe; another unplug/replug cycle works. */
@@ -519,9 +721,11 @@ main(int argc, char **argv)
 	p.bmin_ms = (uint32_t)parse_define_u(src, "USB_HOTPLUG_BACKOFF_MIN_MS");
 	p.bmax_ms = (uint32_t)parse_define_u(src, "USB_HOTPLUG_BACKOFF_MAX_MS");
 	p.grace_ms = (uint32_t)parse_define_u(src, "USB_HOTPLUG_PROBE_GRACE_MS");
+	p.silent_ms = (uint32_t)parse_define_u(src, "USB_HOTPLUG_SILENT_MS");
 
 	test_source_static(src);
-	if (p.pulldown_us != 0 && p.bmin_ms != 0 && p.bmax_ms != 0 && p.grace_ms != 0) {
+	if (p.pulldown_us != 0 && p.bmin_ms != 0 && p.bmax_ms != 0 &&
+	    p.grace_ms != 0 && p.silent_ms != 0) {
 		test_model(&p);
 	} else {
 		CHECK(false, "failed to parse hotplug tunables from %s", path);
