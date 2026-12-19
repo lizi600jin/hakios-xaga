@@ -95,7 +95,7 @@ struct hakios_vcp_stream_open_ext {
     uint32_t bitdepth;     /* 8 */
     uint32_t flags;        /* must be 0 */
     uint64_t extradata_ptr;/* user VA: Annex-B SPS(7)+PPS(8)+IDR(5)... */
-    uint32_t extradata_len;/* 1..HK_VCP_STREAM_MAX_AU_BYTES */
+    uint32_t extradata_len;/* 12..HK_VCP_STREAM_MAX_AU_BYTES */
     uint32_t session_id;   /* out: 1 on success */
     uint32_t state;        /* out: HK_VCP_STREAM_STATE_* */
     int32_t  status;       /* out: 0 or negative VCP_ERR_* */
