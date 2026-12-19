@@ -27,7 +27,7 @@
  *   - Only a whitelist of commands can ever be written (no reboot-bootloader, hyp, p1a*).
  */
 
-#define HK_VT_MAX_SURFACES   10u   /* == VCP_IDR_FB_COUNT */
+#define HK_VT_MAX_SURFACES   12u   /* == VCP_IDR_FB_COUNT */
 #define HK_VT_MAX_REORDER     3u   /* same bound metal_vt.inc checkIPB enforces */
 #define HK_VT_CMD_MAX        32u
 

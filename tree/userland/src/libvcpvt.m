@@ -34,7 +34,7 @@ static void vlog(const char *fmt, ...) {
     int n = vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
     if (n <= 0) return; if (n > (int)sizeof(line)-1) n = sizeof(line)-1;
     write(2, line, n);
-    int fd = open("/private/var/hakios/vcpvt.log", O_WRONLY|O_CREAT|O_APPEND, 0644);
+    int fd = open("/private/var/hakios/vcpvt1414.log", O_WRONLY|O_CREAT|O_APPEND, 0644);
     if (fd >= 0) { write(fd, line, n); close(fd); }
 }
 
@@ -404,26 +404,32 @@ static uint32_t build_ext_hevc(CMSampleBufferRef sb, const uint8_t *raw, size_t 
     (void)raw; (void)blen; (void)lenb;
     CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(sb);
     if (!fd || !au || au_len == 0u) return 0;
-    const uint8_t *ps[3] = { NULL, NULL, NULL };
-    size_t pn[3] = { 0, 0, 0 };
+    const uint8_t *ps[8]; size_t pn[8]; size_t np = 0; unsigned seen = 0;
     size_t count = 0; int nh = 0;
     const uint8_t *p0 = NULL; size_t n0 = 0;
     if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fd, 0, &p0, &n0, &count, &nh) != noErr ||
         count < 3u) return 0;
-    for (size_t i = 0; i < 3u; i++) {
+    for (size_t i = 0; i < count && np < 8u; i++) {
         const uint8_t *pp = NULL; size_t nn = 0; size_t cc = 0; int hh = 0;
         if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fd, i, &pp, &nn, &cc, &hh) != noErr ||
             !pp || nn == 0u) return 0;
-        ps[i] = pp; pn[i] = nn;
+        uint8_t nt = (uint8_t)((pp[0] >> 1) & 0x3fu);
+        if (nt == 32u) seen |= 1u;
+        else if (nt == 33u) seen |= 2u;
+        else if (nt == 34u) seen |= 4u;
+        else if (nt != 39u && nt != 40u) continue;
+        ps[np] = pp; pn[np] = nn; np++;
     }
+    if ((seen & 7u) != 7u) return 0;
     size_t o = 0;
-    for (size_t i = 0; i < 3u; i++) {
+    for (size_t i = 0; i < np; i++) {
         if (pn[i] > sizeof(g_extbuf) - o - 4u) { vlog("VCPVT: hevc ext overflow ps=%zu\n", pn[i]); return 0; }
         g_extbuf[o++] = 0; g_extbuf[o++] = 0; g_extbuf[o++] = 0; g_extbuf[o++] = 1;
         memcpy(g_extbuf + o, ps[i], pn[i]); o += pn[i];
     }
     if (au_len > sizeof(g_extbuf) - o) { vlog("VCPVT: hevc ext overflow au=%zu\n", au_len); return 0; }
     memcpy(g_extbuf + o, au, au_len); o += au_len;
+    vlog("VCPVT: hevc ext count=%zu used=%zu len=%zu\n", count, np, o);
     return (uint32_t)o;
 }
 

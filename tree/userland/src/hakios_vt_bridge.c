@@ -340,9 +340,10 @@ int32_t hk_vt_decode_au(hk_vt_session_t *s, const uint8_t *au, size_t len, uint6
         return HK_VT_ERR_NO_SURFACE;
     }
     hk_vt_surface_t *x = &s->surf[id];
-    if (s->ops.submit_au(s->ops.ctx, au, len, pts) != 0) {
-        vt_error(s, HK_VT_ERR_MALFUNCTION, pts);
-        return HK_VT_ERR_MALFUNCTION;
+    int32_t subrc = s->ops.submit_au(s->ops.ctx, au, len, pts);
+    if (subrc != 0) {
+        vt_error(s, subrc, pts);
+        return subrc;
     }
     bool have_meta = (s->ops.stream_read_frame_meta != NULL);
     hk_vt_frame_meta_t meta;
@@ -350,6 +351,11 @@ int32_t hk_vt_decode_au(hk_vt_session_t *s, const uint8_t *au, size_t len, uint6
     long got = have_meta ?
         s->ops.stream_read_frame_meta(s->ops.ctx, x->data, x->cap, &meta) :
         s->ops.stream_read_frame(s->ops.ctx, x->data, x->cap);
+    if (got == -EAGAIN || got == -EWOULDBLOCK) {
+        /* Decoder accepted the AU but the display frame is still reordered
+         * in the DPB; no output frame is available for this call. */
+        return HK_VT_OK;
+    }
     if (got < 0) {
         vt_error(s, HK_VT_ERR_BAD_DATA, pts);
         return HK_VT_ERR_BAD_DATA;
