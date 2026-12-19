@@ -828,3 +828,8 @@ CoreAnimation: Failed to initialize Metal or OpenGLES contexts!
 - 构建 `kernel-1402`（sha256 `f66e30237fed42375ea64228451579b943d2929e8418bfd791a1515c922aed90`）+ `root-1367.apfs` + `boot-1402.img`（sha256 `baf974266903eab7e329ba635f77114a1f5f89e9f4be67c287f8bb77ad9cb60f`，verify/repro PASS），刷入 boot_a 冷启。
 - 真机单会话 `vcp_hevc_stream_probe`（不接 AVPlayer/VT）：`open_v2 rc=0 fcc=0x5453544d pic=1280x720 buf=1280x768 raw=1843200`；AU0..AU3 共 4 帧全部 `readf rc=0 bytes=1843200`，AU1..3 submit `result=0 stage=38 errmap=0`；`close deinit=0 stop=0 status=0 state=0`，`vcpctl status=READY_SEEN_AND_STOPPED_COLD err=0`，未 QUARANTINED。
 - 回归：同 boot-1402 冷启播放 `test1080_alt.mp4` 仍 90/90 good/emit，H.264 1080p M2CS 路径无回归。
+
+#### Phase 3 用户态预研：HakiOS VCPHEVC 解码器取证（2026-12-19）
+- 真机探针确认 `/System/Library/VideoCodecs/VCPHEVC.videocodec` 可从 dyld cache `dlopen` 成功；导出符号 `VCPHEVCRegisterDecoder`（相对库基址偏移 `0xa2a0`）。
+- 反汇编其注册 block：`VTRegisterVideoDecoderWithInfo` 传入 fourcc `'hvc1'`（`0x68766331`）与原始 factory 回调位于库基址 **`+0x32ec`**（对应 H264SW 的 `+0xfee4` 模式）；后续 libvcpvt HEVC 扩展可直接使用该 factory 偏移，无需猜测。
+- HEVC VT 路径仍待实现：`hvc1`/`hev1` 参数集提取、2 字节 NAL 头过滤、MTST→P010/PixelBufferPool 10-bit 输出与 HDR10 附件。
