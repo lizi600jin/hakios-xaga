@@ -70,10 +70,14 @@ int main(int argc, char **argv) {
         const char *path = argc > 1 ? argv[1] : "/private/var/hakios/test720.mp4";
         int max_frames = argc > 2 ? atoi(argv[2]) : 90;
         if (max_frames < 1) max_frames = 90;
+        double trf0 = now_ms();
+        { FILE *rf = fopen(path, "rb"); size_t tot = 0; if (rf) { unsigned char buf[65536]; size_t n; while ((n = fread(buf, 1, sizeof(buf), rf)) > 0) tot += n; fclose(rf); } L("avfvcp: raw_read %zus in %.1fms\n", tot, now_ms() - trf0); }
+        double tsetup0 = now_ms();
         NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
         AVAssetTrack *track = [[asset tracksWithMediaType:AVMediaTypeVideo] firstObject];
         if (!track) { L("avfvcp: no video track\n"); return 2; }
+        L("avfvcp: asset_tracks %.1fms\n", now_ms() - tsetup0);
         L("avfvcp: asset dur=%.2f track=%zux%zu fps=%.2f\n",
                CMTimeGetSeconds(asset.duration), (size_t)track.naturalSize.width,
                (size_t)track.naturalSize.height, track.nominalFrameRate);
@@ -87,6 +91,7 @@ int main(int argc, char **argv) {
         [reader addOutput:out];
         if (![reader startReading]) { L("avfvcp: startReading failed %s\n", reader.error.localizedDescription.UTF8String); return 2; }
 
+        L("avfvcp: reader_setup %.1fms\n", now_ms() - tsetup0);
         cb_t c = {0};
         hk_vt_vt_session_t *v = NULL;
         hk_vt_format_t f = { HK_VT_CODEC_H264, 1280, 720, 8, 65536 };

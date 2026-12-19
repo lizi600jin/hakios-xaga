@@ -768,3 +768,4 @@ CoreAnimation: Failed to initialize Metal or OpenGLES contexts!
 - 误投 High Profile / 带 SPS/PPS 的 AU 会触发固件意外回调 `0xc005`，随后 `stream-close deinit_rc=-15`、同 boot 无法恢复；已通过重启冷清 VCP 恢复，测试后回刷原厂 boot_a 并校验 SHA-256 `a0203023...d99a8`。
 - 真机 `avf_vcp_probe /private/var/hakios/test720_b2.mp4 90` PASS：`samples=91 sent=90 keyframes=3 cb_ok=90 cb_err=0 distinct=90 finish=0 last_pts=2967`；`vcpctl status` 关闭后 `READY_SEEN_AND_STOPPED_COLD err=0`。
 - 时序探针 30 帧：VCP decode 总 `321.1ms`，平均 `10.7ms/frame`，最大 `35.1ms`（约 93fps 平均，满足 720p30 实时）；同轮 `AVAssetReader copyNextSampleBuffer` 耗时 `8656.3ms`，AVFoundation 解封装/启动是当前耗时主因，非 VCP 解码。
+- 耗时定位补充：冷读 `/private/var/hakios/test720_b2.mp4`（1,685,864 B）经 HakiOS 文件系统耗时 `30461.5ms`（约 55 KB/s）；同一 boot 第二次读命中页缓存后 `289.1ms`。`AVAssetReader` 在未预热时同样受此拖慢（30 帧 `copyNextSampleBuffer` 8656ms），预热后 5 帧 reader 仅 2.9ms。VCP 解码 47.0ms/5帧（avg 9.4ms、max 11.8ms）不是瓶颈；后续播放需预热文件或启用原生 UFS 读取路径。
