@@ -92,6 +92,7 @@ static LCK_MTX_DECLARE(gVcpLock, &gVcpLockGrp);
 static struct vcp_p1a_ctx gVcpCtx;
 static uint32_t gVcpStreamRequeuedMask;
 static uint32_t gVcpStreamServedThisAu;
+static uint32_t gVcpStreamDrainMode; /* after a successful DRAIN: READ_FRAME may pop every FIFO frame */
 /* Stock mtk_vdec_put_fb drains the whole display (q2) and free (q1) rings
  * per PUT_FB callback.  Keep display frames in a kernel FIFO so every
  * decoded/reordered frame is emitted exactly once while q2 is fully drained. */
@@ -3170,6 +3171,7 @@ vcp_stream_open_with_ext(const char *cmd, const uint8_t *ext, uint32_t len,
 	if (ready) {
 		gVcpStreamRequeuedMask = 0u;
 		gVcpStreamServedThisAu = 0u;
+		gVcpStreamDrainMode = 0u;
 		vcp_fb_fifo_reset();
 		out->ready = true;
 		out->session_id = 1u;
@@ -3326,6 +3328,7 @@ vcp_stream_open_ioctl(struct hakios_vcp_stream_open *req)
 	if (ready) {
 		gVcpStreamRequeuedMask = 0u;
 		gVcpStreamServedThisAu = 0u;
+		gVcpStreamDrainMode = 0u;
 		vcp_fb_fifo_reset();
 	}
 	req->state = ready ? HK_VCP_STREAM_STATE_READY :
@@ -3377,6 +3380,7 @@ vcp_stream_submit_ioctl(struct hakios_vcp_stream_submit *req)
 	}
 	gVcpStreamRequeuedMask = 0u;
 	gVcpStreamServedThisAu = 0u;
+	gVcpStreamDrainMode = 0u;
 	int rc;
 	/* In-band SPS/PPS (or HEVC VPS/SPS/PPS) on the SUBMIT seam trips the
 	 * firmware 0xc005 parser trap; parameter sets belong in the open
@@ -3437,8 +3441,10 @@ vcp_stream_drain_ioctl(struct hakios_vcp_stream_drain *req)
 	 * the firmware DPB into the display ring/FIFO *after* that.  Clear it so
 	 * each subsequent READ_FRAME may pop one of the drained frames instead of
 	 * returning EAGAIN forever. */
-	if (rc == VCP_OK)
+	if (rc == VCP_OK) {
 		gVcpStreamServedThisAu = 0u;
+		gVcpStreamDrainMode = 1u;
+	}
 	req->status = rc;
 	gVcpLastDrainRc = rc;
 	lck_mtx_unlock(&gVcpLock);
@@ -3633,7 +3639,7 @@ vcp_stream_read_frame_ioctl(struct hakios_vcp_stream_read_frame *req)
 		vcp_fb_fifo_recompute_mask();
 	}
 	if (q1_cnt > 0u || cnt > 0u) FlushPoC_DcacheRegion((vm_offset_t)vsi, 0x1a30u);
-	if (gVcpStreamServedThisAu != 0u) {
+	if (gVcpStreamServedThisAu != 0u && gVcpStreamDrainMode == 0u) {
 		/* q1 slots already returned to FW are safe to recycle even while
 		 * this AU has emitted its single display frame. */
 		requeue_mask |= (q1_mask & ~gVcpFbFifoMask);
