@@ -517,7 +517,7 @@ struct vcp_p1b_qcap_res {
 #define VCP_IDR_BYTES             76u
 #define VCP_AU_BYTES              (36u + VCP_IDR_BYTES)
 #define VCP_DISP_AU_BYTES (VCP_AU_BYTES + 16u)
-#define VCP_IDR_FB_COUNT          10u
+#define VCP_IDR_FB_COUNT          12u
 #define VCP_IDR_PAGES             (1u + 2u * VCP_IDR_FB_COUNT)
 #define VCP_IDR_MAX_BS_PAGES      16u
 #define VCP_IDR_MAX_FB_PAGES      800u
@@ -623,6 +623,7 @@ struct vcp_p2a_init_res {
 	uint32_t vsi_bitdepth;
 	uint32_t init_rx_words[VCP_MBOX0_MAX_WORDS];
 	uint32_t last_rx_words[VCP_MBOX0_MAX_WORDS];
+	uint32_t wa_fail_kind, wa_fail_msg, wa_fail_want, wa_fail_rx0, wa_fail_rx1, wa_fail_rx6, wa_fail_rx7;
 };
 
 struct vcp_share_region {
@@ -731,6 +732,8 @@ struct vcp_p1a_ctx {
 	uint32_t expect_buf_w, expect_buf_w_max, expect_buf_h, expect_buf_h_max;
 	uint32_t expect_y_sz_min, expect_y_sz_max;
 	uint32_t expect_bitdepth;
+	uint32_t diag_vsi[16];
+	uint32_t diag_vsi_mask;
 	bool allow_any_fourcc;
 	bool full_au;
 	bool split_hw, lat_cycle, d5_input;
@@ -903,9 +906,13 @@ int vcp_p1a_run_hyp_ready_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_m
 /* Sol R17-11 §6 Hypothesis A: single extra 0x1ec24094=0xff right after READY1 (vcp_A_notify_ws) */
 int vcp_p1a_run_hyp_ready_wsff_cold(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms);
 /* Sol R17-11 §5 P2a protocol lifecycle: A000 INIT -> B000 (VSI 0x35b4 bounds) -> A003 DEINIT -> B003 */
-int vcp_p2a_submit_one_au_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms, uint32_t au_len);
+int vcp_p2a_submit_one_au_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms, uint32_t au_len,
+    const uint64_t *d8_page_pas, uint32_t d8_page_count);
 int vcp_p2a_requeue_fb_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
-    const void *shm0_va, uint32_t fb_index);
+    const void *shm0_va, uint32_t fb_index,
+    const uint64_t *d8_page_pas, uint32_t d8_page_count);
+int vcp_p2a_eos_drain_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
+    const uint64_t *d8_page_pas, uint32_t d8_page_count);
 int vcp_p2a_deinit_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
     const void *shm0_va, uint32_t shm0_bytes,
     const uint64_t *d8_page_pas, uint32_t d8_page_count);
@@ -953,12 +960,15 @@ int vcp_p1a_start_ready_only(struct vcp_p1a_ctx *ctx, uint32_t ready_timeout_ms)
 int vcp_p1a_stop_and_restore(struct vcp_p1a_ctx *ctx);
 int vcp_p1a_stop_persistent_cold(struct vcp_p1a_ctx *ctx);
 bool vcp_p1a_quiesce_for_return(struct vcp_p1a_ctx *ctx);
+bool vcp_p1a_can_return_for_return(struct vcp_p1a_ctx *ctx);
 
 
 int vcp_engine_quiesce_and_clear(struct vcp_p1a_ctx *ctx,
     struct vcp_vde_pwr_res *vr, uint32_t engine_bit);
 int vcp_engine_dispatch_cb(struct vcp_p1a_ctx *ctx, struct vcp_vde_pwr_res *vr,
     const uint32_t *rx, uint32_t words, uint64_t cookie, uint32_t *held);
+int vcp_live_quiesce_callbacks(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
+    const uint64_t *d8_page_pas, uint32_t d8_page_count);
 
 #ifdef __cplusplus
 }

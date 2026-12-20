@@ -37,6 +37,9 @@
  * dynamic open that also returns exact decoder output metadata
  * (fourcc/pic/buf/raw_bytes) collected from the first-IDR VSI. */
 #define VCPIOC_STREAM_OPEN_V2           0xC0485606UL   /* 72 bytes */
+/* ABI extension: end-of-stream drain (A004 EOS) so the last reordered
+ * frames leave the firmware DPB and reach READ_FRAME. 24-byte request. */
+#define VCPIOC_STREAM_DRAIN             0xC0185607UL   /* 24 bytes */
 
 struct hakios_vcp_stream_open {
     uint32_t abi_version;
@@ -91,6 +94,14 @@ struct hakios_vcp_stream_read_frame {
     uint32_t pic_h;        /* out: coded picture height */
     uint32_t buf_w;        /* out: decoder buffer width */
     uint32_t buf_h;        /* out: decoder buffer height */
+};
+struct hakios_vcp_stream_drain {
+    uint32_t abi_version;
+    uint32_t session_id;
+    uint32_t flags;        /* must be 0 */
+    int32_t  status;       /* out: 0 or negative VCP_ERR_* */
+    uint32_t deadline_ms;  /* in: timeout for DRAIN_ACK */
+    uint32_t reserved;     /* must be 0 */
 };
 
 struct hakios_vcp_stream_open_ext {

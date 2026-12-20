@@ -91,6 +91,24 @@ static LCK_MTX_DECLARE(gVcpLock, &gVcpLockGrp);
 
 static struct vcp_p1a_ctx gVcpCtx;
 static uint32_t gVcpStreamRequeuedMask;
+static uint32_t gVcpStreamServedThisAu;
+/* Stock mtk_vdec_put_fb drains the whole display (q2) and free (q1) rings
+ * per PUT_FB callback.  Keep display frames in a kernel FIFO so every
+ * decoded/reordered frame is emitted exactly once while q2 is fully drained. */
+#define VCP_FB_FIFO_CAP 128u
+static uint32_t gVcpFbFifo[VCP_FB_FIFO_CAP];
+static uint32_t gVcpFbFifoHead, gVcpFbFifoTail, gVcpFbFifoCount;
+static uint32_t gVcpFbFifoMask;
+static void vcp_fb_fifo_reset(void) {
+	gVcpFbFifoHead = gVcpFbFifoTail = gVcpFbFifoCount = 0u;
+	gVcpFbFifoMask = 0u;
+}
+static void vcp_fb_fifo_recompute_mask(void) {
+	uint32_t m = 0u;
+	for (uint32_t i = 0u; i < gVcpFbFifoCount; i++)
+		m |= (1u << gVcpFbFifo[(gVcpFbFifoHead + i) & (VCP_FB_FIFO_CAP - 1u)]);
+	gVcpFbFifoMask = m;
+}
 #define VCP_STREAM_EXT_MAX_BYTES (VCP_IDR_MAX_BS_PAGES * VCP_PAGE_4K)
 static uint8_t gVcpOpenExtBuf[VCP_STREAM_EXT_MAX_BYTES] __attribute__((aligned(16)));
 static uint32_t gVcpOpenExtLen;
@@ -101,11 +119,20 @@ static bool gVcpOpenExtActive;
 static bool gVcpStreamOpenInProgress;
 static bool gVcpInited;
 static int gVcpMajor = -1;
-static char gVcpStatusBuf[1024] = "state=OFF unprobed";
-static char gVcpReplyBuf[1024] = "state=OFF unprobed";
+static char gVcpStatusBuf[2048] = "state=OFF unprobed";
+static char gVcpReplyBuf[2048] = "state=OFF unprobed";
 static bool gVcpReplyCustom;
 static const uint8_t *gVcpBinPtr;
 static size_t gVcpBinLen;
+static int gVcpLastSubmitRc, gVcpLastSubmitInband;
+static uint32_t gVcpLastSubmitLen;
+static int gVcpLastReadRc;
+static uint32_t gVcpLastReadStage, gVcpLastReadErrno;
+static uint32_t gVcpLastQ2Rd, gVcpLastQ2Wr, gVcpLastQ2Cnt;
+static uint32_t gVcpLastQ1Rd, gVcpLastQ1Wr, gVcpLastQ1Cnt;
+static uint32_t gVcpLastReadIdx, gVcpLastReadMask;
+static int gVcpLastRequeueRc;
+static int gVcpLastDrainRc;
 static uint32_t gVcpGicdIsen13, gVcpGicdIgrp13, gVcpGicdIgrpmod13;
 static bool gVcpGicdValid;
 
@@ -592,6 +619,61 @@ vcp_format_status_locked(void)
 	    gVcpCtx.halt_gpr_final,
 	    gVcpCtx.halt_gpr1_final,
 	    gVcpCtx.halt_status_final);
+	if (gVcpCtx.persistent_open || gVcpCtx.p2a.idr.sent || gVcpCtx.p2a.stage) {
+		size_t u0 = strlen(gVcpStatusBuf);
+		if (u0 > 0u && gVcpStatusBuf[u0 - 1u] == '\n') u0--;
+		snprintf(gVcpStatusBuf + u0, sizeof(gVcpStatusBuf) - u0,
+		    " pre=(lrc=%d lin=%d llen=%u dma=%#x held=%#x pd=%u rp=%u pas=%d bs=%u)\n",
+		    gVcpLastSubmitRc, gVcpLastSubmitInband, gVcpLastSubmitLen,
+		    gVcpCtx.dma_pending, gVcpCtx.engine_held,
+		    gVcpCtx.p2a.vsi_post_input_driven,
+		    gVcpCtx.p2a.idr.pages, gVcpCtx.idr_pas != NULL,
+		    gVcpCtx.bs_pages * VCP_PAGE_4K);
+		struct vcp_idr_result *dr = &gVcpCtx.p2a.idr;
+		size_t used = strlen(gVcpStatusBuf);
+		if (used > 0u && gVcpStatusBuf[used - 1u] == '\n') used--;
+		snprintf(gVcpStatusBuf + used, sizeof(gVcpStatusBuf) - used,
+		    " p2s=(rst=%u wait=%u put=%u disp=%u rxc=%u rx=%#x/%#x/%#x/%#x um=%#x rr=%u/%u/%u f0=%u/%u/%u)\n",
+		    gVcpCtx.p2a.stage, dr->wait_us, dr->put_seen, dr->fb_display, gVcpCtx.p2a.rx_count,
+		    gVcpCtx.p2a.last_rx_words[0], gVcpCtx.p2a.last_rx_words[1],
+		    gVcpCtx.p2a.last_rx_words[2], gVcpCtx.p2a.last_rx_words[3],
+		    gVcpCtx.p2a.unexpected_msg_id,
+		    dr->final_rings[2].rd, dr->final_rings[2].wr, dr->final_rings[2].count,
+		    dr->final_rings[0].rd, dr->final_rings[0].wr, dr->final_rings[0].count);
+		{
+			size_t used = strlen(gVcpStatusBuf);
+			if (used > 0u && gVcpStatusBuf[used - 1u] == '\n') used--;
+			snprintf(gVcpStatusBuf + used, sizeof(gVcpStatusBuf) - used,
+			    " rd=(st=%u rc=%d en=%u q2=%u/%u/%u q1=%u/%u/%u i=%u m=%#x rq=%d ff=%u/%u/%u fm=%#x)\n",
+			    gVcpLastReadStage, gVcpLastReadRc, gVcpLastReadErrno,
+			    gVcpLastQ2Rd, gVcpLastQ2Wr, gVcpLastQ2Cnt,
+			    gVcpLastQ1Rd, gVcpLastQ1Wr, gVcpLastQ1Cnt,
+			    gVcpLastReadIdx, gVcpLastReadMask, gVcpLastRequeueRc,
+			    gVcpFbFifoHead, gVcpFbFifoTail, gVcpFbFifoCount, gVcpFbFifoMask);
+			if (gVcpCtx.p2a.wa_fail_kind != 0u) {
+				size_t used2 = strlen(gVcpStatusBuf);
+				if (used2 > 0u && gVcpStatusBuf[used2 - 1u] == '\n') used2--;
+				snprintf(gVcpStatusBuf + used2, sizeof(gVcpStatusBuf) - used2,
+				    " wa=(k=%u msg=%#x want=%#x rx=%#x/%#x c=%#x/%#x)\n",
+				    gVcpCtx.p2a.wa_fail_kind, gVcpCtx.p2a.wa_fail_msg,
+				    gVcpCtx.p2a.wa_fail_want, gVcpCtx.p2a.wa_fail_rx0,
+				    gVcpCtx.p2a.wa_fail_rx1, gVcpCtx.p2a.wa_fail_rx6,
+				    gVcpCtx.p2a.wa_fail_rx7);
+			}
+		}
+	}
+	if (gVcpCtx.diag_vsi_mask) {
+		size_t used = strlen(gVcpStatusBuf);
+		if (used > 0u && gVcpStatusBuf[used - 1u] == '\n') used--;
+		snprintf(gVcpStatusBuf + used, sizeof(gVcpStatusBuf) - used,
+		    " vsi=(m=%#x pd=%u id=%u pw=%u ph=%u bw=%u bh=%u bd=%u y=%u c=%u dpb=%u res=%#x em=%#x fcc=%#x epw=%u eph=%u ebd=%u)\n",
+		    gVcpCtx.diag_vsi_mask, gVcpCtx.diag_vsi[11], gVcpCtx.diag_vsi[12],
+		    gVcpCtx.diag_vsi[0], gVcpCtx.diag_vsi[1], gVcpCtx.diag_vsi[2],
+		    gVcpCtx.diag_vsi[3], gVcpCtx.diag_vsi[4], gVcpCtx.diag_vsi[5],
+		    gVcpCtx.diag_vsi[6], gVcpCtx.diag_vsi[7], gVcpCtx.diag_vsi[8],
+		    gVcpCtx.diag_vsi[9], gVcpCtx.diag_vsi[10], gVcpCtx.diag_vsi[13],
+		    gVcpCtx.diag_vsi[14], gVcpCtx.diag_vsi[15]);
+	}
 	if (gVcpCtx.keepalive_ran) {
 		size_t used = strlen(gVcpStatusBuf);
 		if (used > 0u && gVcpStatusBuf[used - 1u] == '\n')
@@ -1396,7 +1478,7 @@ vcp_stream_submit_locked(const uint8_t *au, uint32_t len)
 	memcpy((void *)gIdrKva, au, len);
 	FlushPoC_DcacheRegion(gIdrKva, bs_bytes);
 	__asm__ volatile ("dsb sy" ::: "memory");
-	return vcp_p2a_submit_one_au_live(&gVcpCtx, 4000u, len);
+	return vcp_p2a_submit_one_au_live(&gVcpCtx, 4000u, len, gD8WorkPagePas, VCP_D8_WORK_PAGES);
 }
 
 static int
@@ -3087,6 +3169,8 @@ vcp_stream_open_with_ext(const char *cmd, const uint8_t *ext, uint32_t len,
 	out->werr = werr;
 	if (ready) {
 		gVcpStreamRequeuedMask = 0u;
+		gVcpStreamServedThisAu = 0u;
+		vcp_fb_fifo_reset();
 		out->ready = true;
 		out->session_id = 1u;
 		out->state = HK_VCP_STREAM_STATE_READY;
@@ -3239,7 +3323,11 @@ vcp_stream_open_ioctl(struct hakios_vcp_stream_open *req)
 	bool ready = gVcpCtx.persistent_open && gVcpCtx.codec_session_open &&
 	    gVcpCtx.state == VCP_ST_PERSISTENT_READY;
 	req->session_id = ready ? 1u : 0u;
-	if (ready) gVcpStreamRequeuedMask = 0u;
+	if (ready) {
+		gVcpStreamRequeuedMask = 0u;
+		gVcpStreamServedThisAu = 0u;
+		vcp_fb_fifo_reset();
+	}
 	req->state = ready ? HK_VCP_STREAM_STATE_READY :
 	    (gVcpCtx.state == VCP_ST_QUARANTINED ? HK_VCP_STREAM_STATE_ERROR : HK_VCP_STREAM_STATE_CLOSED);
 	req->status = ready ? VCP_OK :
@@ -3270,6 +3358,12 @@ vcp_stream_submit_ioctl(struct hakios_vcp_stream_submit *req)
 
 	lck_mtx_lock(&gVcpLock);
 	vcp_init_ops_locked();
+	if ((gVcpCtx.dma_pending || gVcpCtx.engine_held) &&
+	    gVcpCtx.persistent_open && gVcpCtx.codec_session_open) {
+		int qrc = vcp_live_quiesce_callbacks(&gVcpCtx, 1000u, gD8WorkPagePas, VCP_D8_WORK_PAGES);
+		printf("vcp: ioctl stream-submit pre-quiesce rc=%d dma=%#x held=%#x\n",
+		    qrc, gVcpCtx.dma_pending, gVcpCtx.engine_held);
+	}
 	if (!gVcpCtx.persistent_open || !gVcpCtx.codec_session_open) {
 		lck_mtx_unlock(&gVcpLock);
 		kfree_data(kbuf, len);
@@ -3282,6 +3376,7 @@ vcp_stream_submit_ioctl(struct hakios_vcp_stream_submit *req)
 		return ENOTCONN;
 	}
 	gVcpStreamRequeuedMask = 0u;
+	gVcpStreamServedThisAu = 0u;
 	int rc;
 	/* In-band SPS/PPS (or HEVC VPS/SPS/PPS) on the SUBMIT seam trips the
 	 * firmware 0xc005 parser trap; parameter sets belong in the open
@@ -3295,6 +3390,7 @@ vcp_stream_submit_ioctl(struct hakios_vcp_stream_submit *req)
 		rc = vcp_stream_submit_locked(kbuf, len);
 	}
 	req->result = rc;
+	gVcpLastSubmitRc = rc; gVcpLastSubmitLen = len; gVcpLastSubmitInband = (rc == VCP_ERR_BAD_ARG && hk_vcp_au_has_param_set(vcp_codec, kbuf, len)) ? 1 : 0;
 	req->fb_display = gVcpCtx.p2a.idr.fb_display;
 	req->stage = gVcpCtx.p2a.stage;
 	req->error_map = gVcpCtx.p2a.idr.error_map;
@@ -3307,6 +3403,46 @@ vcp_stream_submit_ioctl(struct hakios_vcp_stream_submit *req)
 	kfree_data(kbuf, len);
 	printf("vcp: ioctl stream-submit rc=%d len=%u fb_disp=%u stage=%u flags=%#x\n",
 	    rc, len, req->fb_display, req->stage, req->out_flags);
+	return 0;
+}
+
+/* End-of-stream drain: see vcp_p2a_eos_drain_live. Sends A004 DRAIN so the
+ * last reordered frames leave the firmware DPB and become visible to
+ * READ_FRAME. Safe to call more than once; a second call when the session is
+ * already drained just gets a status-0 DRAIN_ACK back from the firmware. */
+static int
+vcp_stream_drain_ioctl(struct hakios_vcp_stream_drain *req)
+{
+	if (req->abi_version != HAKIOS_VCP_STREAM_ABI_VERSION || req->session_id != 1u ||
+	    req->flags != 0u || req->reserved != 0u)
+		return EINVAL;
+	uint32_t timeout_ms = req->deadline_ms ? req->deadline_ms : 2000u;
+	lck_mtx_lock(&gVcpLock);
+	vcp_init_ops_locked();
+	if (!gVcpCtx.persistent_open || !gVcpCtx.codec_session_open) {
+		lck_mtx_unlock(&gVcpLock);
+		req->status = VCP_ERR_NOT_READY;
+		return ENOTCONN;
+	}
+	if (gVcpCtx.dma_pending || gVcpCtx.engine_held) {
+		int qrc = vcp_live_quiesce_callbacks(&gVcpCtx, 1000u, gD8WorkPagePas, VCP_D8_WORK_PAGES);
+		if (qrc != VCP_OK || gVcpCtx.dma_pending || gVcpCtx.engine_held) {
+			req->status = VCP_ERR_NOT_READY;
+			lck_mtx_unlock(&gVcpLock);
+			return EBUSY;
+		}
+	}
+	int rc = vcp_p2a_eos_drain_live(&gVcpCtx, timeout_ms, gD8WorkPagePas, VCP_D8_WORK_PAGES);
+	/* The last normal AU left "one frame per AU" set, and the drain flushes
+	 * the firmware DPB into the display ring/FIFO *after* that.  Clear it so
+	 * each subsequent READ_FRAME may pop one of the drained frames instead of
+	 * returning EAGAIN forever. */
+	if (rc == VCP_OK)
+		gVcpStreamServedThisAu = 0u;
+	req->status = rc;
+	gVcpLastDrainRc = rc;
+	lck_mtx_unlock(&gVcpLock);
+	printf("vcp: ioctl stream-drain status=%d\n", rc);
 	return 0;
 }
 
@@ -3362,8 +3498,7 @@ vcp_stream_read_frame_ioctl(struct hakios_vcp_stream_read_frame *req)
 		lck_mtx_unlock(&gVcpLock);
 		return ENOTCONN;
 	}
-	if (!gVcpCtx.fb_probe || gVcpCtx.fb_pages_per_buf == 0u ||
-	    gVcpCtx.dma_pending || gVcpCtx.engine_held) {
+	if (!gVcpCtx.fb_probe || gVcpCtx.fb_pages_per_buf == 0u) {
 		lck_mtx_unlock(&gVcpLock);
 		return EBUSY;
 	}
@@ -3385,16 +3520,27 @@ vcp_stream_read_frame_ioctl(struct hakios_vcp_stream_read_frame *req)
 
 	uint32_t idx = 0u, disp = 0u, fcc = 0u, pw = 0u, ph = 0u, bw = 0u, bh = 0u;
 	int err = 0;
+	uint32_t stage = 0u;
+	gVcpLastReadRc = 0; gVcpLastReadStage = 0u; gVcpLastReadErrno = 0u;
+	gVcpLastReadIdx = 0u; gVcpLastReadMask = 0u; gVcpLastRequeueRc = 0;
 	lck_mtx_lock(&gVcpLock);
 	vcp_init_ops_locked();
 	if (!gVcpCtx.persistent_open || !gVcpCtx.codec_session_open) {
 		err = ENOTCONN;
 		goto out_unlock;
 	}
-	if (!gVcpCtx.fb_probe || gVcpCtx.fb_pages_per_buf == 0u ||
-	    gVcpCtx.dma_pending || gVcpCtx.engine_held) {
+	if (!gVcpCtx.fb_probe || gVcpCtx.fb_pages_per_buf == 0u) {
 		err = EBUSY;
 		goto out_unlock;
+	}
+	if (gVcpCtx.dma_pending || gVcpCtx.engine_held) {
+		stage = 1u;
+		int qrc = vcp_live_quiesce_callbacks(&gVcpCtx, 1000u, gD8WorkPagePas, VCP_D8_WORK_PAGES);
+		gVcpLastRequeueRc = qrc;
+		if (qrc != VCP_OK || gVcpCtx.dma_pending || gVcpCtx.engine_held) {
+			err = EBUSY;
+			goto out_unlock;
+		}
 	}
 	stride_b = gVcpCtx.fb_pages_per_buf * VCP_PAGE_4K;
 	vis_b = gVcpCtx.fb_probe_bytes ? gVcpCtx.fb_probe_bytes : stride_b;
@@ -3403,91 +3549,161 @@ vcp_stream_read_frame_ioctl(struct hakios_vcp_stream_read_frame *req)
 		req->bytes = vis_b;
 		goto out_unlock;
 	}
-	/* Consume every completed entry in the display ring (mirrors stock
-	 * vdec_get_fb: advance rd, decrement count), pick the newest FB slot,
-	 * then return all consumed slots to the firmware via SET_FB. */
 	uint8_t *vsi = (uint8_t *)gVcpCtx.persist_shm0_va + gVcpCtx.p2a.vsi_offset;
 	uint32_t rd = 0u, wr = 0u, cnt = 0u;
 	uint32_t q1_rd = 0u, q1_wr = 0u, q1_cnt = 0u;
-	uint32_t consumed_mask = 0u, q1_mask = 0u;
-	FlushPoC_DcacheRegion((vm_offset_t)vsi, 0x1a30u);
-	memcpy(&rd, vsi + 0x1a20, 4);
-	memcpy(&wr, vsi + 0x1a24, 4);
-	memcpy(&cnt, vsi + 0x1a28, 4);
-	memcpy(&q1_rd, vsi + 0xe10, 4);
-	memcpy(&q1_wr, vsi + 0xe14, 4);
-	memcpy(&q1_cnt, vsi + 0xe18, 4);
-	uint64_t q1_e0 = 0ull, q1_e1 = 0ull;
-	if (q1_cnt > 0u) memcpy(&q1_e0, vsi + 0x210u + ((q1_rd & 63u) * 48u), 8);
-	if (q1_cnt > 1u) memcpy(&q1_e1, vsi + 0x210u + (((q1_rd + 1u) & 63u) * 48u), 8);
-	if (cnt == 0u) {
-		err = EAGAIN;
-		goto out_unlock;
+	uint32_t q1_mask = 0u, requeue_mask = 0u;
+	bool ring_ok = false, display_ok = false, served_frame = false;
+	for (uint32_t tries = 0u; tries < 40u; tries++) {
+		FlushPoC_DcacheRegion((vm_offset_t)vsi, 0x1a30u);
+		memcpy(&rd, vsi + 0x1a20, 4);
+		memcpy(&wr, vsi + 0x1a24, 4);
+		memcpy(&cnt, vsi + 0x1a28, 4);
+		memcpy(&q1_rd, vsi + 0xe10, 4);
+		memcpy(&q1_wr, vsi + 0xe14, 4);
+		memcpy(&q1_cnt, vsi + 0xe18, 4);
+		/* Display ring wr/cnt can differ while FW holds reorder frames
+		 * (observed +1/+2 delta); trust bounds and consume by rd/cnt. */
+		display_ok = (rd < 64u && wr < 64u && cnt <= 64u);
+		if (display_ok) { ring_ok = true; break; }
+		if (tries != 0u && tries % 8u == 0u)
+			printf("vcp: stream-read-frame ring wait#%u q2=(%u,%u,%u) q1=(%u,%u,%u)\n",
+			    tries, rd, wr, cnt, q1_rd, q1_wr, q1_cnt);
+		delay(50);
 	}
-	if (rd >= 64u || wr >= 64u || cnt > 64u || ((rd + cnt) & 63u) != wr) {
-		printf("vcp: ioctl stream-read-frame bad display ring rd=%u wr=%u cnt=%u\n", rd, wr, cnt);
+	gVcpLastQ2Rd = rd; gVcpLastQ2Wr = wr; gVcpLastQ2Cnt = cnt;
+	gVcpLastQ1Rd = q1_rd; gVcpLastQ1Wr = q1_wr; gVcpLastQ1Cnt = q1_cnt;
+	if (!ring_ok) {
+		stage = 2u;
+		printf("vcp: ioctl stream-read-frame bad display ring q2=(%u,%u,%u) q1=(%u,%u,%u)\n",
+		    rd, wr, cnt, q1_rd, q1_wr, q1_cnt);
 		err = EIO;
 		goto out_unlock;
 	}
-	if (q1_rd >= 64u || q1_wr >= 64u || q1_cnt > 64u || ((q1_rd + q1_cnt) & 63u) != q1_wr) {
-		printf("vcp: ioctl stream-read-frame bad free ring rd=%u wr=%u cnt=%u\n", q1_rd, q1_wr, q1_cnt);
-		err = EIO;
-		goto out_unlock;
-	}
-	for (uint32_t i = 0u; i < cnt; i++) {
-		uint64_t handle = 0ull;
-		uint32_t ent = (rd + i) & 63u;
-		memcpy(&handle, vsi + 0xe20u + ent * 48u, 8);
-		if (handle < VCP_STREAM_FB_COOKIE ||
-		    (handle - VCP_STREAM_FB_COOKIE) >= VCP_IDR_FB_COUNT) {
-			printf("vcp: ioctl stream-read-frame bad fb handle=%#llx ent=%u\n",
-			    (unsigned long long)handle, ent);
-			err = EIO;
-			goto out_unlock;
-		}
-		idx = (uint32_t)(handle - VCP_STREAM_FB_COOKIE);
-		consumed_mask |= (1u << idx);
-	}
-	/* Stock mtk_vdec_put_fb drains both display (q2) and free (q1) rings
-	 * on every firmware PUT_FB callback. Consume q1 entries too so firmware
-	 * obtains free-ring credit and its released slots re-enter SET_FB. */
+	/* Parse q1 free ring (firmware-released FB handles), then fully drain
+	 * q2 display ring into the kernel FIFO like stock PUT_FB callback. */
 	for (uint32_t i = 0u; i < q1_cnt; i++) {
 		uint64_t handle = 0ull;
 		uint32_t ent = (q1_rd + i) & 63u;
 		memcpy(&handle, vsi + 0x210u + ent * 48u, 8);
 		if (handle < VCP_STREAM_FB_COOKIE ||
 		    (handle - VCP_STREAM_FB_COOKIE) >= VCP_IDR_FB_COUNT) {
+			stage = 4u;
 			printf("vcp: ioctl stream-read-frame bad free handle=%#llx ent=%u\n",
 			    (unsigned long long)handle, ent);
 			err = EIO;
 			goto out_unlock;
 		}
-		uint32_t q1idx = (uint32_t)(handle - VCP_STREAM_FB_COOKIE);
-		q1_mask |= (1u << q1idx);
-		consumed_mask |= (1u << q1idx);
+		q1_mask |= (1u << (uint32_t)(handle - VCP_STREAM_FB_COOKIE));
 	}
-	disp = cnt;
-	const uint8_t *src = gVcpCtx.fb_probe + (size_t)stride_b * idx;
-	FlushPoC_DcacheRegion((vm_offset_t)src, vis_b);
-	memcpy(kbuf, src, vis_b);
-	uint32_t zero_cnt = 0u;
-	memcpy(vsi + 0x1a20, &wr, 4);
-	memcpy(vsi + 0x1a28, &zero_cnt, 4);
-	memcpy(vsi + 0xe10, &q1_wr, 4);
-	memcpy(vsi + 0xe18, &zero_cnt, 4);
-	FlushPoC_DcacheRegion((vm_offset_t)vsi, 0x1a30u);
-	gVcpCtx.p2a.idr.fb_display = 0u;
-	for (uint32_t s = 0u; s < VCP_IDR_FB_COUNT; s++) {
-		if (!(consumed_mask & (1u << s)))
-			continue;
-		int rrc = vcp_p2a_requeue_fb_live(&gVcpCtx, 500u,
-		    gVcpCtx.persist_shm0_va, s);
-		if (rrc != VCP_OK) {
-			printf("vcp: ioctl stream-read-frame requeue idx=%u rc=%d\n", s, rrc);
-			err = rrc;
+	if (q1_cnt > 0u) {
+		uint32_t zero_cnt = 0u;
+		memcpy(vsi + 0xe10, &q1_wr, 4);
+		memcpy(vsi + 0xe18, &zero_cnt, 4);
+	}
+	if (cnt > 0u) {
+		for (uint32_t i = 0u; i < cnt; i++) {
+			uint64_t handle = 0ull;
+			uint32_t ent = (rd + i) & 63u;
+			memcpy(&handle, vsi + 0xe20u + ent * 48u, 8);
+			if (handle < VCP_STREAM_FB_COOKIE ||
+			    (handle - VCP_STREAM_FB_COOKIE) >= VCP_IDR_FB_COUNT) {
+				stage = 5u;
+				printf("vcp: ioctl stream-read-frame bad fb handle=%#llx ent=%u\n",
+				    (unsigned long long)handle, ent);
+				err = EIO;
+				goto out_unlock;
+			}
+			if (gVcpFbFifoCount >= VCP_FB_FIFO_CAP) {
+				stage = 12u;
+				printf("vcp: stream-read-frame fb fifo full cnt=%u\n", gVcpFbFifoCount);
+				err = EOVERFLOW;
+				goto out_unlock;
+			}
+			uint32_t fidx = (uint32_t)(handle - VCP_STREAM_FB_COOKIE);
+			gVcpFbFifo[gVcpFbFifoTail] = fidx;
+			gVcpFbFifoTail = (gVcpFbFifoTail + 1u) & (VCP_FB_FIFO_CAP - 1u);
+			gVcpFbFifoCount++;
+		}
+		/* Advance consumer over all queued display entries (stock behavior). */
+		memcpy(vsi + 0x1a20, &wr, 4);
+		uint32_t zero_cnt = 0u;
+		memcpy(vsi + 0x1a28, &zero_cnt, 4);
+		gVcpCtx.p2a.idr.fb_display = 0u;
+		vcp_fb_fifo_recompute_mask();
+	}
+	if (q1_cnt > 0u || cnt > 0u) FlushPoC_DcacheRegion((vm_offset_t)vsi, 0x1a30u);
+	if (gVcpStreamServedThisAu != 0u) {
+		/* q1 slots already returned to FW are safe to recycle even while
+		 * this AU has emitted its single display frame. */
+		requeue_mask |= (q1_mask & ~gVcpFbFifoMask);
+		if (requeue_mask == 0u) {
+			stage = 11u;
+			err = EAGAIN;
 			goto out_unlock;
 		}
-		gVcpStreamRequeuedMask |= (1u << s);
+	} else if (gVcpFbFifoCount > 0u) {
+		served_frame = true;
+		gVcpStreamServedThisAu = 1u;
+		idx = gVcpFbFifo[gVcpFbFifoHead];
+		gVcpFbFifoHead = (gVcpFbFifoHead + 1u) & (VCP_FB_FIFO_CAP - 1u);
+		gVcpFbFifoCount--;
+		vcp_fb_fifo_recompute_mask();
+		gVcpLastReadIdx = idx;
+		const uint8_t *src = gVcpCtx.fb_probe + (size_t)stride_b * idx;
+		FlushPoC_DcacheRegion((vm_offset_t)src, vis_b);
+		memcpy(kbuf, src, vis_b);
+		requeue_mask |= (1u << idx);
+		/* Deferred q1 handles for other FIFO-held slots stay parked until
+		 * their frame is consumed; q1 handles for non-held slots return now. */
+		requeue_mask |= (q1_mask & ~gVcpFbFifoMask);
+	} else {
+		gVcpLastReadIdx = 0u;
+		requeue_mask |= (q1_mask & ~gVcpFbFifoMask);
+		if (requeue_mask == 0u) {
+			stage = 6u;
+			err = EAGAIN;
+			goto out_unlock;
+		}
+	}
+	gVcpLastReadMask = requeue_mask;
+	for (uint32_t slot = 0u; slot < VCP_IDR_FB_COUNT; slot++) {
+		if (!(requeue_mask & (1u << slot)))
+			continue;
+		if (gVcpCtx.dma_pending || gVcpCtx.engine_held) {
+			int qrc0 = vcp_live_quiesce_callbacks(&gVcpCtx, 1000u, gD8WorkPagePas, VCP_D8_WORK_PAGES);
+			gVcpLastRequeueRc = qrc0;
+			if (qrc0 != VCP_OK || gVcpCtx.dma_pending || gVcpCtx.engine_held) {
+				stage = 7u;
+				err = EBUSY;
+				goto out_unlock;
+			}
+		}
+		int rrc = vcp_p2a_requeue_fb_live(&gVcpCtx, 500u,
+		    gVcpCtx.persist_shm0_va, slot, gD8WorkPagePas, VCP_D8_WORK_PAGES);
+		gVcpLastRequeueRc = rrc;
+		if (rrc != VCP_OK) {
+			stage = 8u;
+			printf("vcp: ioctl stream-read-frame requeue idx=%u rc=%d\n", slot, rrc);
+			err = (rrc < 0) ? -rrc : rrc;
+			goto out_unlock;
+		}
+		gVcpStreamRequeuedMask |= (1u << slot);
+		if (gVcpCtx.dma_pending || gVcpCtx.engine_held) {
+			int qrc1 = vcp_live_quiesce_callbacks(&gVcpCtx, 1000u, gD8WorkPagePas, VCP_D8_WORK_PAGES);
+			gVcpLastRequeueRc = qrc1;
+			if (qrc1 != VCP_OK || gVcpCtx.dma_pending || gVcpCtx.engine_held) {
+				stage = 9u;
+				err = EBUSY;
+				goto out_unlock;
+			}
+		}
+	}
+	if (!served_frame) {
+		/* only q1/free slots were recycled; no display frame yet */
+		stage = 10u;
+		err = EAGAIN;
+		goto out_unlock;
 	}
 	fcc = gVcpCtx.p2a.vsi_fourcc;
 	pw = gVcpCtx.p2a.vsi_pic_w;
@@ -3502,16 +3718,22 @@ vcp_stream_read_frame_ioctl(struct hakios_vcp_stream_read_frame *req)
 	req->pic_h = ph;
 	req->buf_w = bw;
 	req->buf_h = bh;
+	gVcpLastReadStage = stage; gVcpLastReadErrno = 0u; gVcpLastReadRc = 0;
 out_unlock:
+	if (err != 0) {
+		gVcpLastReadStage = stage;
+		gVcpLastReadErrno = (uint32_t)(err < 0 ? -err : err);
+		gVcpLastReadRc = (err < 0) ? err : -err;
+	}
 	lck_mtx_unlock(&gVcpLock);
 	if (err == 0)
 		err = copyout(kbuf, (user_addr_t)req->dst_ptr, vis_b);
 	kfree_data(kbuf, vis_b);
 	if (err == 0)
-		printf("vcp: ioctl stream-read-frame idx=%u disp=%u q1=(%u,%u,%u,e0=%#llx,e1=%#llx,q1m=%#x) q2=(%u,%u,%u,m=%#x) fb_sent=%u bytes=%u fourcc=%#x pic=%ux%u buf=%ux%u\n",
-		    idx, disp, q1_rd, q1_wr, q1_cnt,
-		    (unsigned long long)q1_e0, (unsigned long long)q1_e1, q1_mask,
-		    rd, wr, cnt, consumed_mask, gVcpCtx.p2a.idr.fb_sent, vis_b, fcc, pw, ph, bw, bh);
+		printf("vcp: ioctl stream-read-frame idx=%u disp=%u q2=(%u,%u,%u) q1m=%#x mask=%#x newrd=%u newcnt=%u fb_sent=%u bytes=%u fourcc=%#x pic=%ux%u buf=%ux%u\n",
+		    idx, disp, rd, wr, cnt, q1_mask, requeue_mask,
+		    (rd + 1u) & 63u, cnt ? cnt - 1u : 0u,
+		    gVcpCtx.p2a.idr.fb_sent, vis_b, fcc, pw, ph, bw, bh);
 	return err;
 }
 
@@ -3562,6 +3784,13 @@ vcp_cdev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data,
 		memcpy(data, &req, sizeof(req));
 		return rc;
 	}
+	case VCPIOC_STREAM_DRAIN: {
+		struct hakios_vcp_stream_drain req;
+		memcpy(&req, data, sizeof(req));
+		int rc = vcp_stream_drain_ioctl(&req);
+		memcpy(data, &req, sizeof(req));
+		return rc;
+	}
 	default:
 		return ENOTTY;
 	}
@@ -3580,6 +3809,18 @@ static const struct cdevsw gVcpCdevsw = {
 	.d_strategy = eno_strat,
 	.d_type = 0,
 };
+
+/* Ask, before loader_return() stops the other processors, whether the VCP is
+ * in a state that can be handed back.  False means the RETURN must be refused
+ * and the running system kept whole (cold reset is required to clear VCP). */
+bool
+hakios_vcp_can_return(void)
+{
+	if (!gVcpInited) {
+		return true;
+	}
+	return vcp_p1a_can_return_for_return(&gVcpCtx);
+}
 
 bool
 hakios_vcp_quiesce(void)

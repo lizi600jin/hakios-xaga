@@ -2284,6 +2284,19 @@ vcp_p2a_wait_ack(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
 {
 	const struct vcp_hw_ops *ops = &ctx->ops;
 	for (;;) {
+		/* Check deadline every iteration, including when callbacks keep arriving
+		 * (C000/C005/C006 loops previously skipped the bottom deadline check and
+		 * could hold gVcpLock forever). */
+		if (ops->now_us(ops->ctx) >= deadline) {
+			if (pr->wa_fail_kind == 0u) {
+				pr->wa_fail_kind = 14; pr->wa_fail_want = want_msg_id;
+				pr->wa_fail_msg = 0u; pr->wa_fail_rx0 = 0u; pr->wa_fail_rx1 = 0u;
+				pr->wa_fail_rx6 = 0u; pr->wa_fail_rx7 = 0u;
+			}
+			pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+			pr->rc = VCP_ERR_IPI_TIMEOUT;
+			return pr->rc;
+		}
 		uint32_t rx_st = ops->mmio_rd(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF);
 		if ((rx_st & VCP_MBOX0_RX_VDEC_MASK) != 0u) {
 			uint32_t rx[VCP_MBOX0_MAX_WORDS];
@@ -2294,6 +2307,13 @@ vcp_p2a_wait_ack(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
 			}
 			pr->rx_count++;
 			uint32_t msg_id = rx[2];
+#define VCP_WA_FAIL(k) do { \
+	if (pr->wa_fail_kind == 0u) { \
+		pr->wa_fail_kind = (k); pr->wa_fail_msg = msg_id; pr->wa_fail_want = want_msg_id; \
+		pr->wa_fail_rx0 = rx[0]; pr->wa_fail_rx1 = rx[1]; \
+		pr->wa_fail_rx6 = rx[6]; pr->wa_fail_rx7 = rx[7]; \
+	} \
+} while (0)
 			vcp_sample_stage_text(ctx, rx[2]);
 			/* Engine prepare/release callbacks can precede START_ACK or a
 			 * pending ACK. Dispatch them synchronously and keep waiting. */
@@ -2319,6 +2339,7 @@ vcp_p2a_wait_ack(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
 					continue;
 				}
 				if (erc != VCP_OK) {
+					VCP_WA_FAIL(1);
 					pr->unexpected_msg_id = msg_id;
 					pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 					pr->rc = erc;
@@ -2328,9 +2349,91 @@ vcp_p2a_wait_ack(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
 					pr->idr.core_stop_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 				continue;
 			}
+			/* C005/C006 memory callbacks can arrive while waiting for a
+			 * SET_FB ACK (FB requeue). Handle them before the strict fb_wait
+			 * rejection so requeue does not fail with UNEXPECTED_CB. */
+			if (want_msg_id == VCP_VDEC_MSG_SET_FB_ACK &&
+			    (msg_id == VCP_VDEC_MSG_MEM_ALLOC || msg_id == VCP_VDEC_MSG_MEM_FREE)) {
+				if (rx[0] != VCP_VDEC_LOGICAL_ID || rx[1] < 12u || rx[1] > 0x40u) {
+					VCP_WA_FAIL(4);
+					pr->unexpected_msg_id = msg_id;
+					pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+					pr->rc = VCP_ERR_BAD_PAYLOAD;
+					return pr->rc;
+				}
+				if (msg_id == VCP_VDEC_MSG_MEM_FREE) {
+					int frc = vcp_handle_c006_free(ctx, pr, rx);
+					if (frc != VCP_OK) {
+						VCP_WA_FAIL(5);
+						pr->unexpected_msg_id = msg_id;
+						pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+						pr->rc = frc;
+						return frc;
+					}
+					continue;
+				}
+				uint32_t mem_type = (rx[1] >= 0x1cu) ? rx[8] : 0xffffffffu;
+				if (rx[1] >= 0x1cu && mem_type == VCP_VDEC_MEM_TYPE_SHM0) {
+					uint32_t pack_m3 = 0u, pack_m5 = 0u;
+					if (pr->c005_count >= VCP_P1B_MAX_C005_REPLIES ||
+					    !ctx->regions[3].mapped || !ctx->regions[5].mapped ||
+					    vcp_pack_iova(ctx->regions[3].iova, &pack_m3) != VCP_OK ||
+					    vcp_pack_iova(ctx->regions[5].iova, &pack_m5) != VCP_OK) {
+						VCP_WA_FAIL(6);
+						pr->unexpected_msg_id = msg_id;
+						pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+						pr->rc = VCP_ERR_UNEXPECTED_CB;
+						return pr->rc;
+					}
+					pr->c005_count++;
+					int drc = vcp_send_d005_type6(ctx, rx, pack_m3, pack_m5);
+					if (drc != VCP_OK) {
+						pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+						pr->rc = drc;
+						return drc;
+					}
+					continue;
+				}
+				/* During SET_FB wait the C005 WORK/HW cookie is not the
+				 * session cookie (FW echoes the FB request context), so
+				 * accept WORK/HW callbacks without the cookie equality gate. */
+				if (rx[1] >= 0x20u && (mem_type == VCP_VDEC_MEM_TYPE_WORK || mem_type == VCP_VDEC_MEM_TYPE_HW)) {
+					int drc = vcp_handle_c005_work(ctx, pr, rx,
+					    d8_page_pas, d8_page_count);
+					if (drc != VCP_OK) {
+						VCP_WA_FAIL(7);
+						pr->unexpected_msg_id = msg_id;
+						pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+						pr->rc = drc;
+						return drc;
+					}
+					continue;
+				}
+				VCP_WA_FAIL(8);
+				pr->unexpected_msg_id = msg_id;
+				pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+				pr->rc = VCP_ERR_UNEXPECTED_CB;
+				return pr->rc;
+			}
+			/* Engine C000 callback can also surface while waiting for a SET_FB ACK. */
+			if (ctx->allow_engine_cb && want_msg_id == VCP_VDEC_MSG_SET_FB_ACK &&
+			    msg_id == 0xc000u && rx[0] == VCP_VDEC_LOGICAL_ID && rx[1] == 32u &&
+			    vcp_u64_from_le_words(rx[6], rx[7]) == ctrl_cookie) {
+				uint32_t d0[10]; memcpy(d0, rx, sizeof(d0)); d0[2] = 0xd000u; d0[4] = 0u;
+				ops->mmio_wr(ops->ctx, VCP_CFGREG_BASE + VCP_CFG_CLR_SPM_OFF, 1u);
+				ops->mmio_wr(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF, VCP_MBOX0_RX_VDEC_MASK);
+				int prc = vcp_mbox0_send_words(ctx, d0, 10u, 100000u);
+				if (prc != VCP_OK) {
+					pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
+					pr->rc = prc;
+					return prc;
+				}
+				continue;
+			}
 			/* SET_FB is serialized. Leave any other message pending. */
 			bool fb_wait = want_msg_id == VCP_VDEC_MSG_SET_FB_ACK;
 			if (fb_wait && msg_id != want_msg_id) {
+				VCP_WA_FAIL(2);
 				pr->unexpected_msg_id = msg_id;
 				pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 				pr->rc = VCP_ERR_UNEXPECTED_CB;
@@ -2338,6 +2441,7 @@ vcp_p2a_wait_ack(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
 			}
 			if (fb_wait ? (rx[0] != VCP_VDEC_FB_LOGICAL_ID || rx[1] != 0x20u) :
 			    (rx[0] != VCP_VDEC_LOGICAL_ID || rx[1] < 12u || rx[1] > 0x40u)) {
+				VCP_WA_FAIL(3);
 				pr->unexpected_msg_id = msg_id;
 				pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 				pr->rc = VCP_ERR_BAD_PAYLOAD;
@@ -2404,7 +2508,7 @@ vcp_p2a_wait_ack(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
 			}
 			if (ctx->allow_engine_cb &&
 			    (want_msg_id == VCP_VDEC_MSG_DEINIT_ACK || want_msg_id == VCP_VDEC_MSG_DRAIN_ACK ||
-			     want_msg_id == VCP_VDEC_MSG_START_ACK) &&
+			     want_msg_id == VCP_VDEC_MSG_START_ACK || want_msg_id == VCP_VDEC_MSG_SET_FB_ACK) &&
 			    msg_id == 0xc000u) {
 				uint32_t d0[10]; memcpy(d0, rx, sizeof(d0)); d0[2] = 0xd000u; d0[4] = 0u;
 				ops->mmio_wr(ops->ctx, VCP_CFGREG_BASE + VCP_CFG_CLR_SPM_OFF, 1u);
@@ -2419,6 +2523,7 @@ vcp_p2a_wait_ack(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
 			}
 			if (msg_id != want_msg_id) {
 				/* C001..C004 / C007 / unknown: NEVER forge ACK or W1C! */
+				VCP_WA_FAIL(12);
 				pr->unexpected_msg_id = msg_id;
 				pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 				pr->rc = VCP_ERR_UNEXPECTED_CB;
@@ -2426,6 +2531,7 @@ vcp_p2a_wait_ack(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
 			}
 			if ((ctx->idr_pas && rx[1] < 0x18u) ||
 			    (rx[1] >= 0x18u && vcp_u64_from_le_words(rx[6], rx[7]) != ctrl_cookie)) {
+				VCP_WA_FAIL(13);
 				pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 				pr->rc = VCP_ERR_BAD_PAYLOAD;
 				return pr->rc;
@@ -2437,6 +2543,11 @@ vcp_p2a_wait_ack(struct vcp_p1a_ctx *ctx, struct vcp_p2a_init_res *pr,
 			return VCP_OK;
 		}
 		if (ops->now_us(ops->ctx) >= deadline) {
+			if (pr->wa_fail_kind == 0u) {
+				pr->wa_fail_kind = 14; pr->wa_fail_want = want_msg_id;
+				pr->wa_fail_msg = 0u; pr->wa_fail_rx0 = 0u; pr->wa_fail_rx1 = 0u;
+				pr->wa_fail_rx6 = 0u; pr->wa_fail_rx7 = 0u;
+			}
 			pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
 			pr->rc = VCP_ERR_IPI_TIMEOUT;
 			return pr->rc;
@@ -2616,7 +2727,8 @@ vcp_au_try_drain(struct vcp_p1a_ctx *ctx, uint8_t *vsi, uint64_t deadline)
  * completion here is a matching B004 for the optional EOS request.
  * No DEINIT, no engine prepare. Always exit via the cold halt path. */
 static int
-vcp_idr_wait_async(struct vcp_p1a_ctx *ctx, uint8_t *vsi, uint64_t deadline, uint64_t cookie, uint64_t t0, uint32_t target_disp)
+vcp_idr_wait_async(struct vcp_p1a_ctx *ctx, uint8_t *vsi, uint64_t deadline, uint64_t cookie, uint64_t t0, uint32_t target_disp,
+    const uint64_t *d8_page_pas, uint32_t d8_page_count)
 {
 	const struct vcp_hw_ops *ops = &ctx->ops;
 	struct vcp_p2a_init_res *pr = &ctx->p2a;
@@ -2625,8 +2737,11 @@ vcp_idr_wait_async(struct vcp_p1a_ctx *ctx, uint8_t *vsi, uint64_t deadline, uin
 	uint64_t start = ops->now_us(ops->ctx);
 	r->async_start_us = (uint32_t)(start - t0);
 	pr->stage = 37u;
+	uint32_t saw_release = 0u;
 	int rc = VCP_ERR_IPI_TIMEOUT;
 	for (;;) {
+		uint64_t now0 = ops->now_us(ops->ctx);
+		if (now0 >= deadline) break; /* callbacks can keep the RX ring non-empty */
 		uint32_t st = ops->mmio_rd(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF);
 		uint64_t now = ops->now_us(ops->ctx);
 		r->wait_us = (uint32_t)(now - start);
@@ -2662,6 +2777,34 @@ vcp_idr_wait_async(struct vcp_p1a_ctx *ctx, uint8_t *vsi, uint64_t deadline, uin
 				}
 				continue;
 			}
+			if (rx[2] == VCP_VDEC_MSG_MEM_ALLOC) {
+				uint32_t mem_type = (rx[1] >= 0x1cu) ? rx[8] : 0xffffffffu;
+				if (rx[1] >= 0x1cu && mem_type == VCP_VDEC_MEM_TYPE_SHM0) {
+					uint32_t pack_m3 = 0u, pack_m5 = 0u;
+					if (pr->c005_count >= VCP_P1B_MAX_C005_REPLIES ||
+					    !ctx->regions[3].mapped || !ctx->regions[5].mapped ||
+					    vcp_pack_iova(ctx->regions[3].iova, &pack_m3) != VCP_OK ||
+					    vcp_pack_iova(ctx->regions[5].iova, &pack_m5) != VCP_OK) {
+						pr->unexpected_msg_id = rx[2]; rc = VCP_ERR_UNEXPECTED_CB; break;
+					}
+					pr->c005_count++;
+					int drc = vcp_send_d005_type6(ctx, rx, pack_m3, pack_m5);
+					if (drc != VCP_OK) { rc = drc; break; }
+					continue;
+				}
+				if (rx[1] >= 0x20u && (mem_type == VCP_VDEC_MEM_TYPE_WORK || mem_type == VCP_VDEC_MEM_TYPE_HW) &&
+				    vcp_u64_from_le_words(rx[6], rx[7]) == cookie) {
+					int drc = vcp_handle_c005_work(ctx, pr, rx, d8_page_pas, d8_page_count);
+					if (drc != VCP_OK) { pr->unexpected_msg_id = rx[2]; rc = drc; break; }
+					continue;
+				}
+				pr->unexpected_msg_id = rx[2]; rc = VCP_ERR_UNEXPECTED_CB; break;
+			}
+			if (rx[2] == VCP_VDEC_MSG_MEM_FREE) {
+				int frc = vcp_handle_c006_free(ctx, pr, rx);
+				if (frc != VCP_OK) { pr->unexpected_msg_id = rx[2]; rc = frc; break; }
+				continue;
+			}
 			if (ctx->allow_engine_cb && rx[2] == 0xc000u && rx[0] == VCP_VDEC_LOGICAL_ID && rx[1] == 32u && vcp_u64_from_le_words(rx[6], rx[7]) == cookie) {
 					r->put_us = (uint32_t)(now - t0);
 					r->put_seen++; ops->dcache_inval(ops->ctx, vsi, VCP_VDEC_VSI_BYTES);
@@ -2671,16 +2814,24 @@ vcp_idr_wait_async(struct vcp_p1a_ctx *ctx, uint8_t *vsi, uint64_t deadline, uin
 					ops->mmio_wr(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF, VCP_MBOX0_RX_VDEC_MASK);
 					int prc = vcp_mbox0_send_words(ctx, rp, 10u, 100000u);
 					if (prc != VCP_OK) { rc = prc; break; }
-					r->put_sent++; if ((!r->drain_sent || (r->drain_acked && !r->drain_status)) && r->fb_display >= target_disp && ctx->engine_held == 0u && ctx->dma_pending == 0u) { rc = VCP_OK; break; } continue;
+					r->put_sent++; if ((!r->drain_sent || (r->drain_acked && !r->drain_status)) && ctx->engine_held == 0u && ctx->dma_pending == 0u && (r->fb_display >= target_disp || saw_release)) { rc = VCP_OK; break; } continue;
 				}
 				if (ctx->allow_engine_cb && rx[2] >= 0xc001u && rx[2] <= 0xc004u) {
 				ctx->engine_cb_mask |= (1u << (rx[2] - 0xc000u));
 				if (ctx->engine_cb_count < 8u) { ctx->engine_seq[ctx->engine_cb_count] = (uint16_t)rx[2]; ctx->engine_us[ctx->engine_cb_count] = (uint32_t)(now - t0); }
 					ctx->engine_cb_count++; ctx->engine_last_msg = rx[2];
 				int erc = vcp_engine_dispatch_cb(ctx, &ctx->vde_pwr, rx, VCP_MBOX0_MAX_WORDS, cookie, &ctx->engine_held);
+				if (erc == VCP_OK && (rx[2] == 0xc002u || rx[2] == 0xc004u)) saw_release = 1u;
 				if (erc == VCP_OK && ctx->engine_last_msg == 0xc002u)
 					r->core_stop_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
-				if (erc == VCP_OK) { if ((!r->drain_sent || (r->drain_acked && !r->drain_status)) && ctx->engine_held == 0u && ctx->dma_pending == 0u) { ops->dcache_inval(ops->ctx, vsi, VCP_VDEC_VSI_BYTES); memcpy(&r->bs_free, vsi + 0x208, 4); memcpy(&r->fb_free, vsi + 0xe18, 4); memcpy(&r->fb_display, vsi + 0x1a28, 4); if (r->fb_display >= target_disp) { rc = VCP_OK; break; } } continue; }
+				if (erc == VCP_OK) {
+					ops->dcache_inval(ops->ctx, vsi, VCP_VDEC_VSI_BYTES);
+					memcpy(&r->bs_free, vsi + 0x208, 4); memcpy(&r->fb_free, vsi + 0xe18, 4); memcpy(&r->fb_display, vsi + 0x1a28, 4);
+					if ((!r->drain_sent || (r->drain_acked && !r->drain_status)) &&
+					    ctx->engine_held == 0u && ctx->dma_pending == 0u &&
+					    (r->fb_display >= target_disp || saw_release)) { rc = VCP_OK; break; }
+					continue;
+				}
 				rc = erc; break;
 			}
 			pr->unexpected_msg_id = rx[2];
@@ -3045,14 +3196,32 @@ vcp_idr_first_callback(struct vcp_p1a_ctx *ctx, uint8_t *vsi, uint64_t cookie,
 	    ? (pr->vsi_y_sz >= eymin && (uint64_t)pr->vsi_y_sz + pr->vsi_c_sz <= eymax)
 	    : (pr->vsi_y_sz >= eymin && pr->vsi_y_sz <= eymax && pr->vsi_c_sz == 0u);
 	bool res_ok = (ctx->codec_id == VCP_VDEC_CODEC_H265) ? (pr->vsi_result != 0u) : (pr->vsi_result == 0x23u);
-	if (pr->vsi_input_driven || (ctx->full_au && pr->vsi_post_input_driven != 2u) ||
-	    (pr->vsi_post_input_driven != 0u && pr->vsi_post_input_driven != 2u) ||
-	    pr->vsi_pic_w != epw || pr->vsi_pic_h < eph || pr->vsi_pic_h > eph_max ||
-	    pr->vsi_buf_w < ebw || pr->vsi_buf_w > ebw_max ||
-	    pr->vsi_buf_h < ebh || pr->vsi_buf_h > ebh_max || pr->vsi_bitdepth != ebd ||
-	    !fcc_ok || !sz_ok ||
-	    pr->vsi_err_map || !res_ok || (ctx->multi_au_count ? (pr->vsi_dpb < 1u || pr->vsi_dpb > VCP_IDR_FB_COUNT - 1u) : (pr->vsi_dpb != VCP_IDR_FB_COUNT - 1u)))
+	uint32_t dmask = 0u;
+	if (pr->vsi_input_driven) dmask |= 1u << 0;
+	if (ctx->full_au && pr->vsi_post_input_driven != 2u) dmask |= 1u << 1;
+	if (pr->vsi_post_input_driven != 0u && pr->vsi_post_input_driven != 2u) dmask |= 1u << 2;
+	if (pr->vsi_pic_w != epw) dmask |= 1u << 3;
+	if (pr->vsi_pic_h < eph || pr->vsi_pic_h > eph_max) dmask |= 1u << 4;
+	if (pr->vsi_buf_w < ebw || pr->vsi_buf_w > ebw_max) dmask |= 1u << 5;
+	if (pr->vsi_buf_h < ebh || pr->vsi_buf_h > ebh_max) dmask |= 1u << 6;
+	if (pr->vsi_bitdepth != ebd) dmask |= 1u << 7;
+	if (!fcc_ok) dmask |= 1u << 8;
+	if (!sz_ok) dmask |= 1u << 9;
+	if (pr->vsi_err_map) dmask |= 1u << 10;
+	if (!res_ok) dmask |= 1u << 11;
+	if (ctx->multi_au_count ? (pr->vsi_dpb < 1u || pr->vsi_dpb > VCP_IDR_FB_COUNT - 1u) : (pr->vsi_dpb != VCP_IDR_FB_COUNT - 1u)) dmask |= 1u << 12;
+	if (dmask) {
+		ctx->diag_vsi_mask = dmask;
+		ctx->diag_vsi[0] = pr->vsi_pic_w; ctx->diag_vsi[1] = pr->vsi_pic_h;
+		ctx->diag_vsi[2] = pr->vsi_buf_w; ctx->diag_vsi[3] = pr->vsi_buf_h;
+		ctx->diag_vsi[4] = pr->vsi_bitdepth; ctx->diag_vsi[5] = pr->vsi_y_sz;
+		ctx->diag_vsi[6] = pr->vsi_c_sz; ctx->diag_vsi[7] = pr->vsi_dpb;
+		ctx->diag_vsi[8] = pr->vsi_result; ctx->diag_vsi[9] = pr->vsi_err_map;
+		ctx->diag_vsi[10] = pr->vsi_fourcc; ctx->diag_vsi[11] = pr->vsi_post_input_driven;
+		ctx->diag_vsi[12] = pr->vsi_input_driven;
+		ctx->diag_vsi[13] = epw; ctx->diag_vsi[14] = eph; ctx->diag_vsi[15] = ebd;
 		return VCP_ERR_BAD_PAYLOAD;
+	}
 	if (ctx->fb_probe_bytes == 0u) {
 		uint32_t max_b = vcp_fb_pages(ctx) * VCP_PAGE_4K;
 		uint32_t tot_b = pr->vsi_c_sz ? (((pr->vsi_y_sz + 4095u) & ~4095u) + pr->vsi_c_sz) : pr->vsi_y_sz;
@@ -3222,7 +3391,7 @@ wait_start_reply:
 	if (r->status || r->error_map) return VCP_ERR_IPI_STATUS;
 	if (pr->vsi_post_input_driven == 2u) {
 		if (au_idx == 0u) vcp_idr_read_rings(vsi, &r->at_ack);
-		rc = vcp_idr_wait_async(ctx, vsi, deadline, cookie, t0, au_idx + 1u);
+		rc = vcp_idr_wait_async(ctx, vsi, deadline, cookie, t0, au_idx + 1u, d8_pas, count);
 		if (rc != VCP_OK) return rc;
 		if (au_idx + 1u < au_total) { au_idx++; goto next_au_submit; }
 		return VCP_OK;
@@ -3686,7 +3855,8 @@ vcp_p2a_lifecycle_on_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
 }
 
 int
-vcp_p2a_submit_one_au_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms, uint32_t au_len)
+vcp_p2a_submit_one_au_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms, uint32_t au_len,
+    const uint64_t *d8_page_pas, uint32_t d8_page_count)
 {
 	if (ctx == NULL || !ctx->codec_session_open || !ctx->persistent_open ||
 	    ctx->persist_shm0_va == NULL)
@@ -3726,7 +3896,7 @@ vcp_p2a_submit_one_au_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms, uint32_
 	pr->stage = 33u;
 	uint32_t ack[VCP_MBOX0_MAX_WORDS];
 	rc = vcp_p2a_wait_ack(ctx, pr, VCP_VDEC_MSG_START_ACK, cookie, t0, deadline,
-	    NULL, 0u, ack);
+	    d8_page_pas, d8_page_count, ack);
 	if (rc != VCP_OK) return rc;
 	ops->dcache_inval(ops->ctx, vsi, VCP_VDEC_VSI_BYTES);
 	memcpy(&r->result, vsi + 0x1a34, 4);
@@ -3736,7 +3906,7 @@ vcp_p2a_submit_one_au_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms, uint32_
 	r->acked = true;
 	r->status = (int32_t)ack[4];
 	pr->stage = 34u;
-	rc = vcp_idr_wait_async(ctx, vsi, deadline, cookie, t0, target_disp);
+	rc = vcp_idr_wait_async(ctx, vsi, deadline, cookie, t0, target_disp, d8_page_pas, d8_page_count);
 	if (rc == VCP_OK) {
 		pr->stage = 38u;
 		pr->elapsed_us = (uint32_t)(ops->now_us(ops->ctx) - t0);
@@ -3752,7 +3922,8 @@ vcp_p2a_submit_one_au_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms, uint32_
  * owned by userland for now). */
 int
 vcp_p2a_requeue_fb_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
-    const void *shm0_va, uint32_t fb_index)
+    const void *shm0_va, uint32_t fb_index,
+    const uint64_t *d8_page_pas, uint32_t d8_page_count)
 {
 	if (ctx == NULL || !ctx->codec_session_open || !ctx->persistent_open ||
 	    !ctx->persist_shm0_va || shm0_va == NULL || ctx->persist_shm0_va != shm0_va)
@@ -3781,10 +3952,52 @@ vcp_p2a_requeue_fb_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
 	r->fb_sent++;
 	uint32_t ack[VCP_MBOX0_MAX_WORDS];
 	rc = vcp_p2a_wait_ack(ctx, pr, VCP_VDEC_MSG_SET_FB_ACK, cookie,
-	    t0, deadline, NULL, 0u, ack);
+	    t0, deadline, d8_page_pas, d8_page_count, ack);
 	if (rc != VCP_OK) return rc;
 	r->fb_status = (int32_t)ack[4];
 	if (r->fb_status) return VCP_ERR_IPI_STATUS;
+	return VCP_OK;
+}
+
+/* EOS/EOF drain for the persistent stream session (added 2026-12-20).
+ *
+ * At the end of an open-GOP clip the last few B-reorder frames sit in the
+ * firmware DPB and never reach the display ring until an A004 DRAIN (EOS) is
+ * sent. The cold path already does this inside vcp_p2a_deinit_live (SET_FB
+ * record, DRAIN, wait DRAIN_ACK) -- this is the same sequence shortened to
+ * the one step that matters, callable from a stream ioctl while the session
+ * stays open. Only sends DRAIN when the session is clean (no DMA/held engine)
+ * and the mailbox RX ring is empty; returns VCP_ERR_BAD_ARG otherwise so the
+ * caller can decide to retry.
+ */
+int
+vcp_p2a_eos_drain_live(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
+    const uint64_t *d8_page_pas, uint32_t d8_page_count)
+{
+	if (ctx == NULL || !ctx->codec_session_open || !ctx->persistent_open ||
+	    ctx->persist_shm0_va == NULL)
+		return VCP_ERR_NOT_READY;
+	struct vcp_p2a_init_res *pr = &ctx->p2a;
+	const struct vcp_hw_ops *ops = &ctx->ops;
+	if (ctx->dma_pending || ctx->engine_held)
+		return VCP_ERR_NOT_READY;
+	if (ops->mmio_rd(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF) & VCP_MBOX0_RX_VDEC_MASK)
+		return VCP_ERR_STALE_MBOX;
+	if (timeout_ms == 0u || timeout_ms > 5000u) timeout_ms = 2000u;
+	uint64_t t0 = ops->now_us(ops->ctx);
+	uint64_t deadline = t0 + (uint64_t)timeout_ms * 1000ull;
+	const uint64_t cookie = 0x484b56494e490200ull; /* active-session control cookie */
+	uint32_t rtx[6] = { VCP_VDEC_LOGICAL_ID, 0x10u, VCP_VDEC_MSG_DRAIN,
+	    pr->ctx_id, pr->vsi_addr, 0u };
+	int rrc = vcp_mbox0_send_words(ctx, rtx, 6u, 100000u);
+	if (rrc != VCP_OK) return rrc;
+	pr->stage = 41u;
+	uint32_t ack[VCP_MBOX0_MAX_WORDS];
+	rrc = vcp_p2a_wait_ack(ctx, pr, VCP_VDEC_MSG_DRAIN_ACK, cookie,
+	    t0, deadline, d8_page_pas, d8_page_count, ack);
+	if (rrc != VCP_OK) return rrc;
+	if ((int32_t)ack[4] != 0) return VCP_ERR_IPI_STATUS;
+	pr->stage = 42u;
 	return VCP_OK;
 }
 
@@ -4906,6 +5119,84 @@ vcp_engine_dispatch_cb(struct vcp_p1a_ctx *ctx, struct vcp_vde_pwr_res *vr,
 	return VCP_OK;
 }
 
+int
+vcp_live_quiesce_callbacks(struct vcp_p1a_ctx *ctx, uint32_t timeout_ms,
+    const uint64_t *d8_page_pas, uint32_t d8_page_count)
+{
+	if (!ctx) return VCP_ERR_BAD_ARG;
+	if (timeout_ms == 0u || timeout_ms > 5000u) timeout_ms = 1000u;
+	struct vcp_p2a_init_res *pr = &ctx->p2a;
+	const struct vcp_hw_ops *ops = &ctx->ops;
+	const uint64_t cookie = 0x484b56494e490200ull;
+	uint64_t t0 = ops->now_us(ops->ctx);
+	uint64_t deadline = t0 + (uint64_t)timeout_ms * 1000ull;
+	for (;;) {
+		if (ops->now_us(ops->ctx) >= deadline) return VCP_ERR_IPI_TIMEOUT;
+		uint32_t st = ops->mmio_rd(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF);
+		if (st & VCP_MBOX0_RX_VDEC_MASK) {
+			uint32_t rx[VCP_MBOX0_MAX_WORDS];
+			for (uint32_t i = 0u; i < VCP_MBOX0_MAX_WORDS; i++) {
+				rx[i] = ops->mmio_rd(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_RX_DATA_OFF + i * 4ull);
+				pr->last_rx_words[i] = rx[i];
+			}
+			pr->rx_count++;
+			uint32_t msg = rx[2];
+			if (ctx->allow_engine_cb && msg >= 0xc001u && msg <= 0xc004u) {
+				int erc = vcp_engine_dispatch_cb(ctx, &ctx->vde_pwr, rx,
+				    VCP_MBOX0_MAX_WORDS, cookie, &ctx->engine_held);
+				if (erc != VCP_OK) return erc;
+				continue;
+			}
+			if (msg == VCP_VDEC_MSG_MEM_ALLOC) {
+				uint32_t mem_type = (rx[1] >= 0x1cu) ? rx[8] : 0xffffffffu;
+				if (rx[1] >= 0x1cu && mem_type == VCP_VDEC_MEM_TYPE_SHM0) {
+					uint32_t pack_m3 = 0u, pack_m5 = 0u;
+					if (pr->c005_count >= VCP_P1B_MAX_C005_REPLIES ||
+					    !ctx->regions[3].mapped || !ctx->regions[5].mapped ||
+					    vcp_pack_iova(ctx->regions[3].iova, &pack_m3) != VCP_OK ||
+					    vcp_pack_iova(ctx->regions[5].iova, &pack_m5) != VCP_OK) {
+						pr->unexpected_msg_id = msg; return VCP_ERR_UNEXPECTED_CB;
+					}
+					pr->c005_count++;
+					int drc = vcp_send_d005_type6(ctx, rx, pack_m3, pack_m5);
+					if (drc != VCP_OK) return drc;
+					continue;
+				}
+				if (rx[1] >= 0x20u && (mem_type == VCP_VDEC_MEM_TYPE_WORK || mem_type == VCP_VDEC_MEM_TYPE_HW) &&
+				    vcp_u64_from_le_words(rx[6], rx[7]) == cookie) {
+					int drc = vcp_handle_c005_work(ctx, pr, rx, d8_page_pas, d8_page_count);
+					if (drc != VCP_OK) { pr->unexpected_msg_id = msg; return drc; }
+					continue;
+				}
+				pr->unexpected_msg_id = msg; return VCP_ERR_UNEXPECTED_CB;
+			}
+			if (msg == VCP_VDEC_MSG_MEM_FREE) {
+				int frc = vcp_handle_c006_free(ctx, pr, rx);
+				if (frc != VCP_OK) { pr->unexpected_msg_id = msg; return frc; }
+				continue;
+			}
+			if (ctx->allow_engine_cb && msg == 0xc000u) {
+				rx[2] = 0xd000u; rx[4] = 0u;
+				ops->mmio_wr(ops->ctx, VCP_CFGREG_BASE + VCP_CFG_CLR_SPM_OFF, 1u);
+				ops->mmio_wr(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF, VCP_MBOX0_RX_VDEC_MASK);
+				int prc = vcp_mbox0_send_words(ctx, rx, 10u, 100000u);
+				if (prc != VCP_OK) return prc;
+				continue;
+			}
+			if (msg == VCP_VDEC_MSG_SET_FB_ACK) {
+				ops->mmio_wr(ops->ctx, VCP_CFGREG_BASE + VCP_CFG_CLR_SPM_OFF, 1u);
+				ops->mmio_wr(ops->ctx, VCP_MBOX0_BASE + VCP_MBOX0_CLR_OFF, VCP_MBOX0_RX_VDEC_MASK);
+				continue;
+			}
+			pr->unexpected_msg_id = msg;
+			return VCP_ERR_UNEXPECTED_CB;
+		}
+		if (ctx->dma_pending == 0u && ctx->engine_held == 0u) return VCP_OK;
+		if (ops->now_us(ops->ctx) >= deadline) return VCP_ERR_IPI_TIMEOUT;
+		ops->udelay(ops->ctx, 100u);
+	}
+}
+
 static void
 vcp_cken_cycle(const struct vcp_hw_ops *ops, struct vcp_vde_pwr_res *vr, bool core_phase)
 {
@@ -5435,16 +5726,32 @@ vcp_p1a_stop_and_restore(struct vcp_p1a_ctx *ctx)
 	return VCP_OK;
 }
 
+/*
+ * Side-effect free precondition of vcp_p1a_quiesce_for_return(): may this system
+ * give the phone back to the loader at all?  loader_return() asks before it
+ * stops the other processors, so a dirty VCP refuses the RETURN instead of
+ * taking the whole machine down in a wfe loop.
+ */
 bool
-vcp_p1a_quiesce_for_return(struct vcp_p1a_ctx *ctx)
+vcp_p1a_can_return_for_return(struct vcp_p1a_ctx *ctx)
 {
 	if (ctx == NULL) return true;
-	/* Sol R17-6 & R17-7: NEVER allow RETURN once any EL2-mutating SMC has been armed! */
 	if (ctx->cold_reset_only || ctx->el2_dirty || ctx->el2_pending ||
 	    ctx->release_pending ||
 	    ctx->state == VCP_ST_HYP_RESTORED_COLD ||
 	    ctx->state == VCP_ST_READY_SEEN_AND_STOPPED_COLD ||
 	    ctx->state == VCP_ST_QUARANTINED) {
+		return false;
+	}
+	return true;
+}
+
+bool
+vcp_p1a_quiesce_for_return(struct vcp_p1a_ctx *ctx)
+{
+	if (ctx == NULL) return true;
+	/* Sol R17-6 & R17-7: NEVER allow RETURN once any EL2-mutating SMC has been armed! */
+	if (!vcp_p1a_can_return_for_return(ctx)) {
 		return false;
 	}
 	if (ctx->state == VCP_ST_OFF || ctx->state == VCP_ST_SNAPSHOT_RO ||

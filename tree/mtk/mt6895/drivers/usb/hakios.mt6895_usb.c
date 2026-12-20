@@ -2154,9 +2154,9 @@ hakios_request_return(const char *why)
 	hakios_mt6895_ufs_twoblock_stop();
 
 	loader_return();
-	for (;;) {
-		__asm__ volatile ("wfe");
-	}
+	/* loader_return() only returns when the VCP refused the hand-back; the
+	 * system is still whole, so answer the caller instead of spinning. */
+	printf("hlog: return refused; system stays up\n");
 }
 
 

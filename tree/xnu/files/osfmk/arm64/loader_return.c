@@ -71,6 +71,7 @@ extern void hakios_mt6895_usb_quiesce(void);
 extern void hakios_mt6895_ufs_twoblock_quiesce(void);
 extern void hakios_ufs_quiesce(void);
 __attribute__((weak)) bool hakios_vcp_quiesce(void) { return true; }
+__attribute__((weak)) bool hakios_vcp_can_return(void) { return true; }
 extern void hakios_var_save_on_return(void);   /* drivers/storage/hakios.ufs.c: the data volume into the flash */
 void loader_checkpoint(uint64_t n);
 
@@ -375,6 +376,19 @@ loader_log_append_msgbuf(void)
 void
 loader_return(void)
 {
+	/*
+	 * Refuse the RETURN before anything is torn down when the VCP cannot be
+	 * handed back safely.  The guard used to sit after psci_smp_stop_others()
+	 * and spun in wfe forever: with every other CPU off and interrupts masked
+	 * that froze the whole phone (USB and HAKID gone) whenever the 600 s
+	 * auto-return timer fired after a VCP session.  A refused return keeps
+	 * the system alive; the caller learns from the return value.
+	 */
+	if (!hakios_vcp_can_return()) {
+		loader_log_puts("\n--- VCP DIRTY: refusing RETURN (cold reset required); system stays up ---\n");
+		printf("vcp: refusing return, state still requires a cold reset\n");
+		return;
+	}
 #if defined(GENERIC_PSCI_SMP)
 	/*
 	 * With more than one processor: the others switch themselves off first, and the rest of

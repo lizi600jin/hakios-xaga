@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <time.h>
 
 /* ---------------------------------------------------------------- whitelist */
 
@@ -403,24 +404,37 @@ int32_t hk_vt_drain(hk_vt_session_t *s) {
     int32_t drc = s->ops.stream_drain(s->ops.ctx);
     if (drc != 0 && drc != -ENOTTY) s->last_reply[0] = 0;
     bool have_meta = (s->ops.stream_read_frame_meta != NULL);
-    for (uint32_t iter = 0u; iter < HK_VT_MAX_SURFACES; iter++) {
-        uint32_t id;
-        if (vt_free_surface(s, &id)) break;
-        hk_vt_surface_t *x = &s->surf[id];
-        hk_vt_frame_meta_t meta;
-        memset(&meta, 0, sizeof(meta));
-        long got = have_meta ?
-            s->ops.stream_read_frame_meta(s->ops.ctx, x->data, x->cap, &meta) :
-            s->ops.stream_read_frame(s->ops.ctx, x->data, x->cap);
-        if (got == -EAGAIN || got == -EWOULDBLOCK) break;
-        if (got < 0) break;
-        if ((size_t)got != s->plan.raw_bytes || (size_t)got > x->cap) break;
-        x->in_use = true;
-        x->holds = HK_VT_HOLD_DECODER;
-        x->pts = s->frames_out + s->n_pending;
-        x->bytes = (uint32_t)got;
-        s->pending[s->n_pending++] = id;
-        while (s->n_pending >= HK_VT_MAX_REORDER) vt_emit_one(s);
+    /* DRAIN_ACK can arrive before the last reordered frames reach the
+     * display ring (the ring still had 2 entries after the ACK in the first
+     * test), so poll for a short window instead of stopping at the first
+     * EAGAIN. */
+    unsigned idle_polls = 0u;
+    for (unsigned poll = 0u; poll < 150u; poll++) {
+        bool got_any = false;
+        for (uint32_t iter = 0u; iter < HK_VT_MAX_SURFACES; iter++) {
+            uint32_t id;
+            if (vt_free_surface(s, &id)) break;
+            hk_vt_surface_t *x = &s->surf[id];
+            hk_vt_frame_meta_t meta;
+            memset(&meta, 0, sizeof(meta));
+            long got = have_meta ?
+                s->ops.stream_read_frame_meta(s->ops.ctx, x->data, x->cap, &meta) :
+                s->ops.stream_read_frame(s->ops.ctx, x->data, x->cap);
+            if (got == -EAGAIN || got == -EWOULDBLOCK) break;
+            if (got < 0) break;
+            if ((size_t)got != s->plan.raw_bytes || (size_t)got > x->cap) break;
+            x->in_use = true;
+            x->holds = HK_VT_HOLD_DECODER;
+            x->pts = s->frames_out + s->n_pending;
+            x->bytes = (uint32_t)got;
+            s->pending[s->n_pending++] = id;
+            while (s->n_pending >= HK_VT_MAX_REORDER) vt_emit_one(s);
+            got_any = true;
+        }
+        if (got_any) { idle_polls = 0u; continue; }
+        if (++idle_polls >= 8u) break;
+        struct timespec ts = { 0, 5000000L }; /* 5 ms */
+        nanosleep(&ts, NULL);
     }
     while (s->n_pending) vt_emit_one(s);
     return drc == -ENOTTY ? HK_VT_OK : drc;
