@@ -78,6 +78,8 @@
 | **内置双扬声器输出** | ✅ **双扬声器 PCM 已正常出声**：AFE I2S3 → 双 TFA9873 功放与音频路由/限幅驱动已接通，PiliPlus 视频声音与 USB 充电提示音效实机验证正常（见 [`docs/AUDIO.md`](docs/AUDIO.md)）。 |
 | **快充协议控制** | 🟡 **遥测已通，控制待补**：当前按 MT6375 默认 5 V / 500 mA 充电；TCPC PD 协商、SC8561 电荷泵与 MIPPS 67 W 协议控制尚在规划中（见 [`docs/CHARGE.md`](docs/CHARGE.md)）。 |
 | **蜂窝基带与相机** | 🚧 **ISP 探针首通，采集与基带未实现**：`boot-1317b` 已完成 Wave 17 `camera_isp` 核内探针实机验证；尚无完整相机成像流，无蜂窝通话/移动数据。 |
+| **6 GB RAM 版本** | ⚠️ **未验证**：6 GB 机型高位内存窗口仅 3.0 GiB（8 GB 机为 4.42 GiB），loader 预读约 2.32 GiB `system.apfs` 后开机仅剩约 7 MiB，SpringBoard 起不来（见 [`docs/6GB-VARIANT.md`](docs/6GB-VARIANT.md)）。 |
+| **iOS `wifid` 自管 Wi-Fi（试验）** | 🟡 **进行中**：给 `wifid` 注入垫片以捕获 `WiFiManager` 并切换 `SetPowerExt`，状态可翻转但 Wi-Fi 仍未关联（见 [`docs/WIFID-SHIM-TRIALS.md`](docs/WIFID-SHIM-TRIALS.md)）。 |
 
 ---
 
@@ -206,11 +208,11 @@ sh tools/check-wireless.sh
 | **近期总览** | [`docs/RECENT-MILESTONES.md`](docs/RECENT-MILESTONES.md) | 2026-12-01 ～ 12-08：4.42 GiB 内存、PingFang 36 字重、干净 `RETURN`、R14–17 GPU 与 VCP/VDEC P1a–P2a 真机里程碑 |
 | **GPU 硬件加速** | [`docs/GPU.md`](docs/GPU.md) · [`docs/GPU-PORT-GUIDE.md`](docs/GPU-PORT-GUIDE.md) · [`docs/GPU-REFERENCE-MATERIALS.md`](docs/GPU-REFERENCE-MATERIALS.md) | Mali-G610 MC6 Vulkan & Metal 闭环、Panthor UAPI 接口与跨 SoC 移植指南 |
 | **显示与刷新率** | [`docs/DISPLAY.md`](docs/DISPLAY.md) · [`docs/display/XAGA-SCANOUT-PLAN.md`](docs/display/XAGA-SCANOUT-PLAN.md) · [`docs/display/STATUSBAR-PROVIDER.md`](docs/display/STATUSBAR-PROVIDER.md) | 144 Hz / 126 fps 双缓冲、彩色壁纸与 scanout 架构规划 |
-| **无线与蓝牙** | [`docs/WIRELESS.md`](docs/WIRELESS.md) | MT6895 CONNSYS 电源域、POS Part 3 与 MT6637 A-die Bring-up |
+| **无线与蓝牙** | [`docs/WIRELESS.md`](docs/WIRELESS.md) · [`docs/WIFID-SHIM-TRIALS.md`](docs/WIFID-SHIM-TRIALS.md) | MT6895 CONNSYS 电源域、POS Part 3 与 MT6637 A-die Bring-up；iOS `wifid` 注入垫片试验记录 |
 | **电源、电池与快充** | [`docs/POWER.md`](docs/POWER.md) · [`docs/CHARGE.md`](docs/CHARGE.md) | I²C 电量/充电采样、`AppleSmartBattery` 与通往 67 W MIPPS 快充路线 |
 | **音频链路** | [`docs/AUDIO.md`](docs/AUDIO.md) | 蓝牙 A2DP 出声验证与双扬声器 TFA9873 / HAL 绑定分析 |
 | **存储与文件系统** | [`docs/UFS.md`](docs/UFS.md) · [`docs/localstorage-ab/README.md`](docs/localstorage-ab/README.md) · [`docs/headset-wip/STORAGE-CAPACITY-2026-11-21.md`](docs/headset-wip/STORAGE-CAPACITY-2026-11-21.md) | 裸机 UFS HS-G4 驱动、`/private/var` 持久化与 Files LocalStorage 排查 |
-| **板级常量与调试** | [`docs/BOARD.md`](docs/BOARD.md) · [`docs/DEBUGGING.md`](docs/DEBUGGING.md) · [`docs/speedup/README.md`](docs/speedup/README.md) | 板级地址出处、无串口 `logbook` / `/dev/hlog` 取证与启动提速 |
+| **板级常量与调试** | [`docs/BOARD.md`](docs/BOARD.md) · [`docs/DEBUGGING.md`](docs/DEBUGGING.md) · [`docs/speedup/README.md`](docs/speedup/README.md) · [`docs/6GB-VARIANT.md`](docs/6GB-VARIANT.md) | 板级地址出处、无串口 `logbook` / `/dev/hlog` 取证与启动提速；6 GB 版本的内存窗口差异与启动现状 |
 | **早期归档与踩坑** | [`docs/BRINGUP-LOG.md`](docs/BRINGUP-LOG.md) · [`docs/GPU-HISTORY.md`](docs/GPU-HISTORY.md) · [`docs/BREAKTHROUGH-16K-PAGE-BUG.md`](docs/BREAKTHROUGH-16K-PAGE-BUG.md) | 2026-11 早期完整 bring-up 历程、16K/4K 页表步进 Bug 与早期 MCU 排查记录 |
 
 ---
