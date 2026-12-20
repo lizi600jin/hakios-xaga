@@ -482,6 +482,17 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 		loader_log_putc(*c);
 	}
 	PE_parse_boot_argn("return_panic", &as_panic, sizeof(as_panic));
+	/*
+	 * Same refusal as the manual path, and for the same reason: the stops
+	 * below are one-way, so a dirty VCP must be caught before them.  The
+	 * timer is not rescheduled: once the VCP is dirty only a cold reset can
+	 * clear it, and the system stays up for the user until then.
+	 */
+	if (!as_panic && !hakios_vcp_can_return()) {
+		loader_log_puts("\n--- VCP DIRTY: refusing timed RETURN (cold reset required); system stays up ---\n");
+		printf("vcp: refusing timed return, state still requires a cold reset\n");
+		return;
+	}
 	if (!as_panic) {
 		hakios_mt6895_headset_stop();  /* analog shutdown in its worker, before CPU stop */
 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */

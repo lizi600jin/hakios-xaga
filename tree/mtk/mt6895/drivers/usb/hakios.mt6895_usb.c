@@ -1762,6 +1762,7 @@ extern void bsd_log_unlock(void);
 
 /* Trial902: the run's clean ending, the same one the time limit reaches. */
 extern void loader_return(void);
+extern bool hakios_vcp_can_return(void);
 
 /*
  * Two small character devices for debugging a running kernel.
@@ -2135,6 +2136,15 @@ hakios_request_return(const char *why)
 {
 	printf("hlog: return requested (%s); handing the phone back\n",
 	    (why != NULL && why[0] != 0) ? why : "no reason given");
+	/*
+	 * Refuse *before* the teardown below: those stops (UFS twoblock, GPU,
+	 * headset, OVL) are one-way, and doing them for a RETURN the VCP will
+	 * refuse leaves the system running with its data volume dead.
+	 */
+	if (!hakios_vcp_can_return()) {
+		printf("hlog: return refused before teardown; system stays up\n");
+		return;
+	}
 	/*
 	 * Trial927: stop the GPU here, where the machine is still a machine.
 	 *
