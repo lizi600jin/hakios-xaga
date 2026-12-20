@@ -55,4 +55,94 @@ HKTOG on1 on=1 pre=0 post=1
 ## 5. 相关文件
 
 - 垫片源码（attn123 版）：[`docs/wifid-trials/inject_wifid_attn123.c`](wifid-trials/inject_wifid_attn123.c)
+- 垫片源码（attn127 版，主动扫描 + 事件监听，无拦截）：[`docs/wifid-trials/inject_wifid_attn127.c`](wifid-trials/inject_wifid_attn127.c)
 - 救援日志：`rescue125-body.txt` / `rescue125-hk.txt`（本机 `hakios-xaga-work/logs/`，未入库）
+## 6. attn126：拦截 socket/ioctl 直接把 wifid 打死（2026-12-20 16:31 运行）
+
+attn126 在 attn123 的基础上加了三件事：自建 PF_SYSTEM 内核事件 socket（`HKEMON`）、用 dyld `__interpose` 拦 `socket/ioctl/recvfrom/recv` 观察 wifid 自己的通道（`HKSOCK/HKIOCTL/HKEV`）、以及在 beat 46/70 主动发 `set 10` 扫描（`HKSCAN`）。
+
+结果：**wifid 一加载就 SIGSEGV，连续崩 40 次，垫片一行都没打出来**。
+
+```text
+(user/501/com.apple.wifid [10]) <Notice>: exited due to SIGSEGV | sent by exc handler[10]
+(user/501/com.apple.wifid [10]) <Notice>: service has crashed 1 times in a row
+(user/501/com.apple.wifid [67]) <Notice>: service has crashed 40 times in a row
+```
+
+- 崩溃发生在 dyld 绑定阶段（构造器第一条 `conlog` 都没输出），所以不是构造器里的代码；
+- 唯一在加载期变化的只有新增的 4 项 `__interpose`（attn123 只有 MKB 的 2 项，attn125 全程零崩溃、跑了 40 分钟）；
+- 同一次运行里内核侧完全正常：`K80 scan done=1 rx=53 bss=31`、`K84 early attach rc=1`、`K83 wlan started role=Infrastructure ifname=en0`、`K85 newUserClient type=0`；因为 wifid 早死，`HKHB` 一次都没出现。
+
+结论：**别对 libSystem 的 `socket/ioctl/recv*` 做 `__interpose`**，在这套 userland 上会在加载期就把进程打死。
+
+## 7. attn127：砍掉拦截后，扫描链路端到端验证通过（2026-12-20 16:45 运行，16:52 取回日志）
+
+attn127 = attn126 删掉全部 `socket/ioctl/recvfrom/recv` 拦截（`__interpose` 回到只有 MKB 那 2 项）、删掉 `dlsym` 与 `getifaddrs`，只保留 `HKEMON` 与 `HKSCAN`；构造器每一步加 `HK127 s1..s7` 标记。
+
+先说为什么拦截本来就多余：**内核自己就把 wifid 的每次 80211 请求带进程名记下来了**，attn125 的日志里就有 `K81 80211 wifid set type=383`（88 次）、`get type=19`（29 次）、`set type=19`（5 次），而 `set type=10` 一次都没有。
+
+这一跑 wifid 全程不崩（`HK127 s1..s7` 全部走完，`crashed/SIGSEGV` 零命中），拿到 1,310,720 字节日志 / 9,503 行，其中 `HKHB` 87 条、`HKSHIM` 172 条、`HKSCAN` 203 条。
+
+### 7.1 事件通道：可用（这是之前一直没验证的那一环）
+
+```text
+HKEMON up fd=3 filter rc=0 errno=0
+HKEMON fd=3 n=40 code=1(POWER)     v=1 c=6 s=1 id=30 tot=40 name='en0'
+HKEMON fd=3 n=40 code=10(SCAN_DONE) v=1 c=6 s=1 id=43 tot=40 name='en0'
+```
+
+- `socket(PF_SYSTEM=32, SOCK_RAW=3, SYSPROTO_EVENT=1)` 成功，`ioctl(SIOCSKEVFILT=0x800c6502)` 返回 0；
+- 每帧 40 字节 = 24 字节事件头 + 16 字节接口名（`en0`），`code` 在偏移 20；
+- 收到 POWER（code=1）多次、**SCAN_DONE（code=10）两次**，正好对应我们发的两次扫描。
+
+也就是说：**内核 → 用户态的 class-6 事件投递是通的**，wifid 收不到事件这个假设可以排除。
+
+### 7.2 主动 set10：端到端成功，扫出了真实 BSS
+
+第一次（beat 46）：
+
+```text
+HKSCAN g1 pre get19 rc=0 errno=0 ver=1 radios=1 state0=1
+HKSCAN g1 set19on rc=0 errno=0
+HKSCAN g1 post-on get13 rc=0 errno=0 state=0
+HKSCAN g1 set10 rc=0 errno=0 reqlen=5456 done_ev_before=0
+HKSCAN g1 wait_ms=1400 done_ev=0->1
+HKSCAN g1 bss[0] ch=36 rssi=-60 bssid=1c:e6:39:01:a3:ac ssid_len=10 ssid='CU_P9gD_5G' age=0
+...
+HKSCAN g1 result end idx=46 rc=-1 errno=5      (EIO = 结果取完)
+HKSCAN g1 RESULTS=46
+HKSCAN g1 get51 cc rc=0 errno=0 'CN?'
+```
+
+第二次（beat 70）：`set10 rc=0`、`wait_ms=1400 done_ev=1->2`、`RESULTS=32`、`get51 cc='CN?'`。两次共扫到五十多个真实热点（`CU_P9gD_5G`、`CMCC-Pz7V`、`MERCURY_DAD0`、`Xiaomi_7C005G`、`TP-LINK_44D3`、`ChinaNet-501` …），2.4G 与 5G（ch 36/48/161）都有。
+
+内核侧对应的行，说明请求确实进了 sta 线程并真的扫了：
+
+```text
+K81 80211 wifid set type=10 val=0 len=5456 err=0
+K88 ask_scan passive=0 on=1 ops=1
+K88 sta scan start passive=0
+K80 scan done=1 rx=46 bss=32 sw0=0x3 rx2=79/81
+K88 sta scan rc=0
+K88 sta scan heard=32
+K88 evt=1 status=0
+```
+
+要点：
+
+- `set 10` 只要求 `len==5456`，主动/被动看请求里 `0x34`（我们置 1=active）、信道数 `0x44=0` 表示全信道，固件默认就够用；
+- 结果用 `get 11` 一条一条取（1164 字节/条），取完返回 `EIO`，这点和内核 `set_scan` 的实现一致；
+- 取结果的格式已验证：`ch@0x08`、`rssi@0x16`、`bssid@0x1c`、`ssid_len@0x60`、`ssid@0x61`、`age@0x84`；
+- `get 51`（国家码）返回 `CN`。
+
+### 7.3 由此收敛出的结论
+
+- **扫描路径本身没有任何问题**：射频、固件、sta 线程、结果回传、事件投递，全部验证可用；
+- **卡点只在 wifid 自己的决策逻辑**：这一跑 `set10` 的总计数仍然是 1（只有我们垫片发的那一次），wifid 自己依旧一次都没发；
+- 因此 attn124/125 里"上电成功但不扫描"不是驱动没准备好，而是 wifid 没有被触发（或它等的前置条件没满足）。下一次该查的是 wifid 的触发源——谁该让它扫（XPC 客户端 / `WiFiManager` 的扫描入口），而不是内核侧。
+
+末条心跳（这一跑）：
+
+```text
+HKHB wifid: req=264 set19=6[on=4 off=2 err=0] set10=1[err=0] get19=34 get13=8 set383=13 | phase=1 powered=1
+```
