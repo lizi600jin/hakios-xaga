@@ -10,6 +10,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
+#include <mach/mach.h>
+#include <mach/arm/thread_status.h>
 #include "hakios_vt_bridge_vt.h"
 
 typedef OSStatus (*CreateCB)(uint32_t codec, CFAllocatorRef alloc, void **out);
@@ -28,6 +31,26 @@ static void *g_sessionRef;
 static void *g_frameRefCon;
 static CVPixelBufferPoolRef (*p_getpool)(void *);
 static OSStatus (*p_emit)(void *, void *, OSStatus, uint32_t, CVPixelBufferRef);
+static void vlog(const char *fmt, ...);
+static volatile uint64_t g_last_act_ms;
+static uint64_t nowms_mono(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return (uint64_t)ts.tv_sec*1000ull+(uint64_t)ts.tv_nsec/1000000ull; }
+static void touch_activity(void){ g_last_act_ms = nowms_mono(); }
+static void dump_threads_wd(int tag){
+    thread_act_array_t th; mach_msg_type_number_t n=0;
+    kern_return_t kr = task_threads(mach_task_self(), &th, &n);
+    vlog("VCPVT-WD%d: task_threads kr=%d n=%u now=%llu last=%llu\n", tag, kr, n, (unsigned long long)nowms_mono(), (unsigned long long)g_last_act_ms);
+    if (kr) return;
+    for (unsigned i=0;i<n;i++){
+        arm_thread_state64_t st; mach_msg_type_number_t sc=ARM_THREAD_STATE64_COUNT;
+        if (thread_get_state(th[i], ARM_THREAD_STATE64, (thread_state_t)&st, &sc)!=0) continue;
+        uint64_t pc=(uint64_t)st.__pc, lr=(uint64_t)st.__lr;
+        Dl_info di={0}, li={0}; const char *fn="?", *ln="?", *fs="?";
+        if (dladdr((void*)pc,&di)) { fn=di.dli_sname?di.dli_sname:"-"; fs=di.dli_fname?di.dli_fname:"-"; }
+        if (dladdr((void*)lr,&li)) ln=li.dli_sname?li.dli_sname:"-";
+        vlog("VCPVT-WD%d: th%u pc=%#llx %s(%s)+%#llx lr=%#llx %s\n", tag, i, (unsigned long long)pc, fn, fs, di.dli_fbase?(unsigned long long)(pc-(uintptr_t)di.dli_fbase):0ull, (unsigned long long)lr, ln);
+    }
+}
+static void *wd_thread(void *arg){ (void)arg; int dumps=0; for(int s=0;s<60 && dumps<2;s++){ sleep(1); if(!g_vcp_ready || g_dec_calls<=0) continue; uint64_t now=nowms_mono(); if(now-g_last_act_ms>5000ull){ dump_threads_wd(++dumps); g_last_act_ms=now; } } return NULL; }
 
 static void vlog(const char *fmt, ...) {
     char line[512]; va_list ap; va_start(ap, fmt);
@@ -254,6 +277,7 @@ static int detile_dispatch(const uint8_t *raw, size_t raw_len, const hk_vt_plan_
 static int g_hdr_logged;
 static void on_vcp_frame(void *refcon, int32_t status, uint32_t info, IOSurfaceRef surf, uint64_t pts) {
     (void)refcon; (void)info;
+    touch_activity();
     g_vcp_frames++;
     if (status != 0 || !surf) { vlog("VCPVT: cb ERR st=%d surf=%p\n", status, surf); return; }
     CVPixelBufferPoolRef pool = p_getpool ? p_getpool(g_sessionRef) : NULL;
@@ -484,6 +508,7 @@ static int vcp_init_once(const uint8_t *ext, uint32_t ext_len, uint32_t w, uint3
 static OSStatus my_decode80_locked(void *obj, uint64_t x1, CMSampleBufferRef sb, uint64_t x3, void *x4, void *x5) {
     (void)x3; (void)x4; (void)x5;
     g_dec_calls++;
+    vlog("VCPVT: d#%d enter-locked\n", g_dec_calls);
     void *(*getst)(void*) = (void*(*)(void*))dlsym(RTLD_DEFAULT, "CMBaseObjectGetDerivedStorage");
     void *st = getst ? getst(obj) : ((char*)obj + 0x20);
     g_sessionRef = st ? *(void**)st : NULL;
@@ -492,6 +517,7 @@ static OSStatus my_decode80_locked(void *obj, uint64_t x1, CMSampleBufferRef sb,
     size_t blen = bb ? CMBlockBufferGetDataLength(bb) : 0;
     static uint8_t raw[262144]; static uint8_t au[262144];
     if (!bb || blen == 0 || blen > sizeof(raw)) { vlog("VCPVT: bad bb blen=%zu\n", blen); return -12909; }
+    vlog("VCPVT: d#%d blen=%zu\n", g_dec_calls, blen);
     if (CMBlockBufferCopyDataBytes(bb, 0, blen, raw) != noErr) return -12909;
     CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(sb);
     uint32_t subtype = fd ? CMFormatDescriptionGetMediaSubType(fd) : 0u;
@@ -518,7 +544,7 @@ static OSStatus my_decode80_locked(void *obj, uint64_t x1, CMSampleBufferRef sb,
         if (psst == noErr && nh >= 1 && nh <= 4)
             lenb = nh;
     }
-    size_t w = 0, o = 0; int is_idr = 0;
+    size_t w = 0, o = 0; int is_idr = 0, is_rasl = 0;
     while (o + (size_t)lenb <= blen) {
         uint32_t nl = 0;
         for (int k = 0; k < lenb; k++) nl = (nl << 8) | raw[o + (size_t)k];
@@ -526,6 +552,7 @@ static OSStatus my_decode80_locked(void *obj, uint64_t x1, CMSampleBufferRef sb,
         if (hevc) {
             uint8_t nt = (uint8_t)((raw[o + (size_t)lenb] >> 1) & 0x3fu);
             if (nt >= 16u && nt <= 23u) is_idr = 1; /* IRAP */
+            if (nt == 8u || nt == 9u) is_rasl = 1; /* RASL leading picture */
             if (nt < 32u) { /* VCL only: drop VPS/SPS/PPS/SEI/AUD */
                 if (w + 4u + nl > sizeof(au)) { vlog("VCPVT: hevc au overflow\n"); return -12909; }
                 au[w]=0; au[w+1]=0; au[w+2]=0; au[w+3]=1; w += 4;
@@ -586,8 +613,16 @@ static OSStatus my_decode80_locked(void *obj, uint64_t x1, CMSampleBufferRef sb,
     }
     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
     uint64_t pts_ms = (uint64_t)(CMTimeGetSeconds(pts) * 1000.0 + 0.5);
+    if (hevc && is_rasl) {
+        vlog("VCPVT: dec#%d skip RASL leading AU pts=%llu blen=%zu au=%zu\n",
+             g_dec_calls, (unsigned long long)pts_ms, blen, w);
+        return 0;
+    }
+    vlog("VCPVT: d#%d pre-decode w=%zu pts=%llu\n", g_dec_calls, w, (unsigned long long)pts_ms);
     int32_t rc = hk_vt_vt_decode_au(g_vcp, au, w, pts_ms);
+    vlog("VCPVT: d#%d post-decode rc=%d frames=%d\n", g_dec_calls, rc, g_vcp_frames);
     int32_t frc = rc == 0 ? hk_vt_vt_finish(g_vcp) : rc;
+    vlog("VCPVT: d#%d post-finish frc=%d frames=%d\n", g_dec_calls, frc, g_vcp_frames);
     if (g_dec_calls <= 40 || (g_dec_calls % 30) == 0)
         vlog("VCPVT: dec#%d %s idr=%d blen=%zu au=%zu pts=%llu rc=%d fin=%d frames=%d good=%d emit=%d\n",
              g_dec_calls, hevc ? "hevc" : "h264", is_idr, blen, w, (unsigned long long)pts_ms,
@@ -596,9 +631,11 @@ static OSStatus my_decode80_locked(void *obj, uint64_t x1, CMSampleBufferRef sb,
 }
 
 static OSStatus my_decode80(void *obj, uint64_t x1, CMSampleBufferRef sb, uint64_t x3, void *x4, void *x5) {
+    touch_activity();
     pthread_mutex_lock(&g_dec_lock);
     OSStatus st = my_decode80_locked(obj, x1, sb, x3, x4, x5);
     pthread_mutex_unlock(&g_dec_lock);
+    touch_activity();
     return st;
 }
 
@@ -647,6 +684,8 @@ static void vcpvt_init(void) {
     const char *name = getprogname();
     if (!name || strcmp(name, "mediaserverd") != 0) return;
     vlog("\nVCPVT: ctor in mediaserverd pid=%d\n", getpid());
+    touch_activity();
+    pthread_t wd; pthread_attr_t wa; pthread_attr_init(&wa); pthread_attr_setdetachstate(&wa, PTHREAD_CREATE_DETACHED); pthread_create(&wd, &wa, wd_thread, NULL); pthread_attr_destroy(&wa);
     p_getpool = (CVPixelBufferPoolRef(*)(void*))dlsym(RTLD_DEFAULT, "VTDecoderSessionGetPixelBufferPool");
     p_emit = (OSStatus(*)(void*,void*,OSStatus,uint32_t,CVPixelBufferRef))dlsym(RTLD_DEFAULT, "VTDecoderSessionEmitDecodedFrame");
     void *apfn = dlsym(RTLD_DEFAULT, "VTApplyRestrictions");
