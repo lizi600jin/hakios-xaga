@@ -245,6 +245,24 @@ long hk_vt_vcpdev_stream_read_frame(void *ctx, uint8_t *dst, size_t cap, uint32_
     return got;
 }
 
+/* Send A004 EOS/DRAIN (VCPIOC_STREAM_DRAIN). Returns 0 on a status-0
+ * DRAIN_ACK, negative errno/VCP_ERR_* otherwise. A kernel without the ioctl
+ * answers -ENOTTY, which callers treat as "no drain available". */
+int hk_vt_vcpdev_stream_drain(void *ctx) {
+    hk_vt_vcpdev_t *d = (hk_vt_vcpdev_t *)ctx;
+    if (!d || !d->opened) return -EINVAL;
+    if (d->session_id == 0u) return -ENOTCONN;
+    struct hakios_vcp_stream_drain req;
+    memset(&req, 0, sizeof(req));
+    req.abi_version = HAKIOS_VCP_STREAM_ABI_VERSION;
+    req.session_id = d->session_id;
+    req.deadline_ms = 2000u;
+    int rc = vcpdev_ioctl(d, VCPIOC_STREAM_DRAIN, &req);
+    if (rc != 0) return rc;
+    if (req.status != 0) return req.status;
+    return 0;
+}
+
 int hk_vt_vcpdev_stream_close(void *ctx) {
     hk_vt_vcpdev_t *d = (hk_vt_vcpdev_t *)ctx;
     if (!d || !d->opened) return -EINVAL;

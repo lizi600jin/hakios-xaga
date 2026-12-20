@@ -73,6 +73,10 @@ static long vcpdev_ops_stream_read_frame_meta(void *ctx, uint8_t *dst, size_t ca
     return hk_vt_vcpdev_stream_read_frame_meta(ctx, dst, cap, meta);
 }
 
+static int vcpdev_ops_stream_drain(void *ctx) {
+    return hk_vt_vcpdev_stream_drain(ctx);
+}
+
 static void vt_adapter_cb(void *refcon, int32_t status, uint32_t info_flags,
                           hk_vt_surface_t *surface, uint32_t sid, uint64_t pts) {
     hk_vt_vt_session_t *v = (hk_vt_vt_session_t *)refcon;
@@ -100,6 +104,7 @@ int32_t hk_vt_vt_create(hk_vt_vt_session_t **out, const hk_vt_format_t *fmt,
     ops.stream_open_ext = vcpdev_ops_stream_open_ext;
     ops.stream_open_v2 = vcpdev_ops_stream_open_v2;
     ops.stream_read_frame_meta = vcpdev_ops_stream_read_frame_meta;
+    ops.stream_drain = vcpdev_ops_stream_drain;
     int32_t rc = hk_vt_session_create(&v->core, fmt, &ops, vt_adapter_cb, v);
     if (rc) { hk_vt_vcpdev_close(&v->dev); free(v); return rc; }
     v->cb = cb; v->refcon = refcon;
@@ -152,6 +157,11 @@ int32_t hk_vt_vt_surface_release(hk_vt_vt_session_t *v, IOSurfaceRef surf, uint3
 int32_t hk_vt_vt_finish(hk_vt_vt_session_t *v) {
     if (!v || !v->valid) return HK_VT_ERR_INVALID_SESSION;
     return hk_vt_finish_delayed(&v->core);
+}
+
+int32_t hk_vt_vt_drain(hk_vt_vt_session_t *v) {
+    if (!v || !v->valid) return HK_VT_ERR_INVALID_SESSION;
+    return hk_vt_drain(&v->core);
 }
 
 void hk_vt_vt_invalidate(hk_vt_vt_session_t *v) {

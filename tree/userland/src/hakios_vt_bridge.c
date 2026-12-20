@@ -393,6 +393,39 @@ int32_t hk_vt_decode_au(hk_vt_session_t *s, const uint8_t *au, size_t len, uint6
     return HK_VT_OK;
 }
 
+/* End of stream: ask the kernel to DRAIN the DPB, then read out the frames
+ * that released (the same read loop hk_vt_decode_au uses). Older kernels
+ * without stream_drain just return HK_VT_OK. */
+int32_t hk_vt_drain(hk_vt_session_t *s) {
+    if (!s || !s->valid) return HK_VT_ERR_INVALID_SESSION;
+    if (s->mode != HK_VT_MODE_STREAM || !s->stream_available) return HK_VT_OK;
+    if (!s->ops.stream_drain) return HK_VT_OK;
+    int32_t drc = s->ops.stream_drain(s->ops.ctx);
+    if (drc != 0 && drc != -ENOTTY) s->last_reply[0] = 0;
+    bool have_meta = (s->ops.stream_read_frame_meta != NULL);
+    for (uint32_t iter = 0u; iter < HK_VT_MAX_SURFACES; iter++) {
+        uint32_t id;
+        if (vt_free_surface(s, &id)) break;
+        hk_vt_surface_t *x = &s->surf[id];
+        hk_vt_frame_meta_t meta;
+        memset(&meta, 0, sizeof(meta));
+        long got = have_meta ?
+            s->ops.stream_read_frame_meta(s->ops.ctx, x->data, x->cap, &meta) :
+            s->ops.stream_read_frame(s->ops.ctx, x->data, x->cap);
+        if (got == -EAGAIN || got == -EWOULDBLOCK) break;
+        if (got < 0) break;
+        if ((size_t)got != s->plan.raw_bytes || (size_t)got > x->cap) break;
+        x->in_use = true;
+        x->holds = HK_VT_HOLD_DECODER;
+        x->pts = s->frames_out + s->n_pending;
+        x->bytes = (uint32_t)got;
+        s->pending[s->n_pending++] = id;
+        while (s->n_pending >= HK_VT_MAX_REORDER) vt_emit_one(s);
+    }
+    while (s->n_pending) vt_emit_one(s);
+    return drc == -ENOTTY ? HK_VT_OK : drc;
+}
+
 int32_t hk_vt_finish_delayed(hk_vt_session_t *s) {
     if (!s || !s->valid) return HK_VT_ERR_INVALID_SESSION;
     while (s->n_pending) vt_emit_one(s);

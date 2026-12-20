@@ -105,6 +105,10 @@ typedef struct {
                            hk_vt_open_info_t *info);            /* exact-plan open (1080p) */
     long (*stream_read_frame_meta)(void *ctx, uint8_t *dst, size_t cap,
                                    hk_vt_frame_meta_t *meta);   /* read frame + exact VSI meta */
+    /* Optional: send A004 EOS/DRAIN so the last reordered frames leave the
+     * firmware DPB and become readable through READ_FRAME. NULL when the
+     * kernel predates VCPIOC_STREAM_DRAIN. */
+    int  (*stream_drain)(void *ctx);
 } hk_vt_ops_t;
 
 typedef struct {
@@ -172,6 +176,11 @@ int32_t hk_vt_session_attach_surface(hk_vt_session_t *s, uint8_t *backing, size_
 int32_t hk_vt_decode_fixture(hk_vt_session_t *s, uint32_t n_frames, const uint64_t *pts);
 int32_t hk_vt_decode_au(hk_vt_session_t *s, const uint8_t *au, size_t len, uint64_t pts);
 int32_t hk_vt_finish_delayed(hk_vt_session_t *s);
+/* End of stream: ask the kernel to drain the DPB, then read out whatever
+ * frames that released (up to HK_VT_MAX_SURFACES). Call once after the last
+ * AU. A session whose ops has no stream_drain returns HK_VT_OK and does
+ * nothing, so older kernels keep their previous behaviour. */
+int32_t hk_vt_drain(hk_vt_session_t *s);
 int32_t hk_vt_surface_release(hk_vt_session_t *s, uint32_t id, uint32_t hold);
 void    hk_vt_session_invalidate(hk_vt_session_t *s);
 

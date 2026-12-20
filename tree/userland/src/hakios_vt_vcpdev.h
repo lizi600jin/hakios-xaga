@@ -43,6 +43,7 @@ int  hk_vt_vcpdev_stream_open_v2(void *ctx, uint32_t codec, uint32_t width,
                                  hk_vt_open_info_t *info_out);
 int  hk_vt_vcpdev_stream_submit(void *ctx, const uint8_t *au, size_t len, uint64_t pts);
 int  hk_vt_vcpdev_submit_au(void *ctx, const uint8_t *au, size_t len, uint64_t pts);
+int  hk_vt_vcpdev_stream_drain(void *ctx);
 int  hk_vt_vcpdev_stream_close(void *ctx);
 /* Returns raw frame bytes copied, or negative errno/VCP_ERR_*. */
 long hk_vt_vcpdev_stream_read_frame(void *ctx, uint8_t *dst, size_t cap, uint32_t *fb_index);

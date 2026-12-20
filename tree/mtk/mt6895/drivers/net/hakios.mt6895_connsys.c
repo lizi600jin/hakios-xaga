@@ -4637,9 +4637,15 @@ connsys_wf_cmd_set_bss_info(struct connsys_wf_hif *h, const struct hakios_sta_bs
 	cmd[68] = 0u;             /* ucBssIndex */
 	cmd[69] = band;           /* ucRfBand */
 	cmd[70] = ch;             /* ucPrimaryChannel */
-	cmd[81] = 1u;             /* ucUseShortSlotTime = 1 */
-	cmd[87] = 1u;             /* ucTxNss = 1 */
-	cmd[88] = 1u;             /* ucRxNss = 1 */
+	/* rBssRlmParam starts at 68 (CMD_SET_BSS_RLM_PARAM, 22 bytes):
+	 *   +13 ucUseShortPreamble (81), +14 ucUseShortSlotTime (82),
+	 *   +20 ucTxNss (88), +21 ucRxNss (89). The earlier code wrote 81/87/88,
+	 *   which set the wrong fields (ucVhtChannelFrequencyS1 and ucTxNss's
+	 *   neighbour ucVhtBasicMcsSet low byte). */
+	cmd[81] = 1u;             /* ucUseShortPreamble = 1 */
+	cmd[82] = 1u;             /* ucUseShortSlotTime = 1 */
+	cmd[88] = 1u;             /* ucTxNss = 1 */
+	cmd[89] = 1u;             /* ucRxNss = 1 */
 	cmd[90] = 0xFFu;          /* ucDBDCBand = ENUM_BAND_AUTO */
 	cmd[91] = 0u;             /* ucWmmSet = 0 */
 	cmd[93] = 1u;             /* ucNss = 1 */
@@ -4674,7 +4680,7 @@ connsys_wf_cmd_update_sta_record(struct connsys_wf_hif *h, const uint8_t bssid[6
 	cmd[54] = WF_AP_WLAN_IDX; /* ucWlanIndex = 5 */
 	cmd[55] = 0xFFu;          /* ucBMCWlanIndex = WTBL_RESERVED_ENTRY (cnm_mem.c:1231) */
 	wf_put_le16(cmd + 74u, (band == 2u) ? 0x004Bu : 0x0000u); /* u2HwDefaultFixedRateCode */
-	wf_put_le16(cmd + 96u, 0xFFFFu); /* u2PfmuId = 0xFFFF (none) */
+	wf_put_le16(cmd + 94u, 0xFFFFu); /* u2PfmuId = 0xFFFF (none) */
 	return connsys_wf_send_wifi_cmd(h, 0x13u /* CMD_ID_UPDATE_STA_RECORD */, 0u, true,
 	                                cmd, (uint32_t)sizeof(cmd));
 }
@@ -5242,13 +5248,13 @@ wf_sta_join(const struct hakios_sta_join *what)
 
 	/* 5. 802.11 Open Authentication (up to 4 attempts; probes ALTX / PKT_FMT=1 if standard TX gets no reply) */
 	uint32_t mgmt_fmt = 2u; /* TXD_PKT_FORMAT_COMMAND */
-	uint32_t mgmt_q   = 0u; /* MCU_Q0_INDEX */
+	uint32_t mgmt_q   = 1u; /* MCU_Q1_INDEX: vendor MMPDU uses TC4 -> MCU_Q1 */
 	uint8_t  tx_pid   = 1u;
 	for (unsigned attempt = 0; attempt < 4u && !auth_ok; attempt++) {
 		uint8_t auth[30];
 		unsigned rx_3801 = 0u, rx_bssid_bcn = 0u;
 		uint32_t cur_fmt = (attempt == 3u) ? 1u : 2u;
-		uint32_t cur_q   = (attempt == 2u) ? 16u /* MAC_TXQ_ALTX_0_INDEX */ : 0u;
+		uint32_t cur_q   = (attempt == 2u) ? 16u /* MAC_TXQ_ALTX_0_INDEX */ : mgmt_q;
 
 		memset(auth, 0, sizeof(auth));
 		auth[0] = 0xB0u; /* Authentication */
@@ -5664,8 +5670,13 @@ connsys_wf_send_domain_info(struct connsys_wf_hif *h, bool single_sku)
 		uint32_t off = 12u;
 
 		memset(buf, 0, sizeof(buf));
-		buf[0] = (uint8_t)'N';
-		buf[1] = (uint8_t)'C';
+		/* Country "CN": rlmDomainAlpha2ToU32 packs alpha2[0] into the low byte
+		 * (little-endian ASCII), so 'C' (0x43) goes first and 'N' (0x4E) next:
+		 * 0x00004E43. The earlier code wrote 'N','C' = 0x0000434E = "NC",
+		 * which is not a country and leaves the 5G subband outside the
+		 * regulatory domain. */
+		buf[0] = (uint8_t)'C';
+		buf[1] = (uint8_t)'N';
 		buf[4] = 1u;  /* uc2G4Bandwidth = CONFIG_BW_20_40M */
 		buf[5] = 1u;  /* uc5GBandwidth  = CONFIG_BW_20_40M */
 		buf[8] = 13u; /* u1ActiveChNum2g */
@@ -5684,8 +5695,13 @@ connsys_wf_send_domain_info(struct connsys_wf_hif *h, bool single_sku)
 		/* CMD_SET_DOMAIN_INFO V1 (nic_cmd_event.h:2078, MAX_SUBBAND_NUM=6) */
 		uint8_t buf[4 + 6 * 8 + 4];
 		memset(buf, 0, sizeof(buf));
-		buf[0] = (uint8_t)'N';
-		buf[1] = (uint8_t)'C';
+		/* Country "CN": rlmDomainAlpha2ToU32 packs alpha2[0] into the low byte
+		 * (little-endian ASCII), so 'C' (0x43) goes first and 'N' (0x4E) next:
+		 * 0x00004E43. The earlier code wrote 'N','C' = 0x0000434E = "NC",
+		 * which is not a country and leaves the 5G subband outside the
+		 * regulatory domain. */
+		buf[0] = (uint8_t)'C';
+		buf[1] = (uint8_t)'N';
 		/* Subband 0: 2.4G ch 1..13 */
 		buf[4 + 0] = 81u; buf[4 + 1] = 1u; buf[4 + 2] = 1u; buf[4 + 3] = 1u;  buf[4 + 4] = 13u;
 		/* Subband 1: 5G ch 36..48 */
