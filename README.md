@@ -65,7 +65,13 @@
 - **无线、蓝牙与外设全线跑通**：MT6637 CONNSYS **Wi-Fi (`en1`)** 可连接公网并支持 2.4G ↔ 5G 切换；**蓝牙 A2DP** 可配对耳机正常出声并响应音量加减；**USB CDC-ECM** 网络与 `hakid` 远程维护可用；Novatek NT36672E 多点触控（含看门狗复位自动重载固件）、电源/音量键、背光调光与 `AppleSmartBattery` 电量/VBUS 遥测均已在真机验证。
 - **第三方 iOS 应用与中文字体**：完成本地安装注册工具链与 **PingFang 36 字重**（SC/TC/HK，仅 +53 KiB，CoreText 36/36 通过）修复；实机可流畅运行第三方 Flutter/iOS 应用（如 **PiliPlus**，含中文渲染与 `TextureSW` 视频播放）。
 
-> 2026-12-01 ～ 12-15 各轮实机数据与详细记录见 [`docs/RECENT-MILESTONES.md`](docs/RECENT-MILESTONES.md)。
+> 2026-12-01 ～ 12-15 各轮实机数据与详细记录见 [`docs/RECENT-MILESTONES.md`](docs/RECENT-MILESTONES.md)；2026-12-20 ～ 12-21 的 Wi-Fi 5 处协议修复、VCP EOF drain 与“脏 VCP 拒绝 RETURN”安全线见 [`docs/handoff-20261221.md`](docs/handoff-20261221.md)。
+
+### 2026-12-20 ～ 12-21 真机更新
+
+- **Wi-Fi STA 修复（可连 WPA2 / 可扫 5G）**：对照 MTK gen4m 修掉 5 处协议 bug——管理帧队列 `MCU_Q0→MCU_Q1`（Auth 帧不再 `TX_DONE status=3 MPDU_ER`）、国家码 `"NC"→"CN"`（0x4E43，5G 子带进监管域）、BSS RLM 字段偏移（short slot 82 / TxNss 88 / RxNss 89）、STA record `u2PfmuId` 96→94。真机 `JOIN COMPLETE! en1 LINK UP (wpa2=1)` 并跑通 TLS 流量。
+- **EOF DRAIN 补齐尾帧**：新 `VCPIOC_STREAM_DRAIN` 发 A004 DRAIN 等 B004 ACK，drain 模式放行 `READ_FRAME` 连续弹 FIFO，`hk_vt_drain()` 轮询取尾帧；`regen_feed.bin` 真机 emit 90/90（`ff=90/90/0`）。
+- **设备不再“开机 10 分钟后卡死”**：`loader_return_after=600` 定时 RETURN 与手动 `RETURN` 在停其他 CPU/停机动作**之前**先做 `hakios_vcp_can_return()` 预检，VCP 脏态直接拒绝返回、系统继续在线（日志 `hlog: return refused before teardown; system stays up`）。
 
 ---
 
@@ -85,7 +91,7 @@
 
 | 模块 | 芯片 / 接口 | 状态 | 对应源码 |
 | :--- | :--- | :---: | :--- |
-| **裸机引导与回退** | LK → `mtkloader` → XNU（无 UEFI），`hakid RETURN` 回 Android | ✅ | [`mtkloader.c`](tree/mtk/loader/mtkloader.c) · [`board.h`](tree/mtk/mt6895/loader/board.h) · [`loader_return.c`](tree/xnu/files/osfmk/arm64/loader_return.c) |
+| **裸机引导与回退** | LK → `mtkloader` → XNU（无 UEFI），`hakid RETURN` 回 Android（VCP 脏态拒绝返回保系统在线） | ✅ | [`mtkloader.c`](tree/mtk/loader/mtkloader.c) · [`board.h`](tree/mtk/mt6895/loader/board.h) · [`loader_return.c`](tree/xnu/files/osfmk/arm64/loader_return.c) |
 | **CPU / 内存** | 8 核 ARM64 SMP（2.85 GHz）+ 4.42 GiB RAM | ✅ | [`board.h`](tree/mtk/mt6895/loader/board.h) · [`mtkloader.c`](tree/mtk/loader/mtkloader.c) · [`round11-loader-a1-442g.patch`](patches/rounds/round11-loader-a1-442g.patch) |
 | **UFS 存储与持久化** | UFS HS-G4 双通道，`xnusys` 系统盘 + `/private/var` 读写落盘 | ✅ | [`ufs.h`](tree/mtk/loader/ufs.h) · [`ufs_loader_guard.h`](tree/mtk/loader/ufs_loader_guard.h) · [`init.c`](tree/userland/src/init.c) |
 | **显示与高刷控制** | CSOT 1080×2460 零闪烁 + **60/90/120/144 Hz 动态切换** + 温控钳位 + 原生 iOS 设置 UI | ✅ | [`hakios.mt6895_disp_hz.c`](tree/mtk/mt6895/drivers/display/hakios.mt6895_disp_hz.c) · [`MiniIOMobileFramebuffer.cpp`](tree/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp) · [`disp_hz/`](tree/userland/src/disp_hz/hakios_hz_helper.c) · [`hakios.mt6895_backlight.c`](tree/mtk/mt6895/drivers/display/hakios.mt6895_backlight.c) |
@@ -211,6 +217,7 @@ sh tools/check-wireless.sh
 | **音频链路** | [`docs/AUDIO.md`](docs/AUDIO.md) | 蓝牙 A2DP 出声验证与双扬声器 TFA9873 / HAL 绑定分析 |
 | **存储与文件系统** | [`docs/UFS.md`](docs/UFS.md) · [`docs/localstorage-ab/README.md`](docs/localstorage-ab/README.md) · [`docs/headset-wip/STORAGE-CAPACITY-2026-11-21.md`](docs/headset-wip/STORAGE-CAPACITY-2026-11-21.md) | 裸机 UFS HS-G4 驱动、`/private/var` 持久化与 Files LocalStorage 排查 |
 | **板级常量与调试** | [`docs/BOARD.md`](docs/BOARD.md) · [`docs/DEBUGGING.md`](docs/DEBUGGING.md) · [`docs/speedup/README.md`](docs/speedup/README.md) | 板级地址出处、无串口 `logbook` / `/dev/hlog` 取证与启动提速 |
+| **近两轮交接与状态** | [`docs/handoff-20261220.md`](docs/handoff-20261220.md) · [`docs/handoff-20261221.md`](docs/handoff-20261221.md) | 2026-12-20 设备交接与 12-21 实测结论：Wi-Fi 修复、VCP EOF drain、脏态拒绝 RETURN、镜像/回滚/设备切换脚本 |
 | **早期归档与踩坑** | [`docs/BRINGUP-LOG.md`](docs/BRINGUP-LOG.md) · [`docs/GPU-HISTORY.md`](docs/GPU-HISTORY.md) · [`docs/BREAKTHROUGH-16K-PAGE-BUG.md`](docs/BREAKTHROUGH-16K-PAGE-BUG.md) | 2026-11 早期完整 bring-up 历程、16K/4K 页表步进 Bug 与早期 MCU 排查记录 |
 
 ---
