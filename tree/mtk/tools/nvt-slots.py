@@ -15,21 +15,22 @@ rather than reading the same two offsets again.
 Usage: python3 mtk/tools/nvt-slots.py xaga-logbook.bin
 """
 
+from pathlib import Path
 import re
-import struct
+import runpy
 import sys
 
-HEADER = 72
 LINE = re.compile(r"nvt: slots(.*?) all((?: [0-9a-f]{2})+)")
 
 
 def reports(path):
-    raw = open(path, "rb").read()
-    magic, version, length = struct.unpack("<IIQ", raw[:16])
-
-    if magic != 0x474f4c48:
-        sys.exit("%s: no logbook header (magic %#x)" % (path, magic))
-    body = raw[HEADER:HEADER + length].decode("utf-8", "replace")
+    # The 72-byte header occupies a full 4096-byte block in the captured window.
+    decode = runpy.run_path(str(Path(__file__).with_name("xaga-logbook.py")))["decode"]
+    try:
+        _, log = decode(Path(path).read_bytes())
+    except (OSError, ValueError) as error:
+        sys.exit("%s: %s" % (path, error))
+    body = log.decode("utf-8", "replace")
     found = []
 
     for line in body.split("\n"):
